@@ -112,8 +112,8 @@ def handler(job):
 
             from app.services.artifact_upload import upload_session_artifacts
 
-            clean_ply_r2, floorplan_files = upload_session_artifacts(
-                session_dir, object_prefix, backend_api_extended_manhattan.upload_to_r2
+            clean_ply_s3, floorplan_files = upload_session_artifacts(
+                session_dir, object_prefix, backend_api_extended_manhattan.upload_to_s3
             )
 
             # 3. Room metrics extraction (contract matching new_update.md Section 5)
@@ -128,8 +128,20 @@ def handler(job):
             if room_metrics is None and result.floorplan:
                 room_metrics = layout_to_metrics_mm(result.floorplan)
 
-            presigned_url = clean_ply_r2.get("presigned_url") or floorplan_files.get("floorplan_png", {}).get("presigned_url")
-            r2_key = clean_ply_r2.get("key")
+            materials_data = None
+            materials_json_path = os.path.join(session_dir, "materials.json")
+            if os.path.isfile(materials_json_path):
+                try:
+                    with open(materials_json_path, "r", encoding="utf-8") as f:
+                        materials_data = json.load(f)
+                except Exception:
+                    materials_data = None
+            if materials_data is None and hasattr(result, "metrics") and getattr(result.metrics, "materials", None):
+                materials_data = result.metrics.materials
+
+            bucket_name = clean_ply_s3.get("bucket") or getattr(backend_api_extended_manhattan, "AWS_S3_BUCKET", "ut-3d-lidar-dev")
+            presigned_url = clean_ply_s3.get("presigned_url") or floorplan_files.get("floorplan_png", {}).get("presigned_url")
+            s3_key = clean_ply_s3.get("s3_key") or clean_ply_s3.get("key")
 
             return {
                 "status": "success",
@@ -137,12 +149,18 @@ def handler(job):
                 "mode": "multisensor_lidar",
                 "pipeline_mode": mode,
                 "session_prefix": object_prefix,
+                "bucket": bucket_name,
                 "download_url": presigned_url,
                 "clean_ply": {
                     "presigned_url": presigned_url,
-                    "r2_key": r2_key,
+                    "s3_key": s3_key,
+                    "key": s3_key,
+                    "r2_key": s3_key,
+                    "bucket": bucket_name,
                 },
                 "room_metrics": room_metrics,
+                "materials": materials_data,
+                "estimates": materials_data,
                 "floorplan_files": floorplan_files,
                 "timings": result.metrics.timings if hasattr(result.metrics, "timings") else {},
                 "warnings": result.warnings,
@@ -172,18 +190,26 @@ def handler(job):
         )
 
         presigned_url = meta["clean_ply"]["presigned_url"]
-        r2_key = meta["clean_ply"]["key"]
+        s3_key = meta["clean_ply"].get("s3_key") or meta["clean_ply"].get("key")
+        bucket_name = meta.get("clean_ply", {}).get("bucket") or getattr(backend_api_extended_manhattan, "AWS_S3_BUCKET", "ut-3d-lidar-dev")
 
         return {
             "status": "success",
             "job_id": job_id,
             "mode": "vggt_photo",
+            "session_prefix": meta.get("session_prefix"),
+            "bucket": bucket_name,
             "download_url": presigned_url,
             "clean_ply": {
                 "presigned_url": presigned_url,
-                "r2_key": r2_key
+                "s3_key": s3_key,
+                "key": s3_key,
+                "r2_key": s3_key,
+                "bucket": bucket_name,
             },
             "room_metrics": meta.get("room_metrics"),
+            "materials": meta.get("materials"),
+            "estimates": meta.get("estimates"),
             "floorplan_files": meta.get("floorplan_files", {}),
             "alignment": meta.get("alignment")
         }
@@ -209,12 +235,12 @@ def handler(job):
             "retryable": retryable,
         }
     finally:
-        r2_configured = bool(
-            getattr(backend_api_extended_manhattan, "R2_ENDPOINT_URL", "")
-            and os.getenv("R2_ACCESS_KEY_ID")
-            and os.getenv("R2_SECRET_ACCESS_KEY")
-        )
-        should_cleanup = os.getenv("CLEANUP_JOB_DIR", "1" if r2_configured else "0").strip() != "0"
+        storage_configured = getattr(
+            backend_api_extended_manhattan,
+            "is_s3_configured",
+            lambda: bool(os.getenv("AWS_ACCESS_KEY_ID") or os.getenv("R2_ACCESS_KEY_ID")),
+        )()
+        should_cleanup = os.getenv("CLEANUP_JOB_DIR", "1" if storage_configured else "0").strip() != "0"
         if job_input.get("keep_session"):
             should_cleanup = False
         if should_cleanup and os.path.isdir(job_dir):

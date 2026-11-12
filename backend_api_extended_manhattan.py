@@ -26,10 +26,51 @@ APP_NAME = "VGGT Room3D Extended Backend"
 BASE_DIR = os.getenv("BASE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "vggt_room3d_jobs"))
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
 DEFAULT_HARD_MAX_POINTS = 300_000_000
-R2_BUCKET = os.getenv("R2_BUCKET", "3d-ply")
-R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "")
-R2_ENDPOINT_URL = os.getenv("R2_ENDPOINT_URL") or (f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else "")
-R2_PRESIGN_EXPIRES = int(os.getenv("R2_PRESIGN_EXPIRES", str(3 * 24 * 60 * 60)))
+
+# AWS S3 Storage Configuration
+AWS_REGION = os.getenv("AWS_REGION", "ap-northeast-1")
+AWS_S3_BUCKET = (
+    os.getenv("AWS_S3_BUCKET")
+    or os.getenv("S3_BUCKET")
+    or "ut-3d-lidar-dev"
+)
+AWS_ACCESS_KEY_ID = (
+    os.getenv("AWS_ACCESS_KEY_ID")
+    or os.getenv("S3_ACCESS_KEY_ID")
+    or ""
+)
+AWS_SECRET_ACCESS_KEY = (
+    os.getenv("AWS_SECRET_ACCESS_KEY")
+    or os.getenv("S3_SECRET_ACCESS_KEY")
+    or ""
+)
+AWS_ENDPOINT_URL = (
+    os.getenv("AWS_ENDPOINT_URL")
+    or os.getenv("S3_ENDPOINT_URL")
+    or ""
+)
+S3_PRESIGN_EXPIRES = int(
+    os.getenv("AWS_PRESIGN_EXPIRES")
+    or os.getenv("S3_PRESIGN_EXPIRES")
+    or str(7 * 24 * 3600)
+)
+S3_PUBLIC_BASE_URL = (
+    os.getenv("AWS_PUBLIC_BASE_URL")
+    or os.getenv("S3_PUBLIC_BASE_URL")
+    or ""
+)
+
+# Compatibility aliases
+STORAGE_BUCKET = AWS_S3_BUCKET
+STORAGE_ACCESS_KEY_ID = AWS_ACCESS_KEY_ID
+STORAGE_SECRET_ACCESS_KEY = AWS_SECRET_ACCESS_KEY
+STORAGE_ENDPOINT_URL = AWS_ENDPOINT_URL
+STORAGE_PRESIGN_EXPIRES = S3_PRESIGN_EXPIRES
+STORAGE_PUBLIC_BASE_URL = S3_PUBLIC_BASE_URL
+R2_BUCKET = AWS_S3_BUCKET
+R2_ACCOUNT_ID = ""
+R2_ENDPOINT_URL = AWS_ENDPOINT_URL
+R2_PRESIGN_EXPIRES = S3_PRESIGN_EXPIRES
 DEFAULT_CLEAN_VOXEL = 0.012
 DEFAULT_CLEAN_STAT_NEIGHBORS = 16
 DEFAULT_CLEAN_STAT_STD = 2.8
@@ -105,69 +146,101 @@ def clean_stem(path: Path) -> str:
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-_r2_client = None
-_r2_client_lock = threading.Lock()
+_s3_client = None
+_s3_client_lock = threading.Lock()
 
 
-def get_r2_client():
-    global _r2_client
-    access_key = os.getenv("R2_ACCESS_KEY_ID")
-    secret_key = os.getenv("R2_SECRET_ACCESS_KEY")
-    if not R2_ENDPOINT_URL or not access_key or not secret_key:
-        raise RuntimeError("Missing R2 config. Set R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY before starting uvicorn.")
-    if _r2_client is None:
-        with _r2_client_lock:
-            if _r2_client is None:
-                _r2_client = boto3.client(
-                    "s3",
-                    endpoint_url=R2_ENDPOINT_URL,
-                    aws_access_key_id=access_key,
-                    aws_secret_access_key=secret_key,
-                    region_name="auto",
-                    config=Config(
+def is_s3_configured() -> bool:
+    return bool(AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+
+
+is_storage_configured = is_s3_configured
+r2_configured = is_s3_configured
+
+
+def get_s3_client():
+    global _s3_client
+    if not is_s3_configured():
+        raise RuntimeError(
+            "Missing AWS S3 config. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY before starting uvicorn."
+        )
+    if _s3_client is None:
+        with _s3_client_lock:
+            if _s3_client is None:
+                client_kwargs = {
+                    "service_name": "s3",
+                    "aws_access_key_id": AWS_ACCESS_KEY_ID,
+                    "aws_secret_access_key": AWS_SECRET_ACCESS_KEY,
+                }
+                if AWS_ENDPOINT_URL:
+                    client_kwargs["endpoint_url"] = AWS_ENDPOINT_URL
+                    client_kwargs["region_name"] = AWS_REGION
+                    client_kwargs["config"] = Config(
                         signature_version="s3v4",
-                        s3={"addressing_style": "path"},
                         max_pool_connections=16,
-                    ),
-                )
-    return _r2_client
+                    )
+                else:
+                    client_kwargs["region_name"] = AWS_REGION
+                    client_kwargs["config"] = Config(
+                        signature_version="s3v4",
+                        max_pool_connections=16,
+                    )
+                _s3_client = boto3.client(**client_kwargs)
+    return _s3_client
 
 
-def upload_to_r2(local_path: str, key: str) -> dict:
-    access_key = os.getenv("R2_ACCESS_KEY_ID")
-    secret_key = os.getenv("R2_SECRET_ACCESS_KEY")
+get_storage_client = get_s3_client
+get_r2_client = get_s3_client
+
+
+def upload_to_s3(local_path: str, key: str) -> dict:
     file_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
-    if not R2_ENDPOINT_URL or not access_key or not secret_key:
+    if not is_s3_configured():
         return {
             "bucket": "local",
             "key": key,
+            "s3_key": key,
             "size": file_size,
             "etag": "local",
             "presigned_url": f"file://{os.path.abspath(local_path)}",
             "expires_in": 0,
             "local_path": os.path.abspath(local_path),
         }
-    client = get_r2_client()
+    client = get_s3_client()
+    import mimetypes
+
+    content_type, _ = mimetypes.guess_type(local_path)
+    if not content_type:
+        content_type = "application/octet-stream"
+
     with open(local_path, "rb") as f:
         put_res = client.put_object(
-            Bucket=R2_BUCKET,
+            Bucket=AWS_S3_BUCKET,
             Key=key,
             Body=f,
-            ContentType="application/octet-stream",
+            ContentType=content_type,
         )
     url = client.generate_presigned_url(
         "get_object",
-        Params={"Bucket": R2_BUCKET, "Key": key},
-        ExpiresIn=R2_PRESIGN_EXPIRES,
+        Params={"Bucket": AWS_S3_BUCKET, "Key": key},
+        ExpiresIn=S3_PRESIGN_EXPIRES,
     )
-    return {
-        "bucket": R2_BUCKET,
+    public_url = f"{S3_PUBLIC_BASE_URL.rstrip('/')}/{key}" if S3_PUBLIC_BASE_URL else None
+    res = {
+        "bucket": AWS_S3_BUCKET,
         "key": key,
+        "s3_key": key,
         "size": int(file_size),
         "etag": str(put_res.get("ETag", "")).strip('\"'),
         "presigned_url": url,
-        "expires_in": R2_PRESIGN_EXPIRES,
+        "expires_in": S3_PRESIGN_EXPIRES,
     }
+    if public_url:
+        res["public_url"] = public_url
+    return res
+
+
+upload_to_r2 = upload_to_s3
 
 
 def clean_ply_file(path: str, output_dir: str, voxel: float, stat_neighbors: int, stat_std: float) -> dict:
@@ -586,7 +659,7 @@ def run_multisensor_pipeline(session_dir: str, batch_id: str, job_id: str, out_d
 
     from app.services.artifact_upload import upload_session_artifacts
 
-    clean_ply_r2, floorplan_files = upload_session_artifacts(session_dir, object_prefix, upload_to_r2)
+    clean_ply_s3, floorplan_files = upload_session_artifacts(session_dir, object_prefix, upload_to_s3)
 
     room_metrics = None
     metrics_json_path = os.path.join(session_dir, "metrics.json")
@@ -599,20 +672,38 @@ def run_multisensor_pipeline(session_dir: str, batch_id: str, job_id: str, out_d
     if room_metrics is None and result.floorplan:
         room_metrics = layout_to_metrics_mm(result.floorplan)
 
-    presigned_url = clean_ply_r2.get("presigned_url") or floorplan_files.get("floorplan_png", {}).get("presigned_url")
-    r2_key = clean_ply_r2.get("key")
+    materials_data = None
+    mat_json_path = os.path.join(session_dir, "materials.json")
+    if os.path.isfile(mat_json_path):
+        try:
+            with open(mat_json_path, "r", encoding="utf-8") as f:
+                materials_data = json.load(f)
+        except Exception:
+            materials_data = None
+    if materials_data is None and hasattr(result, "metrics") and getattr(result.metrics, "materials", None):
+        materials_data = result.metrics.materials
+
+    presigned_url = clean_ply_s3.get("presigned_url") or floorplan_files.get("floorplan_png", {}).get("presigned_url")
+    s3_key = clean_ply_s3.get("s3_key") or clean_ply_s3.get("key")
 
     meta = {
         "status": "success",
         "job_id": job_id,
         "batch_id": batch_id,
         "mode": "multisensor_lidar",
+        "session_prefix": object_prefix,
+        "bucket": AWS_S3_BUCKET,
         "download_url": presigned_url,
         "clean_ply": {
             "presigned_url": presigned_url,
-            "r2_key": r2_key,
+            "s3_key": s3_key,
+            "key": s3_key,
+            "r2_key": s3_key,
+            "bucket": clean_ply_s3.get("bucket", AWS_S3_BUCKET),
         },
         "room_metrics": room_metrics,
+        "materials": materials_data,
+        "estimates": materials_data,
         "floorplan_files": floorplan_files,
         "timings": result.metrics.timings if hasattr(result.metrics, "timings") else {},
     }
@@ -724,22 +815,29 @@ def run_inference_pipeline(
         print(f"Warning: Failed to extract 2D floorplan metrics on AI server: {exc}")
         traceback.print_exc()
 
-    clean_r2 = {}
+    clean_s3 = {}
     with ThreadPoolExecutor(max_workers=min(6, len(upload_tasks))) as pool:
         futures = [
-            (k, pool.submit(upload_to_r2, p, r2_k))
-            for k, p, r2_k in upload_tasks
+            (k, pool.submit(upload_to_s3, p, s3_k), s3_k)
+            for k, p, s3_k in upload_tasks
         ]
-        for k, fut in futures:
+        for k, fut, s3_k in futures:
+            res = fut.result()
+            if isinstance(res, dict):
+                res.setdefault("key", s3_k)
+                res.setdefault("s3_key", s3_k)
+                res.setdefault("bucket", AWS_S3_BUCKET)
             if k == "__clean_ply__":
-                clean_r2 = fut.result()
+                clean_s3 = res
             else:
-                floorplan_files[k] = fut.result()
+                floorplan_files[k] = res
 
     meta = {
         "status": "success",
         "job_id": job_id,
         "batch_id": batch_id,
+        "session_prefix": object_prefix,
+        "bucket": AWS_S3_BUCKET,
         "room_metrics": room_metrics,
         "floorplan_files": floorplan_files,
         "num_images": len(image_paths),
@@ -762,13 +860,14 @@ def run_inference_pipeline(
         },
         "alignment": alignment_info,
         "storage": {
-            "provider": "cloudflare_r2",
-            "bucket": R2_BUCKET,
-            "endpoint": R2_ENDPOINT_URL,
-            "expires_in": R2_PRESIGN_EXPIRES,
-            "expires_days": round(R2_PRESIGN_EXPIRES / 86400, 2),
+            "provider": "aws_s3",
+            "bucket": AWS_S3_BUCKET,
+            "region": AWS_REGION,
+            "endpoint": AWS_ENDPOINT_URL or f"https://s3.{AWS_REGION}.amazonaws.com",
+            "expires_in": S3_PRESIGN_EXPIRES,
+            "expires_days": round(S3_PRESIGN_EXPIRES / 86400, 2),
         },
-        "clean_ply": clean_r2,
+        "clean_ply": clean_s3,
         "prediction_keys": pred_keys,
         "shape_info": pred_shapes,
         "download_url": f"/download/{job_id}",

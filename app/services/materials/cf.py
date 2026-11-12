@@ -190,6 +190,14 @@ def _calculate_cf_direction(
         max(0.0, material_area_m2_without_waste - room_area_m2), 4
     )
 
+    full_count = sum(1 for s in strips if not s.get("is_cut"))
+    cut_count = sum(1 for s in strips if s.get("is_cut"))
+    waste_percent = (
+        round((waste_area_m2_without_waste_rate / material_area_m2_without_waste * 100.0), 2)
+        if material_area_m2_without_waste > 0
+        else 0.0
+    )
+
     return {
         "direction": direction,
         "direction_label": direction_label,
@@ -197,6 +205,9 @@ def _calculate_cf_direction(
         "orientation_label": orientation_label,
         "roll_width_mm": roll_width_mm,
         "number_of_strips": num_strips,
+        "total_strips": num_strips,
+        "full_strips_count": full_count,
+        "cut_strips_count": cut_count,
         "last_strip_width_mm": round(last_strip_width_mm, 2),
         "total_linear_length_m": total_linear_length_m,
         "waste_rate": waste_rate,
@@ -204,9 +215,13 @@ def _calculate_cf_direction(
         "round_purchase_to_m": round_purchase_to_m,
         "total_linear_length_purchase_m": total_linear_length_purchase_m,
         "room_area_m2": room_area_m2,
+        "floor_area_m2": room_area_m2,
+        "material_area_m2": material_area_m2_without_waste,
         "material_area_m2_without_waste": material_area_m2_without_waste,
         "material_area_m2_with_waste": material_area_m2_with_waste,
+        "waste_area_m2": waste_area_m2_without_waste_rate,
         "waste_area_m2_without_waste_rate": waste_area_m2_without_waste_rate,
+        "waste_percent": waste_percent,
         "strips": strips,
     }
 
@@ -234,6 +249,9 @@ def estimate_cf(
             "orientation_label": "VERTICAL",
             "roll_width_mm": cf_roll_width_mm,
             "number_of_strips": 0,
+            "total_strips": 0,
+            "full_strips_count": 0,
+            "cut_strips_count": 0,
             "last_strip_width_mm": 0.0,
             "total_linear_length_m": 0.0,
             "waste_rate": waste_rate,
@@ -241,9 +259,13 @@ def estimate_cf(
             "round_purchase_to_m": round_purchase_to_m,
             "total_linear_length_purchase_m": 0.0,
             "room_area_m2": 0.0,
+            "floor_area_m2": 0.0,
+            "material_area_m2": 0.0,
             "material_area_m2_without_waste": 0.0,
             "material_area_m2_with_waste": 0.0,
+            "waste_area_m2": 0.0,
             "waste_area_m2_without_waste_rate": 0.0,
+            "waste_percent": 0.0,
             "strips": [],
             "options": [],
             "best_option": {},
@@ -263,6 +285,9 @@ def estimate_cf(
             "orientation_label": "VERTICAL",
             "roll_width_mm": cf_roll_width_mm,
             "number_of_strips": 0,
+            "total_strips": 0,
+            "full_strips_count": 0,
+            "cut_strips_count": 0,
             "last_strip_width_mm": 0.0,
             "total_linear_length_m": 0.0,
             "waste_rate": waste_rate,
@@ -270,9 +295,13 @@ def estimate_cf(
             "round_purchase_to_m": round_purchase_to_m,
             "total_linear_length_purchase_m": 0.0,
             "room_area_m2": 0.0,
+            "floor_area_m2": 0.0,
+            "material_area_m2": 0.0,
             "material_area_m2_without_waste": 0.0,
             "material_area_m2_with_waste": 0.0,
+            "waste_area_m2": 0.0,
             "waste_area_m2_without_waste_rate": 0.0,
+            "waste_percent": 0.0,
             "strips": [],
             "options": [],
             "best_option": {},

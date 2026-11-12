@@ -577,6 +577,22 @@ def export_session_bundle(
             combined_payload = prior_results.get("combined")
         results_combined = combined_payload
 
+        # Save structured materials estimation to JSON
+        materials_export = {
+            "wallpaper": materials.get("wallpaper"),
+            "tatami": materials.get("tatami"),
+            "neda": materials.get("neda"),
+            "tiling": materials.get("tiling"),
+            "plywood": materials.get("plywood"),
+            "cf": materials.get("cf"),
+            "combined": results_combined,
+        }
+        try:
+            with open(os.path.join(staging_dir, "materials.json"), "w", encoding="utf-8") as f:
+                json.dump(materials_export, f, indent=2, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning("Failed to write materials.json: %s", exc)
+
         # Promote staging files into session_dir atomically
         for item in os.listdir(staging_dir):
             s = os.path.join(staging_dir, item)

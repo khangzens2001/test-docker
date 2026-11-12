@@ -266,6 +266,8 @@ def _estimate_battens_single(
         for k in sorted_keys
     ]
 
+    total_pieces = sum(grp["count"] for grp in cut_groups)
+
     return {
         "orientation": orientation,
         "pitch_mm": float(batten_spacing_mm),
@@ -273,9 +275,11 @@ def _estimate_battens_single(
         "border_count": border_count,
         "inner_count": inner_count,
         "total_battens": total_count,
+        "total_pieces": total_pieces,
         "total_length_m": round((total_length_mm / 1000.0) * (1.0 + float(waste_rate)), 3),
         "total_area_m2": round((total_length_mm * batten_width_mm) / 1e6, 3),
         "room_area_m2": room_area_m2,
+        "floor_area_m2": room_area_m2,
         "waste_rate": float(waste_rate),
         "cut_groups": cut_groups,
         "battens": all_battens,
@@ -305,9 +309,11 @@ def estimate_neda(
             "border_count": 0,
             "inner_count": 0,
             "total_battens": 0,
+            "total_pieces": 0,
             "total_length_m": 0.0,
             "total_area_m2": 0.0,
             "room_area_m2": 0.0,
+            "floor_area_m2": 0.0,
             "waste_rate": float(waste_rate),
             "cut_groups": [],
             "battens": [],

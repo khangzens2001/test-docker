@@ -138,6 +138,8 @@ def estimate_tiling(
         "tile_length_mm": tile_length_mm,
         "tile_width_mm": tile_width_mm,
         "tile_joint_width_mm": tile_joint_width_mm,
+        "grout_gap_mm": tile_joint_width_mm,
+        "num_cut_groups": len(stats.get("cut_tile_groups", [])),
         "stats": stats,
     }
 

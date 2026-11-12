@@ -93,7 +93,7 @@ def _render_materials_sync(workdir: str, gpu_result: dict[str, Any], params: dic
     from app.services.artifact_upload import upload_session_artifacts
     from app.services.estimation import DEFAULT_RECALCULATE_PARAMS
     from app.services.bundle import export_session_bundle
-    from app.services.r2_storage import download_to_file, upload_to_r2
+    from app.services.s3_storage import download_to_file, upload_to_s3
 
     ff = gpu_result.get("floorplan_files") or {}
     fp = (ff.get("floorplan_json") or {}).get("presigned_url")
@@ -114,7 +114,7 @@ def _render_materials_sync(workdir: str, gpu_result: dict[str, Any], params: dic
         session_id=gpu_result.get("job_id", ""),
     )
     prefix = gpu_result["session_prefix"]
-    _, files = upload_session_artifacts(session_dir, prefix, upload_to_r2)
+    _, files = upload_session_artifacts(session_dir, prefix, upload_to_s3)
     metrics = None
     mp = os.path.join(session_dir, "metrics.json")
     if os.path.isfile(mp):

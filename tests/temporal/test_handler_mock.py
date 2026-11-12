@@ -17,7 +17,8 @@ def _load_handler(monkeypatch, tmp_path, download):
     backend.DEFAULT_CLEAN_VOXEL, backend.DEFAULT_CLEAN_STAT_NEIGHBORS, backend.DEFAULT_CLEAN_STAT_STD = 0.01, 16, 2.8
     backend.safe_object_part = lambda v: "".join(c if c.isalnum() or c in "-_" else "_" for c in v)
     backend.download_and_extract_zip = download
-    backend.upload_to_r2 = lambda p, k: {"key": k, "presigned_url": "u:" + k}
+    backend.upload_to_s3 = lambda p, k: {"key": k, "s3_key": k, "bucket": "ut-3d-lidar-dev", "presigned_url": "u:" + k}
+    backend.upload_to_r2 = backend.upload_to_s3
     for name, mod in (("runpod", runpod), ("torch", torch), ("backend_api_extended_manhattan", backend)):
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setenv("BASE_DIR", str(tmp_path))

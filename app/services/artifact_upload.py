@@ -1,4 +1,4 @@
-"""Shared multi-sensor artifact discovery + R2 upload (used by handler.py and the FastAPI backend)."""
+"""Shared multi-sensor artifact discovery + S3 upload (used by handler.py and the FastAPI backend)."""
 from __future__ import annotations
 
 import os
@@ -25,6 +25,7 @@ FILE_CANDIDATES: list[tuple[str, list[str]]] = [
     ("dollhouse_ply", ["reconstructed_dollhouse.ply"]),
     ("whiteflat_ply", ["reconstructed_whiteflat.ply", "whiteflat.ply"]),
     ("metrics_json", ["metrics.json"]),
+    ("materials_json", ["materials.json"]),
     ("quality_report_json", ["quality_report.json"]),
     ("cf_png", ["CF.png"]),
     ("cf_pdf", ["CF.pdf"]),
@@ -50,7 +51,7 @@ def upload_session_artifacts(
 ) -> tuple[dict, dict]:
     """Upload the clean PLY and every known artifact found in session_dir.
 
-    Returns (clean_ply_r2, floorplan_files). `upload_fn(local_path, key)` returns the R2 descriptor.
+    Returns (clean_ply_s3, floorplan_files). `upload_fn(local_path, key)` returns the S3 descriptor.
     """
     clean_ply_path = next(
         (p for p in (os.path.join(session_dir, n) for n in CLEAN_PLY_CANDIDATES) if os.path.isfile(p)),
@@ -71,14 +72,18 @@ def upload_session_artifacts(
                 upload_tasks.append((file_key, p, f"ply_clean/{object_prefix}/{target_name}"))
                 break
 
-    clean_ply_r2: dict = {}
+    clean_ply_s3: dict = {}
     floorplan_files: dict = {}
     if upload_tasks:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(upload_tasks))) as pool:
-            futures = [(k, pool.submit(upload_fn, p, r2_k)) for k, p, r2_k in upload_tasks]
-            for k, fut in futures:
+            futures = [(k, pool.submit(upload_fn, p, s3_k), s3_k) for k, p, s3_k in upload_tasks]
+            for k, fut, s3_k in futures:
+                res = fut.result()
+                if isinstance(res, dict):
+                    res.setdefault("key", s3_k)
+                    res.setdefault("s3_key", s3_k)
                 if k == "__clean_ply__":
-                    clean_ply_r2 = fut.result()
+                    clean_ply_s3 = res
                 else:
-                    floorplan_files[k] = fut.result()
-    return clean_ply_r2, floorplan_files
+                    floorplan_files[k] = res
+    return clean_ply_s3, floorplan_files
