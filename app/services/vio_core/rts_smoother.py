@@ -15,7 +15,7 @@ RTS_CHUNK = 2048  # steps per gain-precompute chunk (bounds peak memory to a few
 
 def _copy_state(state: NominalState) -> NominalState:
     """Creates a deep copy of a NominalState object."""
-    new_s = NominalState()
+    new_s = NominalState.__new__(type(state))
     new_s.p = state.p.copy()
     new_s.v = state.v.copy()
     new_s.R = state.R.copy()
@@ -106,10 +106,18 @@ def _unpack_states(states: list[NominalState], x: np.ndarray, R: np.ndarray) -> 
 
 
 
-def compute_process_noise_q(dt: float = 0.01) -> np.ndarray:
+def compute_process_noise_q(
+    dt: float = 0.01,
+    q_scale: float = 1.0,
+    Q_sqrt: np.ndarray | None = None,
+) -> np.ndarray:
     """Computes continuous-to-discrete process noise covariance matrix Q_k(dt).
 
-    Scaling with time step dt:
+    When Q_sqrt is provided from the forward SR-ESKF, computes the exact discrete
+    process noise covariance (Q_sqrt @ Q_sqrt.T) * dt * (q_scale ** 2) used in
+    eskf_predict so forward filtering and backward RTS smoothing remain consistent.
+
+    Scaling with time step dt (when Q_sqrt is None):
         q_pos ~ (1/3) * dt^3 * sigma_a^2
         q_vel ~ dt * sigma_a^2
         q_rot ~ dt * sigma_g^2
@@ -117,6 +125,12 @@ def compute_process_noise_q(dt: float = 0.01) -> np.ndarray:
         q_bg  ~ dt * sigma_bg^2
     """
     dt_val = max(float(dt), 1e-6)
+    scale_sq = float(q_scale) ** 2
+    if Q_sqrt is not None:
+        Q_s = np.asarray(Q_sqrt, dtype=np.float64)
+        if Q_s.shape == (I.DIM, I.DIM):
+            return (Q_s @ Q_s.T) * (dt_val * scale_sq)
+
     sigma_a = 0.05
     sigma_g = 0.005
     sigma_ba = 1e-4
@@ -126,15 +140,15 @@ def compute_process_noise_q(dt: float = 0.01) -> np.ndarray:
     sigma_td = 1e-6
     sigma_sl = 1e-5
 
-    q_pos = (1.0 / 3.0) * (dt_val ** 3) * (sigma_a ** 2)
-    q_vel = dt_val * (sigma_a ** 2)
-    q_rot = dt_val * (sigma_g ** 2)
-    q_ba = dt_val * (sigma_ba ** 2)
-    q_bg = dt_val * (sigma_bg ** 2)
-    q_bgh = dt_val * (sigma_bgh ** 2)
-    q_grav = dt_val * (sigma_g_const ** 2)
-    q_td = dt_val * (sigma_td ** 2)
-    q_sl = dt_val * (sigma_sl ** 2)
+    q_pos = (1.0 / 3.0) * (dt_val ** 3) * (sigma_a ** 2) * scale_sq
+    q_vel = dt_val * (sigma_a ** 2) * scale_sq
+    q_rot = dt_val * (sigma_g ** 2) * scale_sq
+    q_ba = dt_val * (sigma_ba ** 2) * scale_sq
+    q_bg = dt_val * (sigma_bg ** 2) * scale_sq
+    q_bgh = dt_val * (sigma_bgh ** 2) * scale_sq
+    q_grav = dt_val * (sigma_g_const ** 2) * scale_sq
+    q_td = dt_val * (sigma_td ** 2) * scale_sq
+    q_sl = dt_val * (sigma_sl ** 2) * scale_sq
 
     return np.diag([
         *([q_pos] * 3),

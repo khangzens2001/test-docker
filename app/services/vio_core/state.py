@@ -1,6 +1,7 @@
 """23-Dimensional State Vector Definition for SR-ESKF."""
 
 import numpy as np
+from app.services.vio_core import numba_accelerated as _nba
 from app.services.vio_core.math_utils import rot_to_quat, so3_exp
 
 
@@ -39,7 +40,13 @@ class NominalState:
         I = StateIndex
         self.p += dx[I.POS]
         self.v += dx[I.VEL]
-        self.R = self.R @ so3_exp(dx[I.ORI])  # Right Error State Injection
+        ori = dx[I.ORI]
+        dR = (
+            _nba.nb_so3_exp(np.ascontiguousarray(ori, dtype=np.float64))
+            if _nba.JIT_ENABLED
+            else so3_exp(ori)
+        )
+        self.R = self.R @ dR  # Right Error State Injection
         self.ba += dx[I.BA]
         self.bg += dx[I.BG]
         self.bg_hub += dx[I.BG_HUB]

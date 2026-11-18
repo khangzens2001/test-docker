@@ -69,9 +69,10 @@ def _enable_feature_diet(model):
             return
 
         orig_aggregator_forward = model.aggregator.forward
-        from vggt.models.aggregator import slice_expand_and_flatten
 
         def _optimized_aggregator_forward(imgs):
+            from vggt.models.aggregator import slice_expand_and_flatten
+
             B, S, C_in, H, W = imgs.shape
             imgs_norm = (imgs - model.aggregator._resnet_mean) / model.aggregator._resnet_std
             imgs_norm = imgs_norm.view(B * S, C_in, H, W)
@@ -1127,13 +1128,13 @@ def _run_covisible_multi_window_vggt(
     cols_all = harmonize_multi_window_rgb_exposure(pts_vio, cols_all, fidx_all)
 
     R0 = rots_u[0]
-    t0 = t_vios[0]
+    t0 = t_vios_refined[0]
     s_export = float(s_ref) if np.isfinite(s_ref) and s_ref > 1e-3 else 1.0
     pts_vggt = (((pts_vio - t0) @ R0) / s_export).astype(np.float32)
     ext_list = []
     for i in range(n_seq):
         R_w2c = rots_u[i].T @ R0
-        center = ((t_vios[i] - t0) @ R0) / s_export
+        center = ((t_vios_refined[i] - t0) @ R0) / s_export
         t_w2c = -R_w2c @ center
         ext_list.append(np.column_stack([R_w2c, t_w2c]))
     ext_np = np.stack(ext_list, axis=0).astype(np.float32)

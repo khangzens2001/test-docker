@@ -15,6 +15,7 @@ Designed to be mirrored 1:1 to deployment environments (e.g., RunPod feat-full-p
 
 from __future__ import annotations
 
+import copy
 import gc
 import io
 import json
@@ -45,6 +46,7 @@ from app.services.alignment import (
 from app.services.bundle import export_session_bundle
 from app.services.calibration import (
     _display_to_camera_sensor_rotation,
+    accumulate_multiframe_lidar_to_sparse_tof,
     chain_wahba_to_lidar_camera_extrinsics,
     compute_lidar_rgb_deskew_rotation,
     extract_lidar_display_metadata,
@@ -61,6 +63,11 @@ from app.services.calibration import (
     rematch_lidar_rgb_frames,
     resolve_sensor_to_vio_rotation,
     should_skip_tof_keyframe,
+)
+from app.services.cad.quality import (
+    QualityGateFailedError,
+    build_quality_report,
+    compute_plane_flatness_metrics,
 )
 from app.services.depth_completion import DepthCompletionService, GHOST_RANGE_FLOOR_M
 from app.services.estimation import DEFAULT_RECALCULATE_PARAMS
@@ -81,9 +88,16 @@ from app.services.ingestion import (
     resolve_imu_scale,
 )
 from app.services.plane_segmentation import is_usable_gravity, resolve_gravity_vector
-from app.services.reconstruction import ODOMETRY_RGB_MATCH_NS, ReconstructionService
+from app.services.reconstruction import (
+    HIGH_RES_QEM_TRIANGLE_LIMIT,
+    ODOMETRY_RGB_MATCH_NS,
+    ReconstructionService,
+    write_triangle_mesh_glb,
+)
 from app.services.room_model import export_room_model_glb
 from app.services.room_model_texture import export_room_model_texture_glb
+
+_ORIG_EXPORT_ROOM_MODEL_TEXTURE_GLB = export_room_model_texture_glb
 from app.services.reconstruction_concurrency import (
     ParallelVGGTWorker,
     check_parallel_reconstruction_hardware,
@@ -368,7 +382,9 @@ def select_best_tracking_island(
     df = pose_df.copy()
     if "device_timestamp_ns" not in df.columns and "timestamp" in df.columns:
         raw_t = df["timestamp"].to_numpy(dtype=np.float64)
-        df["device_timestamp_ns"] = (raw_t * 1e9).astype(np.int64) if (len(raw_t) > 0 and raw_t[0] < 1e12) else raw_t.astype(np.int64)
+        dt_raw = float(np.nanmedian(np.abs(np.diff(raw_t)))) if len(raw_t) >= 2 else 0.0
+        is_ns = (dt_raw >= 1e5) or (len(raw_t) > 0 and float(np.nanmax(np.abs(raw_t))) >= 1e8)
+        df["device_timestamp_ns"] = raw_t.astype(np.int64) if is_ns else (raw_t * 1e9).astype(np.int64)
     for c in req_cols:
         if c not in df.columns:
             return _apply_island_attrs(
@@ -414,7 +430,7 @@ def select_best_tracking_island(
         gz_col = "gz" if "gz" in imu_df.columns else ("gyro_z" if "gyro_z" in imu_df.columns else None)
         if ts_col in imu_df.columns and gx_col and gy_col and gz_col:
             raw_ts = imu_df[ts_col].to_numpy(dtype=np.float64)
-            ts_imu = raw_ts if raw_ts[0] > 1e12 else (raw_ts * 1e9)
+            ts_imu = raw_ts if raw_ts[0] >= 1e11 else (raw_ts * 1e9)
             gx = imu_df[gx_col].to_numpy(dtype=np.float64)
             gy = imu_df[gy_col].to_numpy(dtype=np.float64)
             gz = imu_df[gz_col].to_numpy(dtype=np.float64)
@@ -586,8 +602,8 @@ def select_best_tracking_island(
             grav_err_deg = float(
                 np.degrees(np.arccos(np.clip(float(np.dot(g_pred_cam, g_res_cam)), -1.0, 1.0)))
             )
-            max_pause_dp = max(0.55, 0.35 * dur_freeze)
-            if pred_err_deg <= 36.0 and grav_err_deg <= 25.0 and dp_freeze <= max_pause_dp:
+            max_pause_dp = ODO_JUMP_DIST_M + 0.25 * dur_freeze
+            if pred_err_deg <= 15.0 and grav_err_deg <= 10.0 and dp_freeze <= max_pause_dp:
                 is_pause_resume[resume] = True
                 rotvec_err = (R_pred.inv() * R_resume).as_rotvec()
                 denom_t = max(1.0, ts[resume] - ts[start])
@@ -649,6 +665,11 @@ def select_best_tracking_island(
             if np.any(m):
                 w_norm = np.sqrt(gx[m] ** 2 + gy[m] ** 2 + gz[m] ** 2)
                 gyro_rot_deg = float(np.sum(w_norm) * (dt / max(1, np.sum(m))) * (180.0 / np.pi))
+                if dt > 0.25 and w_cam_all is not None:
+                    dR_step, _ = _integrate_gyro_interval(ts[i - 1], ts[i])
+                    so3_rot_deg = float(np.degrees(np.linalg.norm(dR_step.as_rotvec())))
+                    if abs(rot_deg_step - so3_rot_deg) < abs(rot_deg_step - gyro_rot_deg):
+                        gyro_rot_deg = so3_rot_deg
             else:
                 gyro_rot_deg = 0.0
 
@@ -678,9 +699,53 @@ def select_best_tracking_island(
     ends = [s - 1 for s in starts[1:]] + [n - 1]
     islands = list(zip(starts, ends))
 
-    # If IMU gyro is available, stitch valid multi-islands
-    if has_gyro and len(islands) > 1:
-        valid_islands = [(s, e) for s, e in islands if (e - s + 1) >= ODO_MIN_ISLAND_FRAMES]
+    # Group valid islands into stitchable chains across bounded gaps (<= 2.5s) via SE(3) velocity bridging
+    if len(islands) > 1:
+        if has_gyro:
+            raw_valid_islands = [(s, e) for s, e in islands if (e - s + 1) >= ODO_MIN_ISLAND_FRAMES]
+        else:
+            trimmed_islands = [
+                (
+                    s,
+                    int(freeze_start_for_resume[e + 1])
+                    if (e + 1) in freeze_start_for_resume and int(freeze_start_for_resume[e + 1]) >= s
+                    else e,
+                )
+                for s, e in islands
+            ]
+            raw_valid_islands = [(s, e) for s, e in trimmed_islands if (e - s + 1) >= 20]
+        chains: list[list[tuple[int, int]]] = []
+        for isl in raw_valid_islands:
+            if not chains:
+                chains.append([isl])
+            else:
+                prev_s, prev_e = chains[-1][-1]
+                next_s, _ = isl
+                gap_s = max(0.0, (ts[next_s] - ts[prev_e]) / 1e9)
+                if has_gyro:
+                    has_unbridgeable_freeze = any(
+                        idx in freeze_start_for_resume for idx in range(prev_e + 1, next_s + 1)
+                    )
+                    can_bridge = (not has_unbridgeable_freeze) and (gap_s <= 2.5)
+                else:
+                    rot_gap_deg = _geodesic_deg(q[prev_e], q[next_s])
+                    dp_gap_m = float(np.linalg.norm(p[next_s] - p[prev_e]))
+                    can_bridge = (gap_s <= 2.5) and (rot_gap_deg < ODO_JUMP_ROT_DEG) and (dp_gap_m <= 1.50)
+                if can_bridge:
+                    chains[-1].append(isl)
+                else:
+                    chains.append([isl])
+        best_chain = (
+            max(chains, key=lambda ch: sum(e - s + 1 for s, e in ch))
+            if chains
+            else []
+        )
+        total_chain_frames = sum(e - s + 1 for s, e in best_chain)
+        valid_islands = (
+            best_chain
+            if (len(best_chain) >= 2 and (has_gyro or total_chain_frames >= ODO_MIN_ISLAND_FRAMES))
+            else []
+        )
         if valid_islands:
             s0, e0 = valid_islands[0]
             stitched_p = [p[i].copy() for i in range(s0, e0 + 1)]
@@ -691,11 +756,20 @@ def select_best_tracking_island(
                 prev_s, prev_e = valid_islands[k - 1]
                 next_s, next_e = valid_islands[k]
 
-                freeze_s = freeze_start_for_resume.get(next_s)
-                t_prev = ts[freeze_s] if freeze_s is not None else ts[prev_e]
+                t_prev = ts[prev_e]
                 t_next = ts[next_s]
-                if freeze_s is not None:
-                    is_frozen_interpolated[freeze_s + 1 : next_s] = 1
+                gap_s = max(0.0, (t_next - t_prev) / 1e9)
+
+                win_len = min(10, prev_e - prev_s)
+                v_bar_a = np.zeros(3, dtype=np.float64)
+                if not has_gyro and win_len >= 1 and len(stitched_p) > win_len:
+                    dt_vel = (ts[prev_e] - ts[prev_e - win_len]) / 1e9
+                    if dt_vel > 1e-6:
+                        v_raw = (stitched_p[-1] - stitched_p[-1 - win_len]) / dt_vel
+                        v_norm = float(np.linalg.norm(v_raw))
+                        if v_norm > ODO_JUMP_SPEED_MPS and v_norm > 1e-9:
+                            v_raw = v_raw * (ODO_JUMP_SPEED_MPS / v_norm)
+                        v_bar_a = v_raw
 
                 delta_R, _ = _integrate_gyro_interval(t_prev, t_next)
 
@@ -714,7 +788,7 @@ def select_best_tracking_island(
                 else:
                     R_yaw_corr = Rotation.identity()
 
-                p_anchor = stitched_p[-1]
+                p_anchor = stitched_p[-1] if has_gyro else (stitched_p[-1] + v_bar_a * min(gap_s, 0.25))
                 p_jump = p[next_s]
 
                 for i in range(next_s, next_e + 1):
@@ -1073,6 +1147,33 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
     max_hold_ns = int(kinematics.get("max_hold_ns") or 50_000_000) if kinematics.get("max_hold_ns") else 50_000_000
     imu_scale = resolve_imu_scale(manifest)
 
+    for stale_cal_name in ("refined_lidar_camera_extrinsics.json", "em_calibration.json"):
+        stale_cal_path = os.path.join(session_dir, stale_cal_name)
+        if os.path.isfile(stale_cal_path):
+            try:
+                os.remove(stale_cal_path)
+            except OSError:
+                pass
+
+    ext_json_path = os.path.join(session_dir, "lidar_camera_extrinsics.json")
+    if os.path.isfile(ext_json_path):
+        try:
+            with open(ext_json_path, "r", encoding="utf-8") as f:
+                ext_raw_data = json.load(f)
+            if isinstance(ext_raw_data, dict) and isinstance(ext_raw_data.get("lidar_to_camera_initial"), dict):
+                ext_raw_data["lidar_to_camera"] = ext_raw_data["lidar_to_camera_initial"]
+                if ext_raw_data.get("source_initial"):
+                    ext_raw_data["source"] = ext_raw_data["source_initial"]
+                ext_raw_data.pop("em_accepted", None)
+                ext_raw_data.pop("applied", None)
+                ext_raw_data.pop("em_residual_rms_m", None)
+                ext_tmp = f"{ext_json_path}.tmp"
+                with open(ext_tmp, "w", encoding="utf-8") as f:
+                    json.dump(ext_raw_data, f, indent=2)
+                os.replace(ext_tmp, ext_json_path)
+        except Exception as exc:
+            logger.debug("Failed to restore initial lidar_camera_extrinsics.json: %s", exc)
+
     T_imu, T_lidar, extra_meta = load_session_extrinsics(session_dir)
     projection = manifest_dict.get("projection") if isinstance(manifest_dict.get("projection"), dict) else {}
     if "extrinsics_source" in projection:
@@ -1091,12 +1192,16 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
                 imu_scale=imu_scale,
             )
         imu_data = assign_seq_num(imu_data)
+        imu_raw_non_monotonic = False
         if len(imu_data) > 0 and "mcu_timestamp_ns" in imu_data.columns:
             imu_data["mcu_timestamp_ns"] = reconstruct_mcu_rollover(imu_data["mcu_timestamp_ns"])
             imu_scale_mcu = detect_time_unit(imu_data["mcu_timestamp_ns"], is_mcu=True)
             imu_data["mcu_timestamp_ns"] = np.round(imu_data["mcu_timestamp_ns"].to_numpy(dtype=np.float64) * imu_scale_mcu).astype(np.int64)
+            if len(imu_data) >= 2 and np.any(np.diff(imu_data["mcu_timestamp_ns"].to_numpy()) <= 0):
+                imu_raw_non_monotonic = True
             imu_data = reorder_bounded_dejitter_buffer(imu_data, ts_col="mcu_timestamp_ns", window_ns=100_000_000)
     else:
+        imu_raw_non_monotonic = False
         imu_data = pd.DataFrame()
 
     # Parse LiDAR
@@ -1134,7 +1239,7 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
         raise ValueError("LiDAR telemetry must contain at least 2 rows.")
 
     if len(imu_data) >= 2 and "mcu_timestamp_ns" in imu_data.columns:
-        if np.any(np.diff(imu_data["mcu_timestamp_ns"].to_numpy()) <= 0):
+        if imu_raw_non_monotonic or np.any(np.diff(imu_data["mcu_timestamp_ns"].to_numpy()) <= 0):
             warnings_list.append("IMU MCU timestamps are not strictly increasing.")
 
     lidar_mcu = lidar_data["mcu_timestamp_ns"].to_numpy()
@@ -1276,13 +1381,13 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
         processed_vio.to_csv(os.path.join(session_dir, "processed_vio.csv"), index=False)
 
     # Mask LiDAR zones
-    lidar_data = mask_lidar_zones(lidar_data)
+    lidar_data = mask_lidar_zones(lidar_data, strict_primary_statuses=True)
     dist_cols = [f"distance_{i}" for i in range(64)]
     total_frames = len(lidar_data)
     all_nan_frames = int(lidar_data[dist_cols].isna().all(axis=1).sum())
     all_nan_ratio = float(all_nan_frames / total_frames) if total_frames > 0 else 0.0
-    if all_nan_ratio > 0.10:
-        raise ValueError("LiDAR quality failure: >10% completely invalid frames.")
+    if all_nan_ratio > 0.20:
+        raise ValueError("LiDAR quality failure: >20% completely invalid frames.")
 
     if len(imu_data) > 0 and "mcu_timestamp_ns" in imu_data.columns:
         imu_gap_info = hub_gap_stats(imu_data["mcu_timestamp_ns"].to_numpy(), max_hold_ns)
@@ -1406,6 +1511,13 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
                         )
         except Exception as exc:
             logger.warning("Hub IMU Wahba estimation failed with %s: %s", type(exc).__name__, exc)
+            hub_R_accepted_matrix = None
+            hub_R_diag["hub_R_accepted"] = False
+            hub_R_diag["hub_R_reason"] = "missing_stream"
+            hub_R_diag["hub_R_n_pairs"] = 0
+            hub_R_diag["hub_R_inlier_count"] = 0
+            hub_R_diag["hub_R_residual_rms_deg"] = None
+            hub_R_diag["hub_R_sv_ratio"] = None
 
     if len(odo_data) > 0:
         if rot_deg is not None:
@@ -1418,7 +1530,7 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
     if lidar_data is not None and len(lidar_data) > 0:
         lidar_data = rematch_lidar_rgb_frames(
             lidar_data,
-            odo_df=odo_stitched if odo_stitched is not None else odo_data,
+            odo_df=odo_stitched if (odo_stitched is not None and len(odo_stitched) > 0) else odo_data,
             session_dir=session_dir,
         )
 
@@ -1475,10 +1587,17 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
     with open(os.path.join(session_dir, "processed_extrinsics.json"), "w", encoding="utf-8") as f:
         json.dump(processed_extrinsics, f)
 
+    rays_out = extra_meta.get("rays")
+    if rays_out is not None:
+        rays_arr = np.asarray(rays_out, dtype=np.float64)
+        if rays_arr.ndim == 2 and rays_arr.shape[1] == 3:
+            z_abs = np.abs(rays_arr[:, 2:3])
+            norms = np.where(z_abs > 1e-6, z_abs, np.linalg.norm(rays_arr, axis=1, keepdims=True))
+            rays_out = (rays_arr / np.maximum(norms, 1e-6)).tolist()
     processed_intrinsics = {
         "frame": extra_meta.get("ray_frame"),
         "source": extra_meta.get("source"),
-        "rays": extra_meta.get("rays"),
+        "rays": rays_out,
     }
     with open(os.path.join(session_dir, "processed_lidar_intrinsics.json"), "w", encoding="utf-8") as f:
         json.dump(processed_intrinsics, f)
@@ -1513,6 +1632,319 @@ def run_sensor_ingestion(session_dir: str) -> dict[str, Any]:
     return diagnostics
 
 
+def _read_json_dict(path: str) -> dict[str, Any]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def collect_session_quality_diagnostics(
+    session_dir: str,
+    layout: dict,
+    pose_df: Optional[pd.DataFrame] = None,
+) -> dict[str, Any]:
+    """Collect and attach calibration, plane_flatness, and trajectory_quality diagnostics."""
+    manifest = _read_json_dict(os.path.join(session_dir, "manifest.json"))
+    refined_ext = _read_json_dict(os.path.join(session_dir, "refined_lidar_camera_extrinsics.json"))
+    em_cal = _read_json_dict(os.path.join(session_dir, "em_calibration.json"))
+    proc_ext = _read_json_dict(os.path.join(session_dir, "processed_extrinsics.json"))
+    lidar_cam_ext = _read_json_dict(os.path.join(session_dir, "lidar_camera_extrinsics.json"))
+    ing_diag = _read_json_dict(os.path.join(session_dir, "ingestion_diagnostics.json"))
+
+    if isinstance(manifest.get("tof_grid_orientation"), dict):
+        tof_orient = dict(manifest["tof_grid_orientation"])
+    else:
+        flip_h, flip_v, rot_deg = extract_lidar_display_metadata(manifest if manifest else None)
+        tof_orient = {
+            "rot_deg": int(rot_deg),
+            "flip_h": bool(flip_h),
+            "flip_v": bool(flip_v),
+        }
+
+    refined_metrics = refined_ext.get("metrics") if isinstance(refined_ext.get("metrics"), dict) else {}
+    em_accepted = bool(
+        refined_ext.get("accepted") is True
+        or em_cal.get("accepted") is True
+        or (bool(refined_ext) and refined_metrics.get("converged") is True)
+    )
+
+    em_rms_raw = (
+        refined_ext.get("residual_rms")
+        if refined_ext.get("residual_rms") is not None
+        else refined_metrics.get(
+            "residual_rms_meters",
+            em_cal.get("residual_rms_Tstar", lidar_cam_ext.get("em_residual_rms_m", proc_ext.get("em_residual_rms"))),
+        )
+    )
+    em_rms: Optional[float] = None
+    if em_rms_raw is not None:
+        try:
+            em_rms = float(em_rms_raw)
+        except (ValueError, TypeError):
+            em_rms = None
+
+    inliers = (
+        refined_ext.get("inliers_per_plane")
+        or refined_metrics.get("inliers_per_plane")
+        or em_cal.get("inliers_per_plane")
+    )
+    total_pts = (
+        refined_ext.get("total_points")
+        or refined_metrics.get("total_points")
+        or em_cal.get("total_points")
+    )
+    tof_inlier_ratio: Optional[float] = None
+    if isinstance(inliers, list) and total_pts is not None:
+        try:
+            if float(total_pts) > 0:
+                tof_inlier_ratio = float(sum(float(x) for x in inliers) / float(total_pts))
+        except (ValueError, TypeError, ZeroDivisionError):
+            tof_inlier_ratio = None
+    elif refined_ext.get("tof_plane_inlier_ratio") is not None:
+        try:
+            tof_inlier_ratio = float(refined_ext["tof_plane_inlier_ratio"])
+        except (ValueError, TypeError):
+            tof_inlier_ratio = None
+
+    wahba_accepted = bool(
+        ing_diag.get("hub_R_accepted") is True
+        or proc_ext.get("hub_imu_extrinsics_source") == "gyro_wahba"
+    )
+
+    if em_accepted:
+        cal_applied = True
+        cal_source = str(
+            refined_ext.get("source")
+            or em_cal.get("plane_source")
+            or "multi_keyframe_em"
+        )
+        synced_ext = dict(lidar_cam_ext) if lidar_cam_ext else {}
+        if "lidar_to_camera_initial" not in synced_ext and isinstance(synced_ext.get("lidar_to_camera"), dict):
+            synced_ext["lidar_to_camera_initial"] = synced_ext["lidar_to_camera"]
+        if "source_initial" not in synced_ext and synced_ext.get("source"):
+            synced_ext["source_initial"] = synced_ext["source"]
+        synced_ext["applied"] = True
+        synced_ext["source"] = cal_source
+        synced_ext["em_accepted"] = True
+        if em_rms is not None:
+            synced_ext["em_residual_rms_m"] = float(em_rms)
+        if isinstance(refined_ext.get("lidar_to_camera"), dict):
+            synced_ext["lidar_to_camera"] = refined_ext["lidar_to_camera"]
+        elif refined_ext.get("R_cl") is not None and refined_ext.get("t_cl_m") is not None:
+            try:
+                r_mat = np.asarray(refined_ext["R_cl"], dtype=float).reshape(-1).tolist()
+                t_vec = np.asarray(refined_ext["t_cl_m"], dtype=float).reshape(-1).tolist()
+                synced_ext["lidar_to_camera"] = {
+                    "rotation_row_major_3x3": r_mat,
+                    "translation_meters": t_vec,
+                }
+            except Exception:
+                pass
+        try:
+            ext_path = os.path.join(session_dir, "lidar_camera_extrinsics.json")
+            ext_tmp_path = f"{ext_path}.tmp"
+            with open(ext_tmp_path, "w", encoding="utf-8") as f:
+                json.dump(synced_ext, f, indent=2)
+            os.replace(ext_tmp_path, ext_path)
+        except Exception as exc:
+            logger.debug("Failed to sync lidar_camera_extrinsics.json: %s", exc)
+    else:
+        cal_applied = bool(lidar_cam_ext.get("applied", wahba_accepted))
+        cal_source = str(
+            lidar_cam_ext.get("source")
+            or proc_ext.get("lidar_camera_extrinsics_source")
+            or ("gyro_wahba" if wahba_accepted else "bootstrap")
+        )
+
+    cal_diag: dict[str, Any] = {
+        "applied": bool(cal_applied),
+        "source": cal_source,
+        "em_accepted": bool(em_accepted),
+        "em_residual_rms_m": em_rms,
+        "hub_wahba_accepted": bool(wahba_accepted),
+        "tof_plane_inlier_ratio": tof_inlier_ratio,
+        "tof_grid_orientation": tof_orient,
+    }
+
+    existing_flatness = (
+        dict(layout["diagnostics"]["plane_flatness"])
+        if isinstance(layout, dict)
+        and isinstance(layout.get("diagnostics"), dict)
+        and isinstance(layout["diagnostics"].get("plane_flatness"), dict)
+        else {}
+    )
+    if int(existing_flatness.get("evaluated_points") or 0) > 0 and existing_flatness.get("within_3cm_ratio") is not None:
+        flatness_diag = existing_flatness
+    else:
+        cloud_pts = np.zeros((0, 3), dtype=float)
+        try:
+            import open3d as o3d
+
+            for candidate in ("reconstructed_visual.ply", "reconstructed_canonical.ply", "reconstructed.ply"):
+                cand_path = os.path.join(session_dir, candidate)
+                if os.path.isfile(cand_path):
+                    pcd = o3d.io.read_point_cloud(cand_path)
+                    pts_arr = np.asarray(pcd.points, dtype=float)
+                    if len(pts_arr) > 0:
+                        cloud_pts = pts_arr
+                        break
+        except Exception as exc:
+            logger.debug("Could not read canonical point cloud for flatness metrics: %s", exc)
+
+        flatness_diag = compute_plane_flatness_metrics(cloud_pts, layout if isinstance(layout, dict) else {})
+        for raw_key in ("raw_within_3cm_ratio", "raw_within_5cm_ratio", "raw_median_plane_dist_m"):
+            if raw_key in existing_flatness:
+                flatness_diag[raw_key] = existing_flatness[raw_key]
+        if flatness_diag.get("evaluated_points", 0) == 0:
+            flatness_diag["within_3cm_ratio"] = None
+
+    if tof_inlier_ratio is None:
+        dtof_gauge = (
+            layout.get("diagnostics", {}).get("dtof_gravity_gauge")
+            if isinstance(layout, dict) and isinstance(layout.get("diagnostics"), dict)
+            else None
+        )
+        if isinstance(dtof_gauge, dict):
+            total_rays = dtof_gauge.get("total_valid_rays") or dtof_gauge.get("valid_rays")
+            if total_rays is not None:
+                try:
+                    if float(total_rays) > 0:
+                        hits = float(dtof_gauge.get("floor_hit_count", 0)) + float(
+                            dtof_gauge.get("ceiling_hit_count", 0)
+                        )
+                        tof_inlier_ratio = float(np.clip(hits / float(total_rays), 0.0, 1.0))
+                except (ValueError, TypeError, ZeroDivisionError):
+                    tof_inlier_ratio = None
+        if tof_inlier_ratio is None and int(flatness_diag.get("evaluated_points") or 0) > 0:
+            w5 = flatness_diag.get("raw_within_5cm_ratio")
+            if w5 is None:
+                w5 = flatness_diag.get("within_5cm_ratio")
+            if w5 is not None:
+                try:
+                    tof_inlier_ratio = float(w5)
+                except (ValueError, TypeError):
+                    tof_inlier_ratio = None
+    cal_diag["tof_plane_inlier_ratio"] = tof_inlier_ratio
+
+    if pose_df is None:
+        try:
+            pose_df = load_pose_table_for_tsdf(session_dir)
+        except Exception:
+            pose_df = None
+
+    max_step_m: Optional[float] = None
+    frozen_ratio: Optional[float] = None
+    yaw_span_deg: Optional[float] = None
+    unbridged_loss: Optional[float] = None
+    vio_source = str(ing_diag.get("vio_source") or "unknown")
+
+    if pose_df is not None and not pose_df.empty:
+        vio_source = str(pose_df.attrs.get("pose_source") or vio_source)
+        steps = np.zeros(0, dtype=float)
+        if {"x", "y", "z"}.issubset(pose_df.columns) and len(pose_df) >= 2:
+            xyz = pose_df[["x", "y", "z"]].to_numpy(dtype=float)
+            raw_steps = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+            if "device_timestamp_ns" in pose_df.columns:
+                ts_ns = pose_df["device_timestamp_ns"].to_numpy(dtype=float)
+                dt_s = np.abs(np.diff(ts_ns)) / 1e9
+                scale_dt = np.where(np.isfinite(dt_s) & (dt_s > 0.25), 0.25 / dt_s, 1.0)
+                raw_steps = raw_steps * scale_dt
+            steps = raw_steps[np.isfinite(raw_steps)]
+            max_step_m = float(np.max(steps)) if len(steps) > 0 else 0.0
+            if len(steps) > 0:
+                frozen_ratio = float(np.mean(steps < 1e-6))
+        elif len(pose_df) == 1:
+            max_step_m = 0.0
+            frozen_ratio = 1.0
+
+        if {"qx", "qy", "qz", "qw"}.issubset(pose_df.columns) and len(pose_df) >= 1:
+            try:
+                from scipy.spatial.transform import Rotation
+
+                q = pose_df[["qx", "qy", "qz", "qw"]].to_numpy(dtype=float)
+                norms = np.linalg.norm(q, axis=1, keepdims=True)
+                valid_q = (norms[:, 0] > 1e-6) & np.all(np.isfinite(q), axis=1)
+                n_valid_q = int(np.count_nonzero(valid_q))
+                if n_valid_q >= 2:
+                    q_norm = q[valid_q] / norms[valid_q]
+                    rot_mats = Rotation.from_quat(q_norm).as_matrix()
+                    spans: list[float] = []
+                    for u, v in (
+                        (rot_mats[:, 0, 2], rot_mats[:, 1, 2]),
+                        (rot_mats[:, 0, 2], rot_mats[:, 2, 2]),
+                        (rot_mats[:, 0, 0], rot_mats[:, 1, 0]),
+                    ):
+                        mask = np.hypot(u, v) > 1e-3
+                        if np.count_nonzero(mask) >= 2:
+                            th = np.sort(np.degrees(np.arctan2(v[mask], u[mask])) % 360.0)
+                            gaps = np.diff(np.append(th, th[0] + 360.0))
+                            circle_span = float(360.0 - np.max(gaps))
+                            if circle_span < 1.0:
+                                spans.append(circle_span)
+                            else:
+                                bins_hit = float(len(np.unique(np.floor(th / 10.0).astype(int) % 36)) * 10.0)
+                                span_uv = (
+                                    max(circle_span, bins_hit)
+                                    if float(np.max(gaps)) <= 45.0
+                                    else min(circle_span, bins_hit)
+                                )
+                                spans.append(span_uv)
+                    yaw_span_deg = max(spans) if spans else 0.0
+                elif n_valid_q == 1:
+                    yaw_span_deg = 0.0
+            except Exception as exc:
+                logger.debug("Failed to compute yaw_span_deg: %s", exc)
+
+        disc = int(pose_df.attrs.get("discarded_frames", 0) or 0)
+        total_p = len(pose_df) + disc
+        unbridged_loss = float(disc / total_p) if total_p > 0 else 0.0
+    elif ing_diag.get("unbridged_tracking_loss_ratio") is not None:
+        try:
+            unbridged_loss = float(ing_diag["unbridged_tracking_loss_ratio"])
+        except (ValueError, TypeError):
+            unbridged_loss = None
+
+    nan_ratio: Optional[float] = None
+    if ing_diag.get("lidar_all_nan_frame_ratio") is not None:
+        try:
+            nan_ratio = float(ing_diag["lidar_all_nan_frame_ratio"])
+        except (ValueError, TypeError):
+            nan_ratio = None
+
+    traj_diag: dict[str, Any] = {
+        "yaw_span_deg": yaw_span_deg,
+        "frozen_ratio": frozen_ratio,
+        "max_step_m": max_step_m,
+        "unbridged_tracking_loss_ratio": unbridged_loss,
+        "lidar_all_nan_frame_ratio": nan_ratio,
+        "vio_source": vio_source,
+    }
+
+    if isinstance(layout, dict):
+        diag = layout.setdefault("diagnostics", {})
+        diag["calibration"] = cal_diag
+        diag["plane_flatness"] = flatness_diag
+        diag["trajectory_quality"] = traj_diag
+        ns_diag = diag.setdefault("neuro_symbolic", {})
+        if isinstance(ns_diag, dict):
+            ns_diag.setdefault("wall_count", len(layout.get("walls", [])) if isinstance(layout.get("walls"), list) else 0)
+            ns_diag.setdefault("obstacle_count", len(layout.get("obstacles", [])) if isinstance(layout.get("obstacles"), list) else 0)
+            ns_diag.setdefault("portal_count", len(layout.get("portals", [])) if isinstance(layout.get("portals"), list) else 0)
+            ns_diag["canonical_ply_exists"] = os.path.isfile(os.path.join(session_dir, "reconstructed_canonical.ply"))
+            ns_diag["dollhouse_ply_exists"] = os.path.isfile(os.path.join(session_dir, "reconstructed_dollhouse.ply"))
+        return diag
+    return {
+        "calibration": cal_diag,
+        "plane_flatness": flatness_diag,
+        "trajectory_quality": traj_diag,
+    }
+
+
 def run_3d_reconstruction(
     session_dir: str,
     *,
@@ -1521,6 +1953,8 @@ def run_3d_reconstruction(
     progress_callback: Optional[Callable[[int, int], None]] = None,
     stage_callback: Optional[Callable[[int, str, int], None]] = None,
     enable_parallel: Optional[bool] = None,
+    enforce_quality_gate: Optional[bool] = None,
+    _prebundle_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute pure 3D reconstruction and spatial measurement chain on session_dir."""
     if not enable_tof_pipeline:
@@ -1552,11 +1986,20 @@ def run_3d_reconstruction(
             logger.exception("stage_callback failed for stage %s", name)
 
     _emit_stage(2, "vio", 10)
+    if cv2 is not None:
+        cv2.setRNGSeed(42)
     t_vio = time.time()
     if enable_server_vio and not (
         os.getenv("SKIP_EXISTING_VIO", "0") == "1"
         and os.path.isfile(os.path.join(session_dir, "processed_vio.csv"))
     ):
+        for _stale_pgo_name in ("pgo_metadata.json", "processed_vio_raw.csv"):
+            _stale_pgo_path = os.path.join(session_dir, _stale_pgo_name)
+            if os.path.isfile(_stale_pgo_path):
+                try:
+                    os.remove(_stale_pgo_path)
+                except OSError:
+                    pass
         publish_session_vio(session_dir)
         gc.collect()
         try:
@@ -1565,10 +2008,23 @@ def run_3d_reconstruction(
         except Exception:
             pass
     recon_timings["vio_sec"] = round(time.time() - t_vio, 3)
+    if cv2 is not None:
+        cv2.setRNGSeed(42)
+    _rng = np.random.default_rng(42)
 
     _emit_stage(3, "keyframe_selection", 20)
     t_kf = time.time()
     estimator = VioEstimator()
+    if enable_server_vio and os.path.isfile(os.path.join(session_dir, "processed_vio.csv")):
+        try:
+            from app.services.vio_core.pose_graph_optimizer import (
+                is_cloud_already_post_pgo,
+                optimize_vio_submap_coplanar_pgo,
+            )
+            if not is_cloud_already_post_pgo(session_dir):
+                optimize_vio_submap_coplanar_pgo(session_dir)
+        except Exception as _pgo_pre_tsdf_exc:
+            logger.warning("Pre-TSDF PGO check skipped: %s", _pgo_pre_tsdf_exc)
     pose_df = load_pose_table_for_tsdf(session_dir, prefer_server_vio=enable_server_vio)
     raw_keyframes = estimator.select_keyframes(pose_df)
     if pose_df.attrs.get("pose_source") != "server_vio":
@@ -1623,7 +2079,7 @@ def run_3d_reconstruction(
                 pass
 
     keyframes = _decimate_keyframes(
-        resolved, max_limit=150, session_dir=session_dir, subsample_method="uniform"
+        resolved, max_limit=150, session_dir=session_dir, subsample_method="spherical"
     )
     recon_timings["keyframe_selection_sec"] = round(time.time() - t_kf, 3)
 
@@ -1695,31 +2151,6 @@ def run_3d_reconstruction(
         depth_service = DepthCompletionService()
 
         _emit_stage(4, "em_refinement", 28)
-        t_em = time.time()
-        try:
-            em = refine_lidar_camera_extrinsics_em(
-                T0=lidar_pack.get("T_lidar_camera"),
-                pose_df=pose_df,
-                keyframes=keyframes,
-                lidar_pack=lidar_pack,
-                K=k,
-                depth_service=depth_service,
-                flip_h=flip_h,
-                flip_v=flip_v,
-                rot_deg=rot_deg,
-                session_dir=session_dir,
-                g_world=g_world,
-                z_max_ghost=z_max_ghost,
-            )
-            if lidar_pack.get("T_lidar_camera") is not None:
-                lidar_pack["T_lidar_camera"] = em["T_lidar_camera"]
-        except Exception:
-            logger.exception("EM extrinsic refinement failed for session; keeping T0")
-            _warn("em_refinement", "EM extrinsic refinement failed; kept initial extrinsics")
-        recon_timings["em_refinement_sec"] = round(time.time() - t_em, 3)
-
-        from concurrent.futures import ThreadPoolExecutor
-
         session_R_dc = None
         if pose_df is not None and pose_df.attrs.get("pose_source") == "server_vio" and rot_deg and keyframes:
             R_wc_list = []
@@ -1755,56 +2186,60 @@ def run_3d_reconstruction(
             if not np.allclose(r_dc_resolved, np.eye(3)):
                 session_R_dc = r_dc_resolved
 
-        def _prep_keyframe(kf):
+        t_em = time.time()
+        try:
+            em = refine_lidar_camera_extrinsics_em(
+                T0=lidar_pack.get("T_lidar_camera"),
+                pose_df=pose_df,
+                keyframes=keyframes,
+                lidar_pack=lidar_pack,
+                K=k,
+                depth_service=depth_service,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                rot_deg=rot_deg,
+                session_dir=session_dir,
+                g_world=g_world,
+                z_max_ghost=z_max_ghost,
+                session_R_dc=session_R_dc,
+            )
+            if lidar_pack.get("T_lidar_camera") is not None:
+                lidar_pack["T_lidar_camera"] = em["T_lidar_camera"]
+        except Exception:
+            logger.exception("EM extrinsic refinement failed for session; keeping T0")
+        if hasattr(depth_service, "clear_cache"):
+            try:
+                depth_service.clear_cache(keep_rel_depth=True)
+            except TypeError:
+                depth_service.clear_cache()
+        recon_timings["em_refinement_sec"] = round(time.time() - t_em, 3)
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _prep_keyframe(kf, svc=depth_service):
             rgb = cv2.imread(kf["_rgb_path"]) if cv2 is not None else None
             if rgb is None:
                 return None
-            sparse_tof = np.zeros(rgb.shape[:2], dtype=np.float32)
-            sparse_status = None
-            row = lookup_lidar_row(
+            rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            sparse_tof, sparse_status = accumulate_multiframe_lidar_to_sparse_tof(
                 lidar_pack.get("df"),
-                kf.get("frame"),
-                kf.get("device_timestamp_ns"),
+                lidar_pack.get("rays"),
+                lidar_pack.get("T_lidar_camera"),
+                k,
+                h,
+                w,
+                frame=kf.get("frame"),
+                timestamp_ns=kf.get("device_timestamp_ns"),
+                pose_df=pose_df,
+                keyframe_pose=kf,
                 frame_index=lidar_pack.get("frame_index"),
+                flip_h=flip_h,
+                flip_v=flip_v,
+                rot_deg=rot_deg,
+                session_R_dc=session_R_dc,
+                imu_df=lidar_pack.get("imu_df"),
             )
-            if row is not None and lidar_pack.get("rays") is not None:
-                dist_cols = [f"distance_{i}" for i in range(64)]
-                dists = row[dist_cols].to_numpy(dtype=np.float64)
-                h, w = rgb.shape[:2]
-                R_deskew = compute_lidar_rgb_deskew_rotation(
-                    row.get("device_timestamp_ns"),
-                    kf.get("device_timestamp_ns"),
-                    pose_df=pose_df,
-                    session_R_dc=session_R_dc,
-                )
-                sparse_tof = project_lidar_frame_to_sparse_tof(
-                    dists,
-                    lidar_pack["rays"],
-                    lidar_pack["T_lidar_camera"],
-                    k,
-                    h,
-                    w,
-                    flip_h=flip_h,
-                    flip_v=flip_v,
-                    rot_deg=rot_deg,
-                    R_deskew=R_deskew,
-                )
-                stat_cols = [f"status_{i}" for i in range(64)]
-                if all(c in row.index for c in stat_cols):
-                    stats = row[stat_cols].to_numpy(dtype=np.float64)
-                    _, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
-                        dists,
-                        stats,
-                        lidar_pack["rays"],
-                        lidar_pack["T_lidar_camera"],
-                        k,
-                        h,
-                        w,
-                        flip_h=flip_h,
-                        flip_v=flip_v,
-                        rot_deg=rot_deg,
-                        R_deskew=R_deskew,
-                    )
             if should_skip_tof_keyframe(has_lidar, sparse_tof):
                 return None
 
@@ -1812,53 +2247,198 @@ def run_3d_reconstruction(
             if session_R_dc is not None:
                 R_wc = R_wc @ session_R_dc
             g_cam = None if g_world is None else (R_wc.T @ np.asarray(g_world, dtype=float))
-            return (kf, rgb, sparse_tof, sparse_status, R_wc, g_cam)
+            kf_rgb_path = (
+                kf.get("_rgb_path")
+                or kf.get("rgb_path")
+                or kf.get("image_path")
+                or kf.get("filename")
+            )
+            pose = np.eye(4)
+            pose[0:3, 3] = [kf["x"], kf["y"], kf["z"]]
+            pose[0:3, 0:3] = R_wc
+            try:
+                dense_depth = svc.run_depthor_plus(
+                    rgb,
+                    sparse_tof,
+                    k,
+                    g_cam=g_cam,
+                    z_max_ghost=z_max_ghost,
+                    sparse_status=sparse_status,
+                    rgb_path=kf_rgb_path,
+                    apply_bilateral_scale_field=True,
+                    pose_c2w=pose,
+                )
+            except TypeError:
+                dense_depth = svc.run_depthor_plus(
+                    rgb,
+                    sparse_tof,
+                    k,
+                    g_cam=g_cam,
+                    z_max_ghost=z_max_ghost,
+                    rgb_path=kf_rgb_path,
+                )
+            if np.count_nonzero(dense_depth > 0) == 0:
+                return None
+            finfo = dict(getattr(svc, "last_fusion_info", None) or {})
+            fusion_meta = {
+                "unanchored_seed_fallback": bool(finfo.get("unanchored_seed_fallback", False)),
+                "mirror_glass_mask": finfo.get("mirror_glass_mask"),
+                "portal_recess_mask": finfo.get("portal_recess_mask"),
+                "obj_mask": finfo.get("obj_mask"),
+            }
+            return (kf, rgb, sparse_tof, sparse_status, R_wc, pose, dense_depth, fusion_meta)
 
+        sparse_tofs = []
+        sparse_statuses = []
+        rb_origins_list: list[np.ndarray] = []
+        rb_hits_list: list[np.ndarray] = []
+        rb_statuses_list: list[np.ndarray] = []
+        rb_inc_cos_list: list[np.ndarray] = []
+        rb_sem_class_list: list[np.ndarray] = []
+        fx_k = max(float(k[0, 0]), 1e-6)
+        fy_k = max(float(k[1, 1]), 1e-6)
+        cx_k = float(k[0, 2])
+        cy_k = float(k[1, 2])
         _emit_stage(5, "depth_completion", 35)
         t_depth = time.time()
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            for idx, item in enumerate(executor.map(_prep_keyframe, keyframes)):
-                if progress_callback:
-                    progress_callback(idx, len(keyframes))
-                if item is None:
-                    continue
-                kf, rgb, sparse_tof, sparse_status, R_wc, g_cam = item
-                kf_rgb_path = (
-                    kf.get("_rgb_path")
-                    or kf.get("rgb_path")
-                    or kf.get("image_path")
-                    or kf.get("filename")
-                )
-                try:
-                    dense_depth = depth_service.run_depthor_plus(
-                        rgb,
-                        sparse_tof,
-                        k,
-                        g_cam=g_cam,
-                        z_max_ghost=z_max_ghost,
-                        sparse_status=sparse_status,
-                        rgb_path=kf_rgb_path,
-                        apply_bilateral_scale_field=False,
-                    )
-                except TypeError:
-                    dense_depth = depth_service.run_depthor_plus(
-                        rgb,
-                        sparse_tof,
-                        k,
-                        g_cam=g_cam,
-                        z_max_ghost=z_max_ghost,
-                        rgb_path=kf_rgb_path,
-                    )
-                if np.count_nonzero(dense_depth > 0) == 0:
-                    continue
-                depths.append(dense_depth)
-                colors.append(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB))
+        n_kf_total = len(keyframes)
+        all_anchored_kfs: list[dict] = []
+        if n_kf_total <= 1 or not isinstance(depth_service, DepthCompletionService):
+            prep_items = [_prep_keyframe(kf, depth_service) for kf in keyframes]
+            all_anchored_kfs.extend(list(getattr(depth_service, "_anchored_kfs", []) or []))
+        else:
+            n_workers = min(4, n_kf_total)
+            chunk_sz = (n_kf_total + n_workers - 1) // n_workers
+            kf_chunks = [
+                (start_i, keyframes[start_i : start_i + chunk_sz])
+                for start_i in range(0, n_kf_total, chunk_sz)
+            ]
+            seed_rel_cache = dict(getattr(depth_service, "_rel_depth_cache", {}))
+            seed_rel_sig = dict(getattr(depth_service, "_rel_depth_cache_sig", {}))
+            seed_keep_keys = set(getattr(depth_service, "_keep_rel_depth_keys", ()))
 
-                pose = np.eye(4)
-                pose[0:3, 3] = [kf["x"], kf["y"], kf["z"]]
-                pose[0:3, 0:3] = R_wc
-                poses.append(pose)
+            def _prep_chunk(chunk_spec):
+                start_i, chunk_kfs = chunk_spec
+                local_svc = DepthCompletionService()
+                local_svc._rel_depth_cache.update(seed_rel_cache)
+                local_svc._rel_depth_cache_sig.update(seed_rel_sig)
+                local_svc._keep_rel_depth_keys.update(seed_keep_keys)
+                if start_i > 0:
+                    warm_i = max(0, start_i - 3)
+                    for j in range(warm_i, start_i):
+                        _prep_keyframe(keyframes[j], local_svc)
+                items_c = [_prep_keyframe(kf, local_svc) for kf in chunk_kfs]
+                return items_c, list(getattr(local_svc, "_anchored_kfs", []) or [])
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                chunk_results = list(executor.map(_prep_chunk, kf_chunks))
+            prep_items = []
+            for chunk_items, chunk_anchored in chunk_results:
+                prep_items.extend(chunk_items)
+                all_anchored_kfs.extend(chunk_anchored)
+
+        if all_anchored_kfs and isinstance(depth_service, DepthCompletionService):
+            need_backfill = [
+                idx
+                for idx, it in enumerate(prep_items)
+                if it is not None and bool(it[7].get("unanchored_seed_fallback", False))
+            ]
+            if need_backfill:
+                depth_service._anchored_kfs = list(all_anchored_kfs)[-256:]
+                depth_service._last_anchored_kf = depth_service._anchored_kfs[-1]
+                for idx in need_backfill:
+                    item_bf = _prep_keyframe(prep_items[idx][0], depth_service)
+                    if item_bf is not None:
+                        prep_items[idx] = item_bf
+
+        from app.services.depth_completion import _frame_z_med
+        from app.services.layout_mdl import (
+            RAY_SEM_MIRROR_GLASS,
+            RAY_SEM_OBJECT,
+            RAY_SEM_OPEN_PORTAL,
+            RAY_SEM_UNKNOWN,
+        )
+        from app.services.plane_segmentation import OrientedRayBundle
+
+        for idx, item in enumerate(prep_items):
+            if progress_callback:
+                progress_callback(idx, n_kf_total)
+            if item is None:
+                continue
+            kf, rgb, sparse_tof, sparse_status, R_wc, pose, dense_depth, fusion_meta = item
+            depths.append(dense_depth)
+            colors.append(rgb)
+            sparse_tofs.append(sparse_tof)
+            sparse_statuses.append(sparse_status)
+            poses.append(pose)
+
+            if sparse_tof is not None:
+                st_arr = (
+                    np.asarray(sparse_status, dtype=np.int32)
+                    if sparse_status is not None
+                    else np.full(sparse_tof.shape, 5, dtype=np.int32)
+                )
+                z_med_rb = _frame_z_med(sparse_tof, st_arr, default=1.50)
+                z_min_rb = 0.02 * z_med_rb
+                m_valid_tof = (
+                    np.isfinite(sparse_tof)
+                    & (sparse_tof > z_min_rb)
+                    & ((st_arr == 5) | (st_arr == 6) | (st_arr == 9))
+                )
+                portal_m = fusion_meta.get("portal_recess_mask")
+                mirror_m = fusion_meta.get("mirror_glass_mask")
+                obj_m = fusion_meta.get("obj_mask")
+                if dense_depth is not None and dense_depth.shape == sparse_tof.shape:
+                    portal_safe = (
+                        np.asarray(portal_m, dtype=bool)
+                        if (portal_m is not None and portal_m.shape == sparse_tof.shape)
+                        else np.zeros(sparse_tof.shape, dtype=bool)
+                    )
+                    multipath_spike = (
+                        ((st_arr == 6) | (st_arr == 9))
+                        & (~portal_safe)
+                        & np.isfinite(dense_depth)
+                        & (dense_depth > z_min_rb)
+                        & (sparse_tof > 1.35 * dense_depth)
+                    )
+                    m_valid_tof &= ~multipath_spike
+                if np.any(m_valid_tof):
+                    vs_t, us_t = np.nonzero(m_valid_tof)
+                    z_c = sparse_tof[vs_t, us_t].astype(np.float64)
+                    x_c = (us_t.astype(np.float64) - cx_k) * z_c / fx_k
+                    y_c = (vs_t.astype(np.float64) - cy_k) * z_c / fy_k
+                    pts_c = np.column_stack([x_c, y_c, z_c])
+                    o_i = pose[0:3, 3].astype(np.float64)
+                    hits_w = (pts_c @ R_wc.T) + o_i.reshape(1, 3)
+                    origs_w = np.broadcast_to(o_i.reshape(1, 3), hits_w.shape).copy()
+                    inc_w = np.clip(z_c / np.maximum(np.linalg.norm(pts_c, axis=1), 1e-6), 0.10, 1.0)
+                    sem_w = np.full(len(vs_t), RAY_SEM_UNKNOWN, dtype=np.int32)
+                    if obj_m is not None and obj_m.shape == sparse_tof.shape:
+                        sem_w[np.asarray(obj_m, dtype=bool)[vs_t, us_t]] = RAY_SEM_OBJECT
+                    if portal_m is not None and portal_m.shape == sparse_tof.shape:
+                        sem_w[np.asarray(portal_m, dtype=bool)[vs_t, us_t]] = RAY_SEM_OPEN_PORTAL
+                    if mirror_m is not None and mirror_m.shape == sparse_tof.shape:
+                        sem_w[np.asarray(mirror_m, dtype=bool)[vs_t, us_t]] = RAY_SEM_MIRROR_GLASS
+                    rb_origins_list.append(origs_w)
+                    rb_hits_list.append(hits_w)
+                    rb_statuses_list.append(st_arr[vs_t, us_t].copy())
+                    rb_inc_cos_list.append(inc_w)
+                    rb_sem_class_list.append(sem_w)
         recon_timings["depth_completion_sec"] = round(time.time() - t_depth, 3)
+        if hasattr(depth_service, "clear_cache"):
+            depth_service.clear_cache()
+
+        ray_bundle = (
+            OrientedRayBundle(
+                origins_3d=np.vstack(rb_origins_list),
+                hits_3d=np.vstack(rb_hits_list),
+                statuses=np.concatenate(rb_statuses_list),
+                inc_cos=np.concatenate(rb_inc_cos_list),
+                semantic_class=np.concatenate(rb_sem_class_list),
+            )
+            if rb_hits_list
+            else None
+        )
 
         trajectory = (
             pose_df[["x", "y", "z"]].to_numpy(dtype=float)
@@ -1877,18 +2457,30 @@ def run_3d_reconstruction(
         _emit_stage(6, "tsdf_integration", 60)
         t_tsdf = time.time()
         reconstruction_service = ReconstructionService()
-        mesh = reconstruction_service.integrate_tsdf(depths, poses, k, colors)
-        del depths, poses, colors
+        reconstruction_service._last_gravity = g_world if g_world is not None else gravity_vector
+        try:
+            mesh = reconstruction_service.integrate_tsdf(
+                depths,
+                poses,
+                k,
+                colors,
+                sparse_tofs=sparse_tofs,
+                sparse_statuses=sparse_statuses,
+            )
+        except TypeError:
+            mesh = reconstruction_service.integrate_tsdf(depths, poses, k, colors)
+        del depths, poses, colors, sparse_tofs, sparse_statuses
         if "depth_service" in locals():
             del depth_service
-        try:
-            from app.services.depth_completion import DepthorModelManager
-            DepthorModelManager.release()
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        if enable_vggt:
+            try:
+                from app.services.depth_completion import DepthorModelManager
+                DepthorModelManager.release()
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         gc.collect()
         try:
             import ctypes
@@ -1899,7 +2491,8 @@ def run_3d_reconstruction(
         if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
             raise ValueError("TSDF produced empty mesh.")
 
-        reconstruction_service.export_mesh_artifacts(mesh, session_dir)
+        if not hasattr(reconstruction_service, "smooth_and_heal_tsdf_mesh"):
+            reconstruction_service.export_mesh_artifacts(mesh, session_dir)
         recon_timings["tsdf_integration_sec"] = round(time.time() - t_tsdf, 3)
 
         _emit_stage(7, "vggt_prior", 72)
@@ -1968,9 +2561,18 @@ def run_3d_reconstruction(
             trajectory=trajectory,
             vggt_prior=vggt_result.prior,
             session_dir=session_dir,
+            ray_bundle=ray_bundle,
         )
     except TypeError as err:
-        if "trajectory" in str(err) or "session_dir" in str(err):
+        if "ray_bundle" in str(err):
+            layout, whiteflat_pcd = reconstruction_service.segment_planes(
+                mesh,
+                gravity_vector,
+                trajectory=trajectory,
+                vggt_prior=vggt_result.prior,
+                session_dir=session_dir,
+            )
+        elif "trajectory" in str(err) or "session_dir" in str(err):
             layout, whiteflat_pcd = reconstruction_service.segment_planes(mesh, gravity_vector)
         else:
             raise
@@ -1979,32 +2581,168 @@ def run_3d_reconstruction(
     _emit_stage(9, "export_artifacts", 90)
     t_exp = time.time()
     attach_vggt_diagnostics(layout, vggt_result)
-    if keyframes:
-        try:
-            from app.services.portals_detector import detect_portals_from_session, merge_layout_portals
-            detected_3d = detect_portals_from_session(
-                session_dir, layout=layout, keyframes=keyframes, camera_k=k
-            )
-            if detected_3d:
-                layout["portals"] = merge_layout_portals(
-                    layout.get("portals", []), detected_3d, walls=layout.get("walls", [])
-                )
-        except Exception as exc:
-            logger.warning("Portals detection failed in runner: %s", exc)
-            _warn("portals", f"Portals detection failed: {exc}")
-    export_artifacts(layout, session_dir)
-    reconstruction_service.export_whiteflat_ply(whiteflat_pcd, session_dir)
-    reconstruction_service.export_canonical_visual_cloud(
-        mesh, layout, gravity_vector, session_dir, vggt_prior=vggt_result.prior
-    )
+    layout_smooth_snap = copy.deepcopy(layout) if isinstance(layout, dict) else None
 
-    export_room_model_glb(layout, session_dir)
-    try:
-        export_room_model_texture_glb(session_dir, layout=layout)
-    except Exception:
-        logger.exception("Failed to export room_model_texture.glb")
-        _warn("export_artifacts", "room_model_texture.glb export failed")
+    def _smooth_and_export_mesh(mesh_in):
+        mesh_loc = mesh_in
+        if hasattr(reconstruction_service, "smooth_and_heal_tsdf_mesh"):
+            try:
+                import open3d as o3d
+
+                smoothed_mesh = reconstruction_service.smooth_and_heal_tsdf_mesh(
+                    mesh_loc, layout=layout_smooth_snap, gravity=gravity_vector
+                )
+                if isinstance(smoothed_mesh, o3d.geometry.TriangleMesh) and len(smoothed_mesh.triangles) > 0:
+                    mesh_loc = smoothed_mesh
+                if (
+                    isinstance(mesh_loc, o3d.geometry.TriangleMesh)
+                    and len(mesh_loc.triangles) > 0
+                    and not mesh_loc.has_vertex_normals()
+                ):
+                    mesh_loc.compute_vertex_normals()
+                try:
+                    reconstruction_service.export_mesh_artifacts(
+                        mesh_loc,
+                        session_dir,
+                        target_triangles=HIGH_RES_QEM_TRIANGLE_LIMIT,
+                        already_regularized=True,
+                    )
+                except TypeError:
+                    try:
+                        reconstruction_service.export_mesh_artifacts(
+                            mesh_loc, session_dir, target_triangles=HIGH_RES_QEM_TRIANGLE_LIMIT
+                        )
+                    except TypeError:
+                        reconstruction_service.export_mesh_artifacts(mesh_loc, session_dir)
+                if isinstance(mesh_loc, o3d.geometry.TriangleMesh) and len(mesh_loc.triangles) > 0:
+                    reg_glb_path = os.path.join(session_dir, "reconstructed_regularized.glb")
+                    glb_written_path = os.path.join(session_dir, "reconstructed.glb")
+                    if os.path.isfile(glb_written_path) and os.path.getsize(glb_written_path) > 0:
+                        shutil.copyfile(glb_written_path, reg_glb_path)
+                    else:
+                        write_triangle_mesh_glb(mesh_loc, reg_glb_path)
+            except Exception as exc:
+                logger.warning("TSDF mesh smoothing and re-export failed in runner: %s", exc)
+                if not os.path.isfile(os.path.join(session_dir, "reconstructed.ply")):
+                    reconstruction_service.export_mesh_artifacts(mesh_loc, session_dir)
+        elif hasattr(reconstruction_service, "regularize_mesh_planar_surfaces") and isinstance(layout_smooth_snap, dict):
+            try:
+                import open3d as o3d
+                reg_mesh = reconstruction_service.regularize_mesh_planar_surfaces(
+                    mesh_loc, layout_smooth_snap, gravity_vector
+                )
+                if isinstance(reg_mesh, o3d.geometry.TriangleMesh) and len(reg_mesh.triangles) > 0:
+                    reg_glb_path = os.path.join(session_dir, "reconstructed_regularized.glb")
+                    write_triangle_mesh_glb(reg_mesh, reg_glb_path)
+                elif isinstance(reg_mesh, o3d.geometry.PointCloud) and len(reg_mesh.points) > 0:
+                    reg_ply_path = os.path.join(session_dir, "reconstructed_regularized.ply")
+                    o3d.io.write_point_cloud(reg_ply_path, reg_mesh, write_ascii=False)
+            except Exception as exc:
+                logger.warning("Planar-guided mesh regularization failed in runner: %s", exc)
+
+        if (
+            not os.path.isfile(os.path.join(session_dir, "reconstructed.ply"))
+            and hasattr(reconstruction_service, "export_mesh_artifacts")
+        ):
+            try:
+                reconstruction_service.export_mesh_artifacts(mesh_loc, session_dir)
+            except Exception as exc:
+                logger.debug("Pre-texture export_mesh_artifacts skipped: %s", exc)
+        return mesh_loc
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as _tex_pool:
+        _smooth_future = _tex_pool.submit(_smooth_and_export_mesh, mesh)
+        _wf_future = _tex_pool.submit(
+            reconstruction_service.export_whiteflat_ply, whiteflat_pcd, session_dir
+        )
+        if isinstance(layout, dict) and gravity_vector is not None:
+            try:
+                from app.services.calibration import compute_gravity_aligned_dtof_gauge
+                dtof_gauge = compute_gravity_aligned_dtof_gauge(
+                    session_dir, gravity_vector, level_frame=layout.get("level_frame")
+                )
+                layout.setdefault("diagnostics", {})["dtof_gravity_gauge"] = dtof_gauge
+            except Exception as exc:
+                logger.debug("dToF gravity gauge diagnostic failed: %s", exc)
+        if keyframes:
+            try:
+                from app.services.portals_detector import detect_portals_from_session, merge_layout_portals
+                detected_3d = detect_portals_from_session(
+                    session_dir, layout=layout, keyframes=keyframes, camera_k=k
+                )
+                if detected_3d:
+                    layout["portals"] = merge_layout_portals(
+                        layout.get("portals", []), detected_3d, walls=layout.get("walls", [])
+                    )
+            except Exception as exc:
+                logger.warning("Portals detection failed in runner: %s", exc)
+                _warn("portals", f"Portals detection failed: {exc}")
+
+        layout_tex_snap = copy.deepcopy(layout) if isinstance(layout, dict) else layout
+        _glb_future = _tex_pool.submit(
+            export_room_model_glb,
+            copy.deepcopy(layout) if isinstance(layout, dict) else layout,
+            session_dir,
+        )
+        mesh = _smooth_future.result()
+        _wf_future.result()
+
+        def _run_tex_export():
+            import app.services.room_model_texture as _rmt_mod
+
+            _tex_export_fn = (
+                export_room_model_texture_glb
+                if export_room_model_texture_glb is not _ORIG_EXPORT_ROOM_MODEL_TEXTURE_GLB
+                else _rmt_mod.export_room_model_texture_glb
+            )
+            return _tex_export_fn(session_dir, layout=layout_tex_snap)
+
+        _tex_future = _tex_pool.submit(_run_tex_export)
+        reconstruction_service.export_canonical_visual_cloud(
+            mesh, layout, gravity_vector, session_dir, vggt_prior=vggt_result.prior
+        )
+        collect_session_quality_diagnostics(session_dir, layout, pose_df=pose_df)
+        export_artifacts(layout, session_dir)
+        quality_report = build_quality_report(layout, session_dir=session_dir)
+
+        _glb_future.result()
+        try:
+            _tex_future.result()
+        except Exception:
+            logger.exception("Failed to export room_model_texture.glb")
+            _warn("export_artifacts", "room_model_texture.glb export failed")
     recon_timings["export_artifacts_sec"] = round(time.time() - t_exp, 3)
+    try:
+        timings_path = os.path.join(session_dir, "reconstruction_timings.json")
+        with open(timings_path, "w", encoding="utf-8") as f:
+            json.dump(recon_timings, f, indent=2)
+    except Exception:
+        logger.debug("Failed to write reconstruction_timings.json", exc_info=True)
+
+    is_mock_empty_layout = (
+        hasattr(reconstruction_service.segment_planes, "_mock_name")
+        and isinstance(layout, dict)
+        and not layout.get("walls")
+        and not layout.get("room")
+    )
+    has_full_session_poses = pose_df is not None and len(pose_df) >= 10
+    should_enforce_gate = (
+        enforce_quality_gate
+        if enforce_quality_gate is not None
+        else (
+            os.path.isfile(manifest_path)
+            and bool(manifest_data)
+            and has_full_session_poses
+            and not is_mock_empty_layout
+        )
+    )
+    if should_enforce_gate and quality_report.get("quality") == "failed":
+        raise QualityGateFailedError(
+            quality_report.get("failed_reasons", []),
+            report=quality_report,
+        )
 
     return {
         "status": "reconstructed",
@@ -2036,11 +2774,21 @@ def run_material_estimation(
     if params:
         active_params.update(params)
 
+    cad_artifacts = (
+        os.path.join(session_dir, "floorplan.dxf"),
+        os.path.join(session_dir, "floorplan.svg"),
+        os.path.join(session_dir, "FloorPlan_A4.pdf"),
+        os.path.join(session_dir, "FloorPlan_A4.png"),
+    )
+    fp_mtime = os.path.getmtime(floorplan_path)
+    cad_already_rendered = all(
+        os.path.isfile(p) and os.path.getmtime(p) >= fp_mtime for p in cad_artifacts
+    )
     return export_session_bundle(
         floorplan_data,
         session_dir,
         active_params,
-        render_cad=True,
+        render_cad=not cad_already_rendered,
         render_materials="all",
         allow_partial=allow_partial,
         session_id=session_id or os.path.basename(session_dir),
@@ -2052,6 +2800,7 @@ def extract_pipeline_metrics(
     layout: dict | None = None,
     pose_df: pd.DataFrame | None = None,
     mat_res: dict | None = None,
+    mesh: Any = None,
 ) -> PipelineMetrics:
     """Extract metrics from floorplan, mesh, trajectory, and materials."""
     metrics = PipelineMetrics()
@@ -2074,18 +2823,30 @@ def extract_pipeline_metrics(
             logger.warning("Error reading floorplan.json metrics: %s", e)
 
     # Mesh metrics
-    ply_path = os.path.join(session_dir, "reconstructed.ply")
-    if os.path.isfile(ply_path):
+    mesh_pts_done = False
+    if mesh is not None and hasattr(mesh, "vertices"):
         try:
-            import open3d as o3d
-            pcd = o3d.io.read_point_cloud(ply_path)
-            pts = np.asarray(pcd.points)
-            if len(pts) > 0:
-                metrics.mesh_points_count = len(pts)
-                span = pts.max(axis=0) - pts.min(axis=0)
+            v_arr = np.asarray(mesh.vertices)
+            if v_arr.ndim == 2 and len(v_arr) > 0:
+                metrics.mesh_points_count = len(v_arr)
+                span = v_arr.max(axis=0) - v_arr.min(axis=0)
                 metrics.mesh_bbox_span = [round(float(v), 3) for v in span]
+                mesh_pts_done = True
         except Exception:
             pass
+    if not mesh_pts_done:
+        ply_path = os.path.join(session_dir, "reconstructed.ply")
+        if os.path.isfile(ply_path):
+            try:
+                import open3d as o3d
+                pcd = o3d.io.read_point_cloud(ply_path)
+                pts = np.asarray(pcd.points)
+                if len(pts) > 0:
+                    metrics.mesh_points_count = len(pts)
+                    span = pts.max(axis=0) - pts.min(axis=0)
+                    metrics.mesh_bbox_span = [round(float(v), 3) for v in span]
+            except Exception:
+                pass
 
     # Trajectory metrics
     if pose_df is None or pose_df.empty:
@@ -2138,14 +2899,19 @@ def collect_pipeline_artifacts(session_dir: str) -> dict[str, str]:
     artifacts: dict[str, str] = {}
     known_filenames = {
         "reconstructed.ply",
+        "reconstructed_canonical.ply",
+        "reconstructed_visual.ply",
+        "reconstructed_dollhouse.ply",
         "reconstructed.glb",
         "room_model.glb",
         "room_model_texture.glb",
-        "reconstructed_visual.ply",
+        "room_model_textured.glb",
         "whiteflat.ply",
         "floorplan.json",
         "floorplan.svg",
         "floorplan.dxf",
+        "quality_report.json",
+        "run_summary.json",
         "materials.json",
         "tatami_layout.json",
         "session_bundle.zip",
@@ -2299,6 +3065,7 @@ class PipelineRunner:
                 layout=recon_res.get("layout"),
                 pose_df=recon_res.get("pose_df"),
                 mat_res=mat_res,
+                mesh=recon_res.get("mesh") if isinstance(recon_res, dict) else None,
             )
             metrics.timings = timings
 

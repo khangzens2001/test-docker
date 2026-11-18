@@ -16,10 +16,12 @@ Wires all 10 VIO core components:
 """
 
 from __future__ import annotations
+import collections
 import copy
 import gc
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -49,6 +51,7 @@ except ImportError:
     cv2 = None
 
 # Wire all 10 VIO core components
+from app.services.vio_core import numba_accelerated as _nba
 from app.services.vio_core.math_utils import rot_to_quat, quat_to_rot, so3_exp, so3_log, skew_symmetric, umeyama_alignment
 from app.services.vio_core.state import NominalState, StateIndex
 from app.services.vio_core.imu_preintegration import ImuPreintegration
@@ -65,6 +68,7 @@ from app.services.calibration import (
     load_camera_intrinsics,
     load_session_extrinsics,
     extract_lidar_display_metadata,
+    chain_wahba_to_lidar_camera_extrinsics,
 )
 from app.services.alignment import estimate_R_phone_hub
 from app.services.vio_core.visual_update import (
@@ -190,10 +194,19 @@ class EventDrivenTimeSynchronizer:
 
     def enqueue_spad_lidar(self, timestamp: float, depth_map: np.ndarray, status_mask: Optional[np.ndarray] = None) -> None:
         ts_sec = float(timestamp / 1e9 if timestamp > 1e6 else timestamp)
+        clean_depth = np.asarray(depth_map, dtype=np.float64).copy()
+        if status_mask is not None:
+            sm = np.asarray(status_mask)
+            if sm.shape == clean_depth.shape:
+                if np.issubdtype(sm.dtype, np.bool_):
+                    valid_mask = sm
+                else:
+                    valid_mask = (sm == 5) | (sm == 9)
+                clean_depth[~valid_mask] = np.nan
         self._events.append(SensorEvent(
             timestamp=ts_sec,
             sensor_type=SensorType.SPAD_LIDAR,
-            data={"depth_map": np.asarray(depth_map, dtype=np.float64), "status_mask": status_mask}
+            data={"depth_map": clean_depth, "status_mask": status_mask}
         ))
 
     def add_phone_imu_df(self, df: pd.DataFrame) -> None:
@@ -330,6 +343,100 @@ def _nearest_odo_idx(odo_times: np.ndarray, t: float) -> int:
     return idx - 1
 
 
+def compute_body_coupled_odo_velocity(
+    dp_odo: np.ndarray,
+    dt_o: float,
+    R_odo_prev: Optional[np.ndarray],
+    R_vio_curr: np.ndarray,
+    R_bc: np.ndarray,
+    R_base: Optional[np.ndarray] = None,
+    R_vio_odo_fallback: Optional[np.ndarray] = None,
+    g_vio: np.ndarray = np.array([0.0, 0.0, -9.81], dtype=np.float64),
+    *,
+    gyro_omega: Optional[np.ndarray] = None,
+    r_wrist: np.ndarray = np.array([0.0, -0.02, 0.08], dtype=float),
+    sigma_v_imu: float = 0.015,
+    translational_speed_prior: Optional[float] = None,
+    a_dyn_rms: float = 0.0,
+    return_trust_weight: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, float]]:
+    """Transform ARCore world displacement dp_odo into VIO world velocity by aligning
+    the horizontal optical-axis heading around gravity g_vio:
+        R_vio_odo(k) = exp(psi_k [g_vio]_x) @ R_base
+    This is invariant to display rotation R_dc (0/90/180/270 deg), preserves gravity
+    alignment, eliminates lateral velocity rotation when ARCore yaw freezes, and bounds
+    wrist lever-arm horizontal velocity when ||gyro_omega||_2 > 0.25 rad/s."""
+    dp_odo_arr = np.asarray(dp_odo, dtype=np.float64)
+    dt_safe = max(float(dt_o), 1e-3)
+    if R_odo_prev is None:
+        if R_vio_odo_fallback is not None:
+            v_raw = (R_vio_odo_fallback @ dp_odo_arr) / dt_safe
+        else:
+            v_raw = dp_odo_arr / dt_safe
+    else:
+        R_odo_mat = (
+            Rotation.from_quat(R_odo_prev).as_matrix()
+            if R_odo_prev.shape == (4,)
+            else np.asarray(R_odo_prev, dtype=np.float64)
+        )
+        if R_base is None:
+            # Direct body-frame fallback when R_base is not passed
+            dp_local = R_odo_mat.T @ dp_odo_arr
+            v_raw = (R_vio_curr @ (R_bc @ dp_local)) / dt_safe
+        else:
+            # Optical axis in ARCore OpenGL camera frame is [0, 0, -1]; in OpenCV camera frame is [0, 0, +1]
+            v_odo_mapped = R_base @ (R_odo_mat @ np.array([0.0, 0.0, -1.0], dtype=np.float64))
+            v_vio_opt = (R_vio_curr @ R_bc) @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+            g_unit = g_vio / max(float(np.linalg.norm(g_vio)), 1e-9)
+            h_odo = v_odo_mapped - np.dot(v_odo_mapped, g_unit) * g_unit
+            h_vio = v_vio_opt - np.dot(v_vio_opt, g_unit) * g_unit
+            n_odo = float(np.linalg.norm(h_odo))
+            n_vio = float(np.linalg.norm(h_vio))
+            if n_odo < 0.15 or n_vio < 0.15:
+                fb = R_vio_odo_fallback if R_vio_odo_fallback is not None else R_base
+                v_raw = (fb @ dp_odo_arr) / dt_safe
+            else:
+                h_odo /= n_odo
+                h_vio /= n_vio
+                sin_psi = float(np.dot(np.cross(h_odo, h_vio), g_unit))
+                cos_psi = float(np.clip(np.dot(h_odo, h_vio), -1.0, 1.0))
+                psi_k = np.arctan2(sin_psi, cos_psi)
+                R_yaw_k = so3_exp(g_unit * psi_k)
+                R_vio_odo_k = R_yaw_k @ R_base
+                v_raw = (R_vio_odo_k @ dp_odo_arr) / dt_safe
+
+    v_clean = np.asarray(v_raw, dtype=np.float64).copy()
+    w_trust = 1.0
+    if gyro_omega is not None:
+        omega_arr = np.asarray(gyro_omega, dtype=np.float64).reshape(3)
+        omega_norm = float(np.linalg.norm(omega_arr))
+        if omega_norm > 0.25:
+            r_w = np.asarray(r_wrist, dtype=np.float64).reshape(3)
+            v_trans_allow = (
+                max(float(translational_speed_prior), 0.0)
+                if (translational_speed_prior is not None and float(a_dyn_rms) > 0.25)
+                else 0.0
+            )
+            v_max = v_trans_allow + float(np.linalg.norm(np.cross(omega_arr, r_w))) + 2.0 * float(sigma_v_imu)
+            v_xy_raw = float(np.linalg.norm(v_clean[:2]))
+            if v_xy_raw > v_max and v_xy_raw > 1e-9:
+                scale = v_max / v_xy_raw
+                v_clean[:2] *= scale
+                w_trust = float(np.clip(scale, 0.15, 1.0))
+
+    if return_trust_weight:
+        return v_clean, float(w_trust)
+    return v_clean
+
+
+def compute_odo_trust_covariance_scale(w_trust: float, w_curr: float = 0.0) -> float:
+    """Return R_v variance inflation factor: inflate only on high-rate wrist-whip / spin."""
+    if float(w_trust) < 0.35 and float(w_curr) >= 1.05:
+        return 1.0 / (max(float(w_trust), 0.15) ** 2)
+    return 1.0
+
+
 class ServerSideVioEstimator:
     """Server-side Multi-Sensor VIO Estimator Facade.
 
@@ -370,6 +477,51 @@ class ServerSideVioEstimator:
         Returns:
             Dict containing status, trajectory, and ate_rmse metric.
         """
+        with _nba.single_thread_openblas():
+            return self._process_session_impl(
+                phone_imu_df=phone_imu_df,
+                hub_imu_df=hub_imu_df,
+                spad_lidar_df=spad_lidar_df,
+                rgb_images=rgb_images,
+                frame_timestamps=frame_timestamps,
+                intrinsics=intrinsics,
+                dist_coeffs=dist_coeffs,
+                T_bc=T_bc,
+                T_lidar_camera=T_lidar_camera,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                rot_deg=rot_deg,
+                frame_ids=frame_ids,
+                R_phone_hub=R_phone_hub,
+                max_wall_time_s=max_wall_time_s,
+                rays=rays,
+                ray_frame=ray_frame,
+                span_odo=span_odo,
+                odometry_df=odometry_df,
+            )
+
+    def _process_session_impl(
+        self,
+        phone_imu_df: pd.DataFrame,
+        hub_imu_df: Optional[pd.DataFrame] = None,
+        spad_lidar_df: Optional[pd.DataFrame] = None,
+        rgb_images: Optional[List[Union[np.ndarray, str]]] = None,
+        frame_timestamps: Optional[List[float]] = None,
+        intrinsics: Optional[np.ndarray] = None,
+        dist_coeffs: Optional[np.ndarray] = None,
+        T_bc: Optional[np.ndarray] = None,
+        T_lidar_camera: Optional[np.ndarray] = None,
+        flip_h: bool = False,
+        flip_v: bool = False,
+        rot_deg: float = 0.0,
+        frame_ids: Optional[List[int]] = None,
+        R_phone_hub: Optional[np.ndarray] = None,
+        max_wall_time_s: Optional[float] = 90.0,
+        rays: Optional[np.ndarray] = None,
+        ray_frame: str = "lidar_optical",
+        span_odo: Optional[float] = None,
+        odometry_df: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
         if T_bc is None:
             T_bc = np.eye(4)
 
@@ -425,8 +577,9 @@ class ServerSideVioEstimator:
             if np.any(finite_odo):
                 span_xy_odo = float(np.max(np.ptp(odo_horiz[finite_odo], axis=0)))
 
-        # Compute observed SPAD LiDAR 90th-percentile depth envelope (pure sensor statistic)
+        # Compute observed SPAD LiDAR 90th-percentile and median depth envelope (pure sensor statistic)
         spad_depth_p90: Optional[float] = None
+        spad_depth_med: Optional[float] = None
         if spad_lidar_df is not None and not spad_lidar_df.empty:
             valid_vals = []
             d_cols = [
@@ -439,7 +592,20 @@ class ServerSideVioEstimator:
             if d_cols:
                 try:
                     vals = spad_lidar_df[d_cols].to_numpy(dtype=float)
-                    valid_vals.append(vals[(vals > 0.05) & np.isfinite(vals)].ravel())
+                    s_cols = []
+                    for c in d_cols:
+                        if c.startswith("distance_"):
+                            s_cols.append(f"status_{c[len('distance_'):]}")
+                        elif c.startswith("d") and c[1:].isdigit():
+                            s_cols.append(f"s{c[1:]}")
+                        elif c.isdigit():
+                            s_cols.append(f"status_{c}" if f"status_{c}" in spad_lidar_df.columns else f"s{c}")
+                    if len(s_cols) == len(d_cols) and all(sc in spad_lidar_df.columns for sc in s_cols):
+                        s_vals = spad_lidar_df[s_cols].to_numpy(dtype=float)
+                        status_ok = (s_vals == 5) | (s_vals == 9)
+                    else:
+                        status_ok = np.ones_like(vals, dtype=bool)
+                    valid_vals.append(vals[status_ok & (vals > 0.05) & np.isfinite(vals)].ravel())
                 except (ValueError, TypeError) as exc:
                     logger.warning("spad_depth_p90: skipping non-numeric SPAD columns %s: %s", d_cols, exc)
             if "depth_grid" in spad_lidar_df.columns:
@@ -450,9 +616,12 @@ class ServerSideVioEstimator:
                 all_valid = np.concatenate(valid_vals)
                 if len(all_valid) > 0:
                     d_p90 = float(np.percentile(all_valid, 90))
+                    d_med = float(np.median(all_valid))
                     if d_p90 > 50.0:
                         d_p90 = d_p90 / 1000.0
+                        d_med = d_med / 1000.0
                     spad_depth_p90 = d_p90
+                    spad_depth_med = d_med
 
         if span_xy_odo is not None and np.isfinite(span_xy_odo) and span_xy_odo > 0:
             r_bound = max(1.25 * float(span_xy_odo), 0.60)
@@ -498,6 +667,9 @@ class ServerSideVioEstimator:
             }
 
         # Initialize 10 Core VIO Components
+        if cv2 is not None:
+            cv2.setRNGSeed(42)
+        np.random.seed(42)
         eskf = SRESKF()
         preint = ImuPreintegration(
             ba=eskf.state.ba,
@@ -509,9 +681,18 @@ class ServerSideVioEstimator:
         frontend = VisualFrontend(intrinsics=K, dist_coeffs=dist_coeffs)
         track_map = LandmarkTrackMap(K=K)
         smoother = ManifoldRtsSmoother()
-        loop_detector = LoopDetector(min_kf_diff=35)
+        adaptive_spatial_dist_m = (
+            max(1.5, 0.75 * float(spad_depth_med))
+            if (spad_depth_med is not None and spad_depth_med > 0)
+            else 1.5
+        )
+        loop_detector = LoopDetector(
+            min_kf_diff=35,
+            max_spatial_dist_m=adaptive_spatial_dist_m,
+            max_angle_diff_deg=45.0,
+        )
         pgo = PoseGraphOptimizer()
-        orb_detector = cv2.ORB_create() if cv2 is not None else None
+        orb_detector = cv2.ORB_create(nfeatures=250, scaleFactor=1.2, nlevels=8) if cv2 is not None else None
 
         # Forward filtering structures
         forward_states: List[NominalState] = []
@@ -528,18 +709,35 @@ class ServerSideVioEstimator:
 
         pgo_node_ids: List[int] = []
         pgo_nodes_meta: List[Dict[str, Any]] = []
+        online_loop_edges: List[Dict[str, Any]] = []
         last_node_R_wc: Optional[np.ndarray] = None
         last_node_p_wc: Optional[np.ndarray] = None
+        last_node_P_zz: float = 0.0
         frames_since_last_node: int = 0
         last_phone_imu_time: Optional[float] = None
+        last_cam_event_time: Optional[float] = None
         latest_spad_depth: Optional[np.ndarray] = None
         latest_spad_status: Optional[np.ndarray] = None
+        latest_spad_time: Optional[float] = None
         latest_phone_gyro: Optional[np.ndarray] = None
         first_camera_seen = False
         first_camera_time = frame_timestamps[0] if (frame_timestamps and len(frame_timestamps) > 0) else float("inf")
 
+        if rays is not None:
+            rays_arr = np.asarray(rays, dtype=np.float64)
+            if rays_arr.ndim == 2 and rays_arr.shape[1] == 3:
+                rz_abs = np.abs(rays_arr[:, 2:3])
+                rays_for_spad = np.where(rz_abs > 1e-6, rays_arr / np.maximum(rz_abs, 1e-6), rays_arr)
+            else:
+                rays_for_spad = rays_arr
+        else:
+            raw_r = compute_vl53l8cx_rays(grid_size=8, fov_deg=45.0)
+            rz_abs = np.abs(raw_r[:, 2:3])
+            rays_for_spad = np.where(rz_abs > 1e-6, raw_r / np.maximum(rz_abs, 1e-6), raw_r)
+
         # Check raw accel scale and perform initial attitude alignment to gravity
         scale_accel = False
+        sigma_a0 = 0.10
         if phone_imu_df is not None and not phone_imu_df.empty:
             ax_col = "ax" if "ax" in phone_imu_df.columns else "acc_x"
             ay_col = "ay" if "ay" in phone_imu_df.columns else "acc_y"
@@ -571,6 +769,8 @@ class ServerSideVioEstimator:
                     if energy < best_energy:
                         best_energy = energy
                         best_w = w_start
+                best_acc_win = acc_raw[best_w : best_w + 50]
+                sigma_a0 = float(max(np.std(np.linalg.norm(best_acc_win, axis=1) - 9.80665), 0.08))
                 # Only treat window as stationary bias calibration if RMS gyro <= 0.04 rad/s
                 if best_energy <= (0.04 ** 2):
                     a_init = np.mean(acc_raw[best_w : best_w + 50], axis=0)
@@ -581,6 +781,11 @@ class ServerSideVioEstimator:
                     bg_init = np.zeros(3, dtype=float)
             else:
                 n_init = min(50, len(acc_raw))
+                if len(acc_raw) >= 50:
+                    best_acc_win = acc_raw[:50]
+                    sigma_a0 = float(max(np.std(np.linalg.norm(best_acc_win, axis=1) - 9.80665), 0.08))
+                else:
+                    sigma_a0 = 0.10
                 a_init = np.mean(acc_raw[:n_init], axis=0) if n_init > 0 else np.array([0.0, 0.0, 9.80665])
                 bg_init = np.mean(gyr_raw[:n_init], axis=0) if (n_init > 0 and float(np.mean(np.sum(gyr_raw[:n_init] ** 2, axis=1))) <= (0.04 ** 2)) else np.zeros(3, dtype=float)
 
@@ -603,9 +808,26 @@ class ServerSideVioEstimator:
                 eskf.state.R = R_init.copy()
                 eskf.state.g = np.array([0.0, 0.0, -norm_a])
 
+        # Frontend producer: gyro-predicted KLT initial flow (design §3.1–3.2). Frames and gyro
+        # samples are taken from the very event list the loop consumes, so both sides agree.
+        cam_frames = [
+            FrontendFrame(
+                frame_id=int(e.data["frame_id"]),
+                timestamp=float(e.timestamp),
+                image=e.data.get("image") if e.data.get("image") is not None else e.data.get("image_path"),
+            )
+            for e in sorted_events
+            if e.sensor_type == SensorType.CAMERA_FRAME
+        ]
+        imu_events = [e for e in sorted_events if e.sensor_type == SensorType.PHONE_IMU]
+        gyro_t = np.array([e.timestamp for e in imu_events], dtype=np.float64)
+        gyro_w = np.array([e.data["gyro"] for e in imu_events], dtype=np.float64).reshape(-1, 3)
+        del imu_events
+
         R_vio_odo = None
+        R_base: Optional[np.ndarray] = None
+        z_odo_hp_arr = None
         if odo_rots is not None and len(odo_rots) > 0:
-            R_wc_0 = eskf.state.R @ T_bc[:3, :3]
             # Full 3D coordinate mapping from ARCore world to VIO world:
             # 1. Base mapping R0 maps ARCore UP [0, 1, 0] -> VIO nominal UP [0, 0, 1],
             #    and ARCore forward [0, 0, -1] -> VIO forward [0, 1, 0], [1, 0, 0] -> [1, 0, 0].
@@ -631,42 +853,98 @@ class ServerSideVioEstimator:
                 R_tilt = np.eye(3, dtype=float)
             R_base = R_tilt @ R0
 
-            # 3. Align horizontal yaw heading at t=0
-            v_odo_opt = odo_rots[0] @ np.array([0.0, 0.0, -1.0])
-            v_vio_opt = R_wc_0 @ np.array([0.0, 0.0, 1.0])
+            # 3. Multi-frame horizontal yaw alignment across up to 120 initial samples
+            ref_samples: List[Tuple[float, int]] = []
+            if cam_frames and odo_times is not None and len(odo_times) > 0:
+                for k in range(min(120, len(cam_frames))):
+                    t_k = float(cam_frames[k].timestamp)
+                    idx_o = _nearest_odo_idx(odo_times, t_k)
+                    if idx_o < len(odo_rots) and abs(float(odo_times[idx_o]) - t_k) <= 0.05:
+                        ref_samples.append((t_k, idx_o))
+            if not ref_samples:
+                if odo_times is not None and len(odo_times) > 0:
+                    ref_samples = [
+                        (float(odo_times[k]), k)
+                        for k in range(min(120, len(odo_rots), len(odo_times)))
+                    ]
+                else:
+                    ref_samples = [(0.0, 0)]
 
-            h_odo = v_odo_opt - float(np.dot(v_odo_opt, [0.0, 1.0, 0.0])) * np.array([0.0, 1.0, 0.0])
-            h_mapped = R_base @ h_odo
-            h_vio = v_vio_opt - float(np.dot(v_vio_opt, g_vio)) * g_vio
-            norm_mapped = float(np.linalg.norm(h_mapped))
-            norm_vio = float(np.linalg.norm(h_vio))
+            R_wb_k = eskf.state.R.copy()
+            g_idx = 1
+            sin_sum_strong = 0.0
+            cos_sum_strong = 0.0
+            n_strong = 0
+            sin_sum_weak = 0.0
+            cos_sum_weak = 0.0
+            n_weak = 0
 
-            if norm_mapped > 1e-4 and norm_vio > 1e-4:
-                u_mapped = h_mapped / norm_mapped
-                u_vio = h_vio / norm_vio
-                cross_yaw = np.dot(np.cross(u_mapped, u_vio), g_vio)
-                dot_yaw = float(np.dot(u_mapped, u_vio))
-                psi = np.arctan2(cross_yaw, dot_yaw)
-                R_yaw = so3_exp(g_vio * psi)
-                R_vio_odo = R_yaw @ R_base
+            for t_k, idx_o in ref_samples:
+                while g_idx < len(gyro_t) and gyro_t[g_idx] <= t_k:
+                    dt_g = float(gyro_t[g_idx] - gyro_t[g_idx - 1])
+                    if 0.0 < dt_g <= 0.5:
+                        R_wb_k = R_wb_k @ so3_exp((gyro_w[g_idx] - eskf.state.bg) * dt_g)
+                    g_idx += 1
+                R_wc_k = R_wb_k @ T_bc[:3, :3]
+                v_odo_opt = odo_rots[idx_o] @ np.array([0.0, 0.0, -1.0])
+                v_vio_opt = R_wc_k @ np.array([0.0, 0.0, 1.0])
+
+                h_odo = v_odo_opt - float(np.dot(v_odo_opt, [0.0, 1.0, 0.0])) * np.array([0.0, 1.0, 0.0])
+                h_mapped = R_base @ h_odo
+                h_vio = v_vio_opt - float(np.dot(v_vio_opt, g_vio)) * g_vio
+                norm_mapped = float(np.linalg.norm(h_mapped))
+                norm_vio = float(np.linalg.norm(h_vio))
+
+                if norm_mapped > 1e-4 and norm_vio > 1e-4:
+                    u_mapped = h_mapped / norm_mapped
+                    u_vio = h_vio / norm_vio
+                    w_k = norm_mapped * norm_vio
+                    s_k = float(np.dot(np.cross(u_mapped, u_vio), g_vio))
+                    c_k = float(np.dot(u_mapped, u_vio))
+                    sin_sum_weak += w_k * s_k
+                    cos_sum_weak += w_k * c_k
+                    n_weak += 1
+                    if norm_mapped >= 0.25 and norm_vio >= 0.25:
+                        sin_sum_strong += w_k * s_k
+                        cos_sum_strong += w_k * c_k
+                        n_strong += 1
+                        if n_strong >= 15:
+                            break
+
+            if n_strong > 0 and (abs(sin_sum_strong) > 1e-12 or abs(cos_sum_strong) > 1e-12):
+                psi = float(np.arctan2(sin_sum_strong, cos_sum_strong))
+                R_vio_odo = so3_exp(g_vio * psi) @ R_base
+            elif n_weak > 0 and (abs(sin_sum_weak) > 1e-12 or abs(cos_sum_weak) > 1e-12):
+                psi = float(np.arctan2(sin_sum_weak, cos_sum_weak))
+                R_vio_odo = so3_exp(g_vio * psi) @ R_base
             else:
                 R_vio_odo = R_base
 
-        # Frontend producer: gyro-predicted KLT initial flow (design §3.1–3.2). Frames and gyro
-        # samples are taken from the very event list the loop consumes, so both sides agree.
-        cam_frames = [
-            FrontendFrame(
-                frame_id=int(e.data["frame_id"]),
-                timestamp=float(e.timestamp),
-                image=e.data.get("image") if e.data.get("image") is not None else e.data.get("image_path"),
-            )
-            for e in sorted_events
-            if e.sensor_type == SensorType.CAMERA_FRAME
-        ]
-        imu_events = [e for e in sorted_events if e.sensor_type == SensorType.PHONE_IMU]
-        gyro_t = np.array([e.timestamp for e in imu_events], dtype=np.float64)
-        gyro_w = np.array([e.data["gyro"] for e in imu_events], dtype=np.float64).reshape(-1, 3)
-        del imu_events
+            z_odo_hp_arr = None
+            if odo_pos is not None and odo_times is not None and len(odo_pos) > 2:
+                u_up_odo = R_vio_odo[2, :]
+                z_odo_raw = odo_pos @ u_up_odo
+                tau_z = 4.0
+
+                def _filtfilt_exp(sig: np.ndarray) -> np.ndarray:
+                    out = np.zeros_like(sig, dtype=np.float64)
+                    cur = float(sig[0])
+                    for k_o in range(len(sig)):
+                        if k_o > 0:
+                            dt_lp = max(0.0, float(odo_times[k_o] - odo_times[k_o - 1]))
+                            alpha_lp = dt_lp / (tau_z + dt_lp)
+                            cur = (1.0 - alpha_lp) * cur + alpha_lp * float(sig[k_o])
+                        out[k_o] = cur
+                    cur = float(out[-1])
+                    for k_o in range(len(sig) - 1, -1, -1):
+                        if k_o < len(sig) - 1:
+                            dt_lp = max(0.0, float(odo_times[k_o + 1] - odo_times[k_o]))
+                            alpha_lp = dt_lp / (tau_z + dt_lp)
+                            cur = (1.0 - alpha_lp) * cur + alpha_lp * float(out[k_o])
+                        out[k_o] = cur
+                    return out
+
+                z_odo_hp_arr = np.clip(z_odo_raw - _filtfilt_exp(z_odo_raw), -0.35, 0.35)
         parallel_frontend = os.environ.get("VIO_PARALLEL_FRONTEND", "1").strip() != "0"
         is_standard_frontend = (
             getattr(frontend.process_frame, "__qualname__", "") == "VisualFrontend.process_frame"
@@ -710,8 +988,41 @@ class ServerSideVioEstimator:
             }
 
         t_proc_start = time.monotonic()
-        initial_floor_distance = None
+        initial_floor_distance: Optional[float] = None
+        initial_floor_p_wc_z: Optional[float] = None
+        ref_p_wb_z: float = 0.0
         R_C_floor = None
+        R_C_floor_pinhole = None
+        imu_dv_world = np.zeros(3, dtype=np.float64)
+        imu_adyn_sq_sum = 0.0
+        imu_adyn_count = 0
+        recent_adyn_sq: collections.deque[float] = collections.deque(maxlen=50)
+        v_eskf_prev_cam = eskf.state.v.copy()
+        prev_v_odo_w: Optional[np.ndarray] = None
+        e_dv = 0.0
+        sigma_kin = max(0.10, 2.0 * sigma_a0 * 0.033)
+        n_flow = 0
+        q_kin = 1.0
+        last_fres_gray: Optional[np.ndarray] = None
+        eye3 = np.eye(3, dtype=np.float64)
+        eye_dim = np.eye(StateIndex.DIM, dtype=np.float64)
+        H_pv0 = np.zeros((6, StateIndex.DIM), dtype=np.float64)
+        H_pv0[:3, StateIndex.POS] = eye3
+        H_pv0[3:, StateIndex.VEL] = eye3
+        R_pv0 = np.diag([4e-4, 4e-4, 4e-4, 2.5e-5, 2.5e-5, 2.5e-5])
+        y_pv0 = np.empty(6, dtype=np.float64)
+        H_vel3 = np.zeros((3, StateIndex.DIM), dtype=np.float64)
+        H_vel3[:, StateIndex.VEL] = eye3
+        R_v_env = (0.05 ** 2) * eye3
+        y_vel3 = np.empty(3, dtype=np.float64)
+        H_z_env = np.zeros((1, StateIndex.DIM), dtype=np.float64)
+        H_z_env[0, 2] = 1.0
+        R_z_env = np.array([[0.05 ** 2]], dtype=np.float64)
+        y_z_env = np.empty(1, dtype=np.float64)
+        R_flow_soft = (0.08 ** 2) * eye3
+        q_vel_pv0 = ((2.5 * 0.005) ** 2) * eye3
+        q_vel_zupt = ((2.5 * 0.01) ** 2) * eye3
+        q_vel_pivot = (0.02 ** 2) * eye3
         pipeline.start()
         try:
             for event in sorted_events:
@@ -732,73 +1043,94 @@ class ServerSideVioEstimator:
                             timings["imu"] += time.perf_counter() - t_imu0
                             F_list.append(F_k.copy())
                             pred_states.append(_copy_state(eskf.state))
-                            Q_list.append(compute_process_noise_q(dt))
+                            q_scale_step = 5.0 if getattr(preint, "is_inflated", False) else 1.0
+                            Q_list.append(
+                                compute_process_noise_q(
+                                    dt,
+                                    q_scale=q_scale_step,
+                                    Q_sqrt=getattr(eskf, "Q_sqrt", None),
+                                )
+                            )
                             preint.reset(eskf.state.ba, eskf.state.bg, keep_last_sample=True)
+
+                            a_dyn_w = eskf.state.R @ (accel - eskf.state.ba) + eskf.state.g
+                            a_dyn_sq = float(np.dot(a_dyn_w, a_dyn_w))
+                            imu_dv_world = imu_dv_world + a_dyn_w * dt
+                            imu_adyn_sq_sum += a_dyn_sq
+                            imu_adyn_count += 1
+                            recent_adyn_sq.append(a_dyn_sq)
 
                             # Pre-camera stabilization and stationary ZUPT
                             if not first_camera_seen and ts < first_camera_time:
-                                S_P_prev = eskf.S_P.copy()
-                                S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                                S_P_dec[StateIndex.POS, StateIndex.POS] = np.eye(3) * 1.0
-                                S_P_dec[StateIndex.VEL, StateIndex.VEL] = np.eye(3) * 1.0
-                                eskf.S_P = S_P_dec
-                                H_pv0 = np.zeros((6, StateIndex.DIM), dtype=np.float64)
-                                H_pv0[:3, StateIndex.POS] = np.eye(3)
-                                H_pv0[3:, StateIndex.VEL] = np.eye(3)
-                                y_pv0 = np.concatenate([-eskf.state.p, -eskf.state.v])
-                                eskf.update_measurement(y_pv0, H_pv0, np.eye(6) * 1e-12, chi2_mult=1e6)
-                                row_n_pv = np.linalg.norm(S_P_prev[:6, :], axis=1, keepdims=True)
-                                S_P_prev[:6, :] *= np.minimum(1.0, 10.0 / np.maximum(row_n_pv, 1e-12))
-                                eskf.S_P = S_P_prev
+                                y_pv0[:3] = -eskf.state.p
+                                y_pv0[3:] = -eskf.state.v
+                                eskf.update_measurement(y_pv0, H_pv0, R_pv0, chi2_mult=1e6)
                                 eskf.update_zupt(sigma_vel=0.005)
+                                if Q_list:
+                                    Q_list[-1][StateIndex.VEL, StateIndex.VEL] += q_vel_pv0
+                                imu_dv_world[:] = 0.0
+                                imu_adyn_sq_sum = 0.0
+                                imu_adyn_count = 0
+                                v_eskf_prev_cam = eskf.state.v.copy()
                             else:
                                 # In-flight ZUPT and gravity-tilt lock during camera tracking
-                                w_mag = float(np.linalg.norm(gyro - eskf.state.bg))
-                                g_mag = float(np.linalg.norm(eskf.state.g)) if hasattr(eskf.state, "g") else 9.80665
-                                a_dyn = abs(float(np.linalg.norm(accel)) - g_mag)
-                                if a_dyn < 0.35 and hasattr(eskf, "update_gravity_tilt"):
+                                dw = gyro - eskf.state.bg
+                                w_mag = math.sqrt(float(dw[0] * dw[0] + dw[1] * dw[1] + dw[2] * dw[2]))
+                                if hasattr(eskf.state, "g"):
+                                    g_s = eskf.state.g
+                                    g_mag = math.sqrt(float(g_s[0] * g_s[0] + g_s[1] * g_s[1] + g_s[2] * g_s[2]))
+                                else:
+                                    g_mag = 9.80665
+                                a_mag = math.sqrt(float(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]))
+                                a_dyn = abs(a_mag - g_mag)
+                                a_dyn_norm = math.sqrt(a_dyn_sq)
+                                if a_dyn < 0.35 and w_mag < 0.25 and hasattr(eskf, "update_gravity_tilt"):
                                     eskf.update_gravity_tilt(accel, sigma_acc=0.25)
                                 if w_mag < 0.03 and a_dyn < 0.15:
                                     eskf.update_zupt(sigma_vel=0.01)
+                                    if Q_list:
+                                        Q_list[-1][StateIndex.VEL, StateIndex.VEL] += q_vel_zupt
+                                else:
+                                    cam_frozen = (last_cam_event_time is not None) and ((ts - last_cam_event_time) > 0.25)
+                                    if cam_frozen and a_dyn_norm < 0.50 and w_mag < 2.5:
+                                        n_recent = len(recent_adyn_sq)
+                                        rms_adyn = math.sqrt(sum(recent_adyn_sq) / n_recent) if n_recent >= 10 else a_dyn_norm
+                                        if rms_adyn < 0.40:
+                                            sigma_pivot = max(0.05, w_mag * 0.15) * math.sqrt(max(0.05, dt) / max(dt, 1e-4))
+                                            eskf.update_zupt(sigma_vel=sigma_pivot, chi2_mult=1e6)
+                                            imu_dv_world *= 0.5
+                                            if len(Q_list) > 0:
+                                                Q_list[-1][StateIndex.VEL, StateIndex.VEL] += q_vel_pivot
 
-                            cur_v_mag = float(np.linalg.norm(eskf.state.v))
-                            if cur_v_mag > 1.2 or abs(float(eskf.state.v[2])) > 0.80:
+                            dvx = float(v_eskf_prev_cam[0] + imu_dv_world[0])
+                            dvy = float(v_eskf_prev_cam[1] + imu_dv_world[1])
+                            v_h_max = max(2.5, math.hypot(dvx, dvy) + 0.45)
+                            cur_v_h = math.hypot(float(eskf.state.v[0]), float(eskf.state.v[1]))
+                            if cur_v_h > v_h_max or abs(float(eskf.state.v[2])) > 1.0:
                                 v_target = eskf.state.v.copy()
-                                if cur_v_mag > 1.2:
-                                    v_target *= (1.2 / cur_v_mag)
-                                v_target[2] = float(np.clip(v_target[2], -0.80, 0.80))
-                                S_P_prev = eskf.S_P.copy()
-                                S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                                S_P_dec[StateIndex.VEL, StateIndex.VEL] = np.eye(3) * 1.0
-                                eskf.S_P = S_P_dec
-                                H_v_env = np.zeros((3, StateIndex.DIM), dtype=np.float64)
-                                H_v_env[:, StateIndex.VEL] = np.eye(3)
-                                eskf.update_measurement(v_target - eskf.state.v, H_v_env, np.eye(3) * 1e-12, chi2_mult=1e6)
-                                row_n_v = np.linalg.norm(S_P_prev[StateIndex.VEL, :], axis=1, keepdims=True)
-                                S_P_prev[StateIndex.VEL, :] *= np.minimum(1.0, 10.0 / np.maximum(row_n_v, 1e-12))
-                                eskf.S_P = S_P_prev
+                                if cur_v_h > v_h_max and cur_v_h > 1e-6:
+                                    v_target[:2] *= (v_h_max / cur_v_h)
+                                if v_target[2] < -1.0:
+                                    v_target[2] = -1.0
+                                elif v_target[2] > 1.0:
+                                    v_target[2] = 1.0
+                                np.subtract(v_target, eskf.state.v, out=y_vel3)
+                                eskf.update_measurement(y_vel3, H_vel3, R_v_env, chi2_mult=1e6)
                             if abs(float(eskf.state.p[2])) > z_bound:
-                                z_target = float(np.clip(eskf.state.p[2], -z_bound, z_bound))
-                                S_P_prev = eskf.S_P.copy()
-                                S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                                S_P_dec[2, 2] = 1.0
-                                eskf.S_P = S_P_dec
-                                H_z_env = np.zeros((1, StateIndex.DIM), dtype=np.float64)
-                                H_z_env[0, 2] = 1.0
-                                eskf.update_measurement(
-                                    np.array([z_target - float(eskf.state.p[2])], dtype=np.float64),
-                                    H_z_env,
-                                    np.array([[1e-12]], dtype=np.float64),
-                                    chi2_mult=1e6,
-                                )
-                                row_n_z = float(np.linalg.norm(S_P_prev[2, :]))
-                                if row_n_z > 10.0:
-                                    S_P_prev[2, :] *= (10.0 / row_n_z)
-                                eskf.S_P = S_P_prev
+                                z_p = float(eskf.state.p[2])
+                                z_target = -z_bound if z_p < -z_bound else (z_bound if z_p > z_bound else z_p)
+                                y_z_env[0] = z_target - z_p
+                                eskf.update_measurement(y_z_env, H_z_env, R_z_env, chi2_mult=1e6)
                         else:
-                            F_list.append(np.eye(StateIndex.DIM))
+                            F_list.append(eye_dim.copy())
                             pred_states.append(_copy_state(eskf.state))
-                            Q_list.append(compute_process_noise_q(1e-4))
+                            Q_list.append(
+                                compute_process_noise_q(
+                                    1e-4,
+                                    q_scale=1.0,
+                                    Q_sqrt=getattr(eskf, "Q_sqrt", None),
+                                )
+                            )
 
                     last_phone_imu_time = ts
                     latest_phone_gyro = gyro.copy()
@@ -820,13 +1152,18 @@ class ServerSideVioEstimator:
                             sigma_motion = 0.05 * w_norm + 3.0 * dt_sync
                             R_eff = R_cov + (sigma_motion ** 2) * np.eye(3, dtype=np.float64)
                             eskf.update_measurement(y, H, R_eff)
+                            if len(forward_states) > 0:
+                                forward_states[-1] = _copy_state(eskf.state)
+                                S_P_list[-1] = eskf.S_P.copy()
 
                 elif event.sensor_type == SensorType.SPAD_LIDAR:
                     latest_spad_depth = event.data["depth_map"]
                     latest_spad_status = event.data.get("status_mask")
+                    latest_spad_time = float(ts)
 
                 elif event.sensor_type == SensorType.CAMERA_FRAME:
                     first_camera_seen = True
+                    last_cam_event_time = ts
                     if max_wall_time_s is not None and (time.monotonic() - t_proc_start) > max_wall_time_s:
                         logger.warning(
                             "VIO processing aborted: wall clock budget of %s s exceeded during camera frame processing",
@@ -857,13 +1194,38 @@ class ServerSideVioEstimator:
                         new_uv = fres.new_pts
                         w_img, h_img = fres.image_size
 
+                        dt_cam = max(0.015, ts - camera_snapshots[-1]["timestamp"]) if camera_snapshots else 0.033
+                        dt_win = max(dt_cam, 0.033)
+                        rms_roll = math.sqrt(sum(recent_adyn_sq) / len(recent_adyn_sq)) if recent_adyn_sq else 0.0
+                        rms_inter = (
+                            math.sqrt(imu_adyn_sq_sum / imu_adyn_count)
+                            if imu_adyn_count > 0
+                            else rms_roll
+                        )
+                        if not recent_adyn_sq:
+                            rms_roll = rms_inter
+                        a_dyn_rms = min(rms_inter, rms_roll)
+                        tilde_a = a_dyn_rms / sigma_a0
+
                         # 1. Propagate KLT tracks, initialize SPAD/DLT landmarks, and run visual update
                         track_map.sync_klt(matched_pts_prev, matched_pts_curr, new_uv, image_size=(w_img, h_img))
                         T_cam_spad_eff = None
-                        if latest_spad_depth is not None:
+                        has_grid_remap = bool(flip_h or flip_v or (rot_deg != 0))
+                        if T_lidar_camera is not None:
+                            if has_grid_remap:
+                                T_cam_spad_eff = chain_wahba_to_lidar_camera_extrinsics(
+                                    T_lidar_camera, R_phone_hub, rot_deg=rot_deg
+                                )
+                            else:
+                                T_cam_spad_eff = T_lidar_camera
+                        spad_is_fresh = bool(
+                            latest_spad_depth is not None
+                            and latest_spad_time is not None
+                            and abs(float(ts) - float(latest_spad_time)) <= 0.075
+                        )
+                        if spad_is_fresh:
                             depth_to_assoc = latest_spad_depth
                             status_to_assoc = latest_spad_status
-                            has_grid_remap = bool(flip_h or flip_v or (rot_deg != 0))
                             if has_grid_remap:
                                 depth_to_assoc = remap_lidar_zones_to_camera_frame(
                                     latest_spad_depth, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
@@ -872,12 +1234,6 @@ class ServerSideVioEstimator:
                                     status_to_assoc = remap_lidar_zones_to_camera_frame(
                                         status_to_assoc, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
                                     )
-                            if T_lidar_camera is not None:
-                                if has_grid_remap:
-                                    T_cam_spad_eff = np.eye(4, dtype=np.float64)
-                                    T_cam_spad_eff[:3, 3] = T_lidar_camera[:3, 3]
-                                else:
-                                    T_cam_spad_eff = T_lidar_camera
                             candidate_tracks = [t for t in track_map.tracks_by_id.values() if t.status == STATUS_CANDIDATE]
                             if candidate_tracks:
                                 cand_uvs = np.array([t.uv for t in candidate_tracks], dtype=np.float64)
@@ -889,8 +1245,9 @@ class ServerSideVioEstimator:
                                     status_mask=status_to_assoc,
                                     image_size=(w_img, h_img),
                                     max_depth=10.0,
-                                    rays=rays,
+                                    rays=rays_for_spad,
                                     ray_frame=ray_frame,
+                                    fov_deg=45.0,
                                 )
                                 track_map.ingest_spad(
                                     depths,
@@ -906,7 +1263,8 @@ class ServerSideVioEstimator:
                         track_map.try_promote_dlt(R_wc_now, p_wc_now, K)
                         timings["dlt"] += time.perf_counter() - t_dlt0
 
-                        if latest_spad_depth is not None and hasattr(eskf, "update_floor_distance"):
+                        floor_updated_this_frame = False
+                        if spad_is_fresh and hasattr(eskf, "update_floor_distance"):
                             d_grid = np.asarray(latest_spad_depth, dtype=np.float64)
                             if bool(flip_h or flip_v or (rot_deg != 0)):
                                 d_grid = remap_lidar_zones_to_camera_frame(
@@ -924,21 +1282,61 @@ class ServerSideVioEstimator:
                                     else:
                                         R_cl = np.eye(3, dtype=np.float64)
                                     rays_c = (R_cl @ rays_l.T).T
+                                    R_C_floor_pinhole = rays_c
                                     norms = np.linalg.norm(rays_c, axis=1, keepdims=True)
                                     R_C_floor = rays_c / np.maximum(norms, 1e-6)
 
                                 rw_z = R_C_floor @ R_wc_now[2, :]
+                                rw_z_pinhole = (
+                                    R_C_floor_pinhole @ R_wc_now[2, :]
+                                    if R_C_floor_pinhole is not None
+                                    else rw_z
+                                )
                                 d_flat = d_grid.ravel()
-                                valid_m = (d_flat >= 0.20) & (d_flat <= 3.0) & (rw_z < -0.70)
+                                valid_m = (d_flat >= 0.80) & (d_flat <= 2.50) & (rw_z < -0.75)
                                 if np.any(valid_m):
-                                    pz = d_flat[valid_m] * np.abs(rw_z[valid_m])
-                                    pz_m = (pz >= 0.10) & (pz <= 2.50)
-                                    if np.any(pz_m):
-                                        med_pz = float(np.median(pz[pz_m]))
-                                        if initial_floor_distance is None:
+                                    pz = d_flat[valid_m] * np.abs(rw_z_pinhole[valid_m])
+                                    pz_m = (pz >= 0.85) & (pz <= 2.20)
+                                    if np.count_nonzero(pz_m) >= 12:
+                                        pz_valid = pz[pz_m]
+                                        med_pz = float(np.median(pz_valid))
+                                        sigma_pz = float(1.4826 * np.median(np.abs(pz_valid - med_pz)))
+                                        is_flat_floor = (
+                                            (sigma_pz / max(med_pz, 1e-3)) <= 0.05
+                                            and med_pz > 3.0 * sigma_pz
+                                        )
+                                        if is_flat_floor and initial_floor_distance is None:
                                             initial_floor_distance = med_pz
-                                        delta_pz = med_pz - initial_floor_distance
-                                        eskf.update_floor_distance(delta_pz, sigma_z=0.03)
+                                            initial_floor_p_wc_z = float(p_wc_now[2])
+                                        if (
+                                            is_flat_floor
+                                            and initial_floor_distance is not None
+                                            and initial_floor_p_wc_z is not None
+                                            and abs(med_pz - initial_floor_distance) <= 0.25
+                                        ):
+                                            lever_z = float(p_wc_now[2]) - float(eskf.state.p[2])
+                                            target_p_wc_z = initial_floor_p_wc_z + (med_pz - initial_floor_distance)
+                                            r_z = abs(target_p_wc_z - float(p_wc_now[2]))
+                                            target_p_wb_z = target_p_wc_z - lever_z
+                                            P_zz = float(np.dot(eskf.S_P[2, :], eskf.S_P[2, :]))
+                                            sigma_z_pred = float(
+                                                np.sqrt(
+                                                    max(
+                                                        1e-6,
+                                                        P_zz + (sigma_pz ** 2) + ((0.5 * a_dyn_rms * (dt_win ** 2)) ** 2),
+                                                    )
+                                                )
+                                            )
+                                            sigma_z_eff = float(
+                                                max(sigma_pz, 0.02)
+                                                * np.sqrt(
+                                                    1.0
+                                                    + ((r_z / sigma_z_pred) ** 2)
+                                                    + ((r_z / max(sigma_z_pred, 0.06)) ** 4)
+                                                )
+                                            )
+                                            if sigma_z_eff <= 1.0:
+                                                eskf.update_floor_distance(target_p_wb_z, sigma_z=sigma_z_eff)
 
                         cur_active = [t for t in track_map.tracks_by_id.values() if t.status == STATUS_ACTIVE]
                         active_counts.append(len(cur_active))
@@ -962,38 +1360,76 @@ class ServerSideVioEstimator:
                         timings["eskf_update"] += time.perf_counter() - t_upd0
 
                         # 2. Velocity damping / ZUPT check using derotated optical flow + odometry
-                        is_stationary = False
                         du_med = None
                         w_curr = float(np.linalg.norm(latest_phone_gyro - eskf.state.bg)) if latest_phone_gyro is not None else 1.0
-                        if len(matched_pts_prev) >= 10 and len(matched_pts_curr) >= 10:
+                        n_flow = (
+                            len(matched_pts_prev)
+                            if (R_prev_curr is not None and len(matched_pts_prev) == len(matched_pts_curr))
+                            else 0
+                        )
+                        med_flow_res = 0.0
+                        if n_flow >= 1:
                             p_norm = (matched_pts_prev - np.array([K[0, 2], K[1, 2]])) / np.array([K[0, 0], K[1, 1]])
                             p_norm_hom = np.hstack([p_norm, np.ones((len(p_norm), 1))])
-                            if R_prev_curr is not None:
-                                p_derot = (R_prev_curr @ p_norm_hom.T).T
-                                u_derot = np.column_stack([
-                                    K[0, 0] * p_derot[:, 0] / p_derot[:, 2] + K[0, 2],
-                                    K[1, 1] * p_derot[:, 1] / p_derot[:, 2] + K[1, 2],
-                                ])
-                                du_trans = matched_pts_curr - u_derot
-                                flow_res = np.linalg.norm(du_trans, axis=1)
+                            p_derot = (R_prev_curr @ p_norm_hom.T).T
+                            u_derot = np.column_stack([
+                                K[0, 0] * p_derot[:, 0] / p_derot[:, 2] + K[0, 2],
+                                K[1, 1] * p_derot[:, 1] / p_derot[:, 2] + K[1, 2],
+                            ])
+                            du_trans = matched_pts_curr - u_derot
+                            flow_res = np.linalg.norm(du_trans, axis=1)
+                            med_flow_res = float(np.median(flow_res))
+                            if n_flow >= 10:
                                 du_med = np.median(du_trans, axis=0)
-                                if np.median(flow_res) < 1.0 and w_curr < 0.05:
-                                    is_stationary = True
+
+                        f_px = 0.5 * float(K[0, 0] + K[1, 1])
+                        sigma_flow_px = max(1.2, w_curr * dt_cam * f_px * 0.15)
+                        tilde_f = med_flow_res / sigma_flow_px
 
                         q_motion = 1.0
+                        w_trust = 1.0
+                        s_odo = float("inf")
+                        is_odo_froz = True
+                        v_odo_w = None
+                        e_dv = 0.0
+                        sigma_v_base = 0.10
+                        sigma_kin = max(0.10, 2.0 * sigma_a0 * dt_win)
                         if odo_times is not None and len(odo_times) > 1:
                             idx_odo = np.clip(np.searchsorted(odo_times, ts), 1, len(odo_times) - 1)
                             dt_o = max(1e-3, odo_times[idx_odo] - odo_times[idx_odo - 1])
                             dp_odo = odo_pos[idx_odo] - odo_pos[idx_odo - 1]
-                            dp_odo_w = (R_vio_odo @ dp_odo) if R_vio_odo is not None else dp_odo
+                            r_odo_prev = (
+                                odo_rots[idx_odo - 1]
+                                if (odo_rots is not None and len(odo_rots) >= idx_odo)
+                                else None
+                            )
+                            v_odo_world, w_trust = compute_body_coupled_odo_velocity(
+                                dp_odo,
+                                dt_o,
+                                r_odo_prev,
+                                eskf.state.R,
+                                T_bc[:3, :3],
+                                R_base=R_base,
+                                R_vio_odo_fallback=R_vio_odo,
+                                gyro_omega=(latest_phone_gyro - eskf.state.bg) if latest_phone_gyro is not None else None,
+                                r_wrist=np.array([0.0, 0.0, 0.08], dtype=float),
+                                sigma_v_imu=0.015,
+                                translational_speed_prior=(
+                                    float(np.linalg.norm(eskf.state.v[:2]))
+                                    if (float(a_dyn_rms) > 0.55 and w_curr < 0.65 and tilde_f > 5.0)
+                                    else None
+                                ),
+                                a_dyn_rms=float(a_dyn_rms),
+                                return_trust_weight=True,
+                            )
+                            v_odo_w = v_odo_world
+                            dp_odo_w = v_odo_world * dt_o
                             s_odo = float(np.linalg.norm(dp_odo_w) / max(dt_o, 0.005))
                             is_odo_froz = bool(
                                 odo_frozen is not None
                                 and 0 <= idx_odo < len(odo_frozen)
                                 and odo_frozen[idx_odo] != 0
                             )
-                            if s_odo < 0.05 and w_curr < 0.05 and not is_odo_froz:
-                                is_stationary = True
                             if s_odo > 2.5 or dt_o < 0.005 or float(np.linalg.norm(dp_odo_w)) > 0.50:
                                 q_motion = 0.0
                             elif is_odo_froz and s_odo < 1e-4:
@@ -1002,48 +1438,77 @@ class ServerSideVioEstimator:
                                 q_motion = float(np.clip(1.0 - max(0.0, s_odo - 1.2), 0.0, 1.0))
                                 if is_odo_froz:
                                     q_motion *= 0.25
+                            dv_odo_w = (v_odo_w - prev_v_odo_w) if prev_v_odo_w is not None else np.zeros(3, dtype=np.float64)
+                            prev_v_odo_w = v_odo_w.copy()
+                            v_imu_prop = v_eskf_prev_cam + imu_dv_world
+                            e_dv = float(max(np.linalg.norm(dv_odo_w - imu_dv_world), np.linalg.norm(v_odo_w - v_imu_prop)))
+                            sigma_v_base = max(0.05, 0.10 / max(q_motion, 0.1))
+                            sigma_kin = max(sigma_v_base, 2.0 * sigma_a0 * dt_win)
 
+                        is_stationary = bool(
+                            (tilde_a <= 3.0 and (n_flow < 8 or tilde_f <= 1.25))
+                            or (not is_odo_froz and s_odo < 0.05 and w_curr < 0.05)
+                        )
                         if is_stationary:
-                            S_P_prev = eskf.S_P.copy()
-                            S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                            S_P_dec[StateIndex.VEL, StateIndex.VEL] = np.eye(3) * 1.0
-                            eskf.S_P = S_P_dec
-                            H_v0 = np.zeros((3, StateIndex.DIM), dtype=np.float64)
-                            H_v0[:, StateIndex.VEL] = np.eye(3)
-                            eskf.update_measurement(-eskf.state.v, H_v0, np.eye(3) * 1e-12, chi2_mult=1e6)
-                            eskf.S_P = S_P_prev
-                            eskf.update_zupt(sigma_vel=0.01)
-                        elif odo_times is not None and len(odo_times) > 1 and q_motion > 0.0:
+                            sigma_v0 = 0.02
+                            r_lever = max(float(np.linalg.norm(T_bc[:3, 3])), 0.04)
+                            flow_term = ((tilde_f * sigma_v0) ** 2) if n_flow > 0 else 0.0
+                            sigma_rot_zupt = float(
+                                np.sqrt(
+                                    (sigma_v0 ** 2)
+                                    + ((w_curr * r_lever) ** 2)
+                                    + ((a_dyn_rms * dt_win) ** 2)
+                                    + flow_term
+                                )
+                            )
+                            eskf.update_zupt(sigma_vel=sigma_rot_zupt, chi2_mult=100.0)
+                            if Q_list:
+                                Q_list[-1][StateIndex.VEL, StateIndex.VEL] += ((2.5 * sigma_rot_zupt) ** 2) * np.eye(3)
+                        elif v_odo_w is not None and not is_odo_froz and q_motion > 0.0:
+                            inv_w_trust_sq = compute_odo_trust_covariance_scale(w_trust, w_curr)
                             if R_vio_odo is not None:
-                                v_odo_w = R_vio_odo @ (dp_odo / dt_o)
-                                # Loosely-coupled ESKF velocity update with chi2 gating
-                                y_v = v_odo_w - eskf.state.v
+                                # Loosely-coupled ESKF velocity update with kinematic consistency covariance
+                                # Vertical axis Z is anchored by IMU gravity & dToF floor distance; shrink unobservable
+                                # ARCore vertical velocity drift toward zero when inconsistent with IMU kinematics.
+                                e_dv_z = abs(float(v_odo_w[2] - v_imu_prop[2]))
+                                y_v = (v_odo_w - eskf.state.v).astype(np.float64)
                                 H_v = np.zeros((3, StateIndex.DIM), dtype=np.float64)
                                 H_v[:, StateIndex.VEL] = np.eye(3)
-                                sigma_v = max(0.05, 0.10 / max(q_motion, 0.1))
-                                R_v = (sigma_v ** 2) * np.eye(3, dtype=np.float64)
-                                eskf.update_measurement(y_v, H_v, R_v, chi2_mult=1.0)
+                                sigma_v = float(
+                                    sigma_v_base
+                                    * np.sqrt(1.0 + ((e_dv / sigma_kin) ** 2) + (12.0 / (n_flow + 1.0)))
+                                )
+                                sigma_vz = float(
+                                    sigma_v
+                                    * np.sqrt(
+                                        1.0
+                                        + ((float(v_odo_w[2]) / 0.15) ** 2)
+                                        + ((e_dv_z / max(sigma_kin, 0.05)) ** 2)
+                                    )
+                                )
+                                R_v = np.diag(
+                                    [
+                                        (sigma_v ** 2) * inv_w_trust_sq,
+                                        (sigma_v ** 2) * inv_w_trust_sq,
+                                        (sigma_vz ** 2) * inv_w_trust_sq,
+                                    ]
+                                ).astype(np.float64)
+                                eskf.update_measurement(y_v, H_v, R_v, chi2_mult=3.0)
                             else:
                                 v_norm = float(np.linalg.norm(eskf.state.v))
                                 if v_norm > 1e-4 and s_odo > 1e-4:
                                     alpha_v = 0.5 * q_motion
                                     target_speed = (1.0 - alpha_v) * v_norm + alpha_v * min(s_odo, 2.0)
                                     v_target_odo = (eskf.state.v / v_norm) * target_speed
-                                    S_P_prev = eskf.S_P.copy()
-                                    S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                                    S_P_dec[StateIndex.VEL, StateIndex.VEL] = np.eye(3) * 1.0
-                                    eskf.S_P = S_P_dec
                                     H_v = np.zeros((3, StateIndex.DIM), dtype=np.float64)
                                     H_v[:, StateIndex.VEL] = np.eye(3)
-                                    eskf.update_measurement(v_target_odo - eskf.state.v, H_v, np.eye(3) * 1e-12, chi2_mult=1e6)
-                                    row_n_v = np.linalg.norm(S_P_prev[StateIndex.VEL, :], axis=1, keepdims=True)
-                                    S_P_prev[StateIndex.VEL, :] *= np.minimum(1.0, 0.80 / np.maximum(row_n_v, 1e-12))
-                                    eskf.S_P = S_P_prev
+                                    R_v_soft = (0.08 ** 2) * inv_w_trust_sq * np.eye(3, dtype=np.float64)
+                                    eskf.update_measurement(v_target_odo - eskf.state.v, H_v, R_v_soft, chi2_mult=1e6)
                         elif odo_times is None and du_med is not None and len(camera_snapshots) > 0:
                             # Anchor 3D translational velocity from derotated optical flow + SPAD LiDAR depth
                             dt_cam = max(0.015, ts - camera_snapshots[-1]["timestamp"])
                             z_med = float(spad_depth_p90) if (spad_depth_p90 is not None and spad_depth_p90 > 0.2) else 1.5
-                            if latest_spad_depth is not None:
+                            if spad_is_fresh:
                                 d_arr = np.asarray(latest_spad_depth, dtype=np.float64).ravel()
                                 d_val = d_arr[(d_arr >= 0.20) & (d_arr <= 5.0) & np.isfinite(d_arr)]
                                 if d_val.size >= 4:
@@ -1068,20 +1533,17 @@ class ServerSideVioEstimator:
                                 ],
                                 dtype=np.float64,
                             )
-                            S_P_prev = eskf.S_P.copy()
-                            S_P_dec = np.eye(StateIndex.DIM, dtype=np.float64) * 1e-6
-                            S_P_dec[StateIndex.VEL, StateIndex.VEL] = np.eye(3) * 1.0
-                            eskf.S_P = S_P_dec
-                            H_flow = np.zeros((3, StateIndex.DIM), dtype=np.float64)
-                            H_flow[:, StateIndex.VEL] = np.eye(3)
+                            np.subtract(v_target_flow, eskf.state.v, out=y_vel3)
                             eskf.update_measurement(
-                                v_target_flow - eskf.state.v, H_flow, np.eye(3) * 1e-12, chi2_mult=1e6
+                                y_vel3, H_vel3, R_flow_soft, chi2_mult=1e6
                             )
-                            row_n_vf = np.linalg.norm(S_P_prev[StateIndex.VEL, :], axis=1, keepdims=True)
-                            S_P_prev[StateIndex.VEL, :] *= np.minimum(1.0, 10.0 / np.maximum(row_n_vf, 1e-12))
-                            eskf.S_P = S_P_prev
 
-                        # Keyframe / PGO Node selection & Odometry / Loop Edge construction
+                        # Keyframe / PGO Node selection & Loop Candidate detection
+                        P_zz_now = float(np.dot(eskf.S_P[2, :], eskf.S_P[2, :]))
+                        q_kin = float(
+                            (1.0 / (1.0 + ((e_dv / max(sigma_kin, 1e-6)) ** 2)))
+                            * min(1.0, float(n_flow) / 12.0)
+                        )
                         snap_idx = len(camera_snapshots)
                         is_first_camera = (len(pgo_node_ids) == 0)
                         is_node = False
@@ -1099,80 +1561,19 @@ class ServerSideVioEstimator:
                         if is_node:
                             node_id = len(pgo_node_ids)
                             pgo.add_node(node_id, R_wc_now, p_wc_now)
-                            if node_id > 0:
-                                prev_node_id = pgo_node_ids[-1]
-                                R_rel_meas = last_node_R_wc.T @ R_wc_now
-                                t_rel_meas = last_node_R_wc.T @ (p_wc_now - last_node_p_wc)
-                                o_node = o_spad
-                                if odo_times is not None and len(odo_times) > 1:
-                                    t_prev = pgo_nodes_meta[-1]["timestamp"]
-                                    t_curr = ts
-                                    idx_p = _nearest_odo_idx(odo_times, t_prev)
-                                    idx_c = _nearest_odo_idx(odo_times, t_curr)
-                                    dt_seg = max(1e-3, t_curr - t_prev)
-                                    dp_raw = odo_pos[idx_c] - odo_pos[idx_p]
-                                    dp_raw_w = (R_vio_odo @ dp_raw) if R_vio_odo is not None else dp_raw
-                                    d_raw_norm = float(np.linalg.norm(dp_raw_w))
-                                    s_seg = float(d_raw_norm / max(dt_seg, 0.005))
-                                    seg_has_froz = bool(
-                                        odo_frozen is not None
-                                        and np.any(
-                                            odo_frozen[min(idx_p, idx_c) : max(idx_p, idx_c) + 1] != 0
-                                        )
-                                    )
-                                    if s_seg > 2.5 or dt_seg < 0.005 or d_raw_norm > 0.50:
-                                        q_seg = 0.0
-                                    elif seg_has_froz and d_raw_norm < 1e-4:
-                                        q_seg = 0.0
-                                    else:
-                                        q_seg = float(np.clip(1.0 - max(0.0, s_seg - 1.2), 0.0, 1.0))
-                                        if seg_has_froz:
-                                            q_seg *= 0.35
-
-                                    w_odo = float(np.clip(0.80 - 0.20 * o_node, 0.35, 0.85)) * q_seg
-                                    if w_odo > 0.0:
-                                        if R_vio_odo is not None:
-                                            dp_w_odo = R_vio_odo @ dp_raw
-                                            t_rel_odo = last_node_R_wc.T @ dp_w_odo
-                                            t_rel_meas = (1.0 - w_odo) * t_rel_meas + w_odo * t_rel_odo
-                                        else:
-                                            d_odo = float(np.linalg.norm(dp_raw))
-                                            meas_norm = float(np.linalg.norm(t_rel_meas))
-                                            if meas_norm > 1e-4 and d_odo > 1e-4:
-                                                d_eff = (1.0 - w_odo) * meas_norm + w_odo * d_odo
-                                                t_rel_meas = (t_rel_meas / meas_norm) * d_eff
-                                    meas_norm = float(np.linalg.norm(t_rel_meas))
-                                    max_step = min(0.35, max(1.2 * d_raw_norm, 0.10 * dt_seg)) if q_seg > 0.0 else 0.15
-                                    if meas_norm > max_step and meas_norm > 1e-4:
-                                        t_rel_meas = t_rel_meas * (max_step / meas_norm)
-                                    t_rel_meas[2] = float(np.clip(t_rel_meas[2], -0.20, 0.20))
-                                else:
-                                    dt_seg = max(1e-3, ts - pgo_nodes_meta[-1]["timestamp"])
-                                    meas_norm = float(np.linalg.norm(t_rel_meas))
-                                    max_step = min(0.20, max(0.05, 0.30 * dt_seg))
-                                    if meas_norm > max_step and meas_norm > 1e-4:
-                                        t_rel_meas = t_rel_meas * (max_step / meas_norm)
-                                    t_rel_meas[2] = float(np.clip(t_rel_meas[2], -0.15, 0.15))
-
-                                info_trans = min(50.0, 10.0 + 40.0 * o_node)
-                                info_rot = 10.0
-                                pgo.add_odometry_edge(
-                                    prev_node_id,
-                                    node_id,
-                                    R_rel_meas,
-                                    t_rel_meas,
-                                    information=np.diag([info_rot, info_rot, info_rot, info_trans, info_trans, info_trans]),
-                                )
-
                             pgo_node_ids.append(node_id)
                             pgo_nodes_meta.append({
                                 "node_id": node_id,
                                 "timestamp": ts,
                                 "frame_id": frame_id,
                                 "snap_idx": snap_idx,
+                                "P_zz": P_zz_now,
+                                "o_node": float(o_spad),
+                                "q_kin": float(q_kin),
                             })
                             last_node_R_wc = R_wc_now.copy()
                             last_node_p_wc = p_wc_now.copy()
+                            last_node_P_zz = P_zz_now
                             frames_since_last_node = 0
 
                             p_c, uv = track_map.camera_points_for_loop(R_wc_now, p_wc_now, eskf.state.sl)
@@ -1210,8 +1611,9 @@ class ServerSideVioEstimator:
                                             kps_out, descs_out = orb.compute(node_gray, cv_kps)
                                             if descs_out is not None and len(descs_out) >= 8:
                                                 out_coords = np.array([[k.pt[0], k.pt[1]] for k in kps_out])
-                                                d = np.linalg.norm(sub_pts_2d[:, None, :] - out_coords[None, :, :], axis=2)
-                                                matched_sub = np.argmin(d, axis=0)
+                                                dxy = sub_pts_2d[:, None, :] - out_coords[None, :, :]
+                                                d2 = dxy[..., 0] * dxy[..., 0] + dxy[..., 1] * dxy[..., 1]
+                                                matched_sub = np.argmin(d2, axis=0)
                                                 klt_descs = descs_out
                                                 klt_2d = sub_pts_2d[matched_sub]
                                                 klt_3d = sub_p_c[matched_sub]
@@ -1245,27 +1647,69 @@ class ServerSideVioEstimator:
                             del node_gray
 
                             # Associate SPAD LiDAR depth for any keypoint lacking 3D depth
-                            if is_real_orb and latest_spad_depth is not None and len(pts_2d) >= 12:
+                            if is_real_orb and spad_is_fresh and len(pts_2d) >= 12:
                                 depth_grid = np.asarray(latest_spad_depth, dtype=np.float64)
-                                if bool(flip_h or flip_v or (rot_deg != 0)):
+                                has_remap_kf = bool(flip_h or flip_v or (rot_deg != 0))
+                                if has_remap_kf:
                                     depth_grid = remap_lidar_zones_to_camera_frame(
                                         depth_grid, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
                                     )
                                 if depth_grid.ndim == 2:
                                     hg_s, wg_s = depth_grid.shape
-                                    gx = np.clip((pts_2d[:, 0] / max(w_img, 1.0) * wg_s).astype(int), 0, wg_s - 1)
-                                    gy = np.clip((pts_2d[:, 1] / max(h_img, 1.0) * hg_s).astype(int), 0, hg_s - 1)
+                                    T_cl_curr = (
+                                        T_cam_spad_eff
+                                        if (has_remap_kf and T_cam_spad_eff is not None)
+                                        else (T_lidar_camera if T_lidar_camera is not None else T_cam_spad_eff)
+                                    )
+                                    R_lc_eff = (
+                                        T_cl_curr[:3, :3].T
+                                        if T_cl_curr is not None
+                                        else np.eye(3, dtype=np.float64)
+                                    )
+                                    xc = (pts_2d[:, 0] - K[0, 2]) / K[0, 0]
+                                    yc = (pts_2d[:, 1] - K[1, 2]) / K[1, 1]
+                                    rays_c = np.column_stack([xc, yc, np.ones_like(xc)])
+                                    rays_l = (R_lc_eff @ rays_c.T).T
+                                    step_rad_x = np.deg2rad(45.0 / float(wg_s))
+                                    step_rad_y = np.deg2rad(45.0 / float(hg_s))
+                                    zl_safe = np.where(rays_l[:, 2] > 1e-6, rays_l[:, 2], 1.0)
+                                    gx_fl = np.arctan2(rays_l[:, 0], zl_safe) / step_rad_x + (float(wg_s) / 2.0)
+                                    gy_fl = np.arctan2(rays_l[:, 1], zl_safe) / step_rad_y + (float(hg_s) / 2.0)
+                                    in_cone = (
+                                        (rays_l[:, 2] > 1e-6)
+                                        & (gx_fl >= 0)
+                                        & (gx_fl < wg_s)
+                                        & (gy_fl >= 0)
+                                        & (gy_fl < hg_s)
+                                    )
+                                    gx = np.clip(np.floor(gx_fl).astype(int), 0, wg_s - 1)
+                                    gy = np.clip(np.floor(gy_fl).astype(int), 0, hg_s - 1)
                                     depth_vals = depth_grid[gy, gx]
                                     if p_c is None or len(p_c) != len(pts_2d):
                                         p_c = np.zeros((len(pts_2d), 3), dtype=np.float64)
                                     need_z = p_c[:, 2] <= 0.05
-                                    val_m = need_z & (depth_vals >= 0.20) & (depth_vals <= 4.0) & np.isfinite(depth_vals)
+                                    val_m = (
+                                        need_z
+                                        & in_cone
+                                        & (depth_vals >= 0.20)
+                                        & (depth_vals <= 4.0)
+                                        & np.isfinite(depth_vals)
+                                    )
                                     if np.count_nonzero(val_m) >= 8:
                                         zv = depth_vals[val_m]
                                         uv_val = pts_2d[val_m]
                                         p_c[val_m, 2] = zv
                                         p_c[val_m, 0] = (uv_val[:, 0] - K[0, 2]) * zv / K[0, 0]
                                         p_c[val_m, 1] = (uv_val[:, 1] - K[1, 2]) * zv / K[1, 1]
+                                    has_valid_z = p_c[:, 2] > 0.05
+                                    if (
+                                        descriptors is not None
+                                        and len(descriptors) == len(pts_2d)
+                                        and np.count_nonzero(has_valid_z) >= 8
+                                    ):
+                                        pts_2d = pts_2d[has_valid_z]
+                                        p_c = p_c[has_valid_z]
+                                        descriptors = descriptors[has_valid_z]
 
                             if not is_real_orb and len(pts_2d) > 0:
                                 num_pts = len(pts_2d)
@@ -1275,11 +1719,27 @@ class ServerSideVioEstimator:
                                     descriptors[idx_pt, :] = np.uint8((np.arange(32) + seed) % 256)
 
                             if descriptors is not None and len(descriptors) > 0:
-                                loop_detector.add_keyframe(node_id, descriptors, p_c, K, kps_2d=pts_2d)
+                                view_dir_now = R_wc_now[:, 2].copy()
+                                loop_detector.add_keyframe(
+                                    node_id,
+                                    descriptors,
+                                    p_c,
+                                    K,
+                                    kps_2d=pts_2d,
+                                    position_w=p_wc_now,
+                                    view_dir_w=view_dir_now,
+                                )
 
                                 # Loop detection check ONLY when real ORB descriptors were extracted
                                 if is_real_orb and node_id >= loop_detector.min_kf_diff:
-                                    match = loop_detector.detect_loop(node_id, descriptors, pts_2d, K)
+                                    match = loop_detector.detect_loop(
+                                        node_id,
+                                        descriptors,
+                                        pts_2d,
+                                        K,
+                                        query_position_w=p_wc_now,
+                                        query_view_dir_w=view_dir_now,
+                                    )
                                     if match is not None:
                                         past_node_id, query_node_id, R_loop, t_loop, inliers = match
                                         if past_node_id in pgo.nodes and query_node_id in pgo.nodes:
@@ -1319,13 +1779,25 @@ class ServerSideVioEstimator:
                                                     t_loop = t_loop * d_odo_loop
 
                                             t_norm = float(np.linalg.norm(t_loop))
-                                            loop_t_norm_max = max(float(r_bound), (float(span_odo) * 1.2) if (span_odo is not None and np.isfinite(span_odo)) else float(r_bound))
+                                            match_info = getattr(loop_detector, "last_match_info", {}) or {}
+                                            used_pnp = bool(match_info.get("used_pnp", not is_unit_t))
+                                            inlier_ratio = float(match_info.get("inlier_ratio", 0.0))
+                                            spread_ok = bool(match_info.get("spread_ok", False))
+                                            pnp_frustum_max = float(match_info.get("frustum_baseline_max", 0.80))
+                                            loop_t_norm_max = max(
+                                                float(r_bound),
+                                                (float(span_odo) * 1.2) if (span_odo is not None and np.isfinite(span_odo)) else float(r_bound),
+                                                pnp_frustum_max if used_pnp else 0.0,
+                                            )
                                             eff_ang_deg = min(ang_deg, ang_deg_odo) if ang_deg_odo is not None else ang_deg
+                                            MIN_PNP_POINTS = 4
                                             is_strong_pnp = (
                                                 not is_unit_t
-                                                and inliers >= 30
-                                                and t_norm <= 0.35
-                                                and loop_rot_deg <= 20.0
+                                                and used_pnp
+                                                and spread_ok
+                                                and inliers >= 7 * MIN_PNP_POINTS
+                                                and inlier_ratio >= 0.35
+                                                and t_norm <= pnp_frustum_max
                                                 and grav_ang_deg <= 12.0
                                             )
                                             if is_strong_pnp:
@@ -1355,12 +1827,27 @@ class ServerSideVioEstimator:
                                                     is_valid_loop = not is_unit_t and (is_consistent or is_strong or is_strong_pnp)
 
                                                 if is_valid_loop:
-                                                    t_loop[2] = float(np.clip(t_loop[2], -0.20, 0.20))
-                                                    logger.info("LOOP EDGE ADDED: %d -> %d, inliers=%d, ang_deg=%.2f, t_norm=%.3f", past_node_id, query_node_id, inliers, eff_ang_deg, t_norm)
                                                     info_w = min(20.0, max(5.0, float(inliers) / 2.0))
                                                     info_t = min(50.0, max(10.0, float(inliers)))
-                                                    Omega_loop = np.diag([info_w, info_w, info_w, info_t, info_t, info_t])
-                                                    pgo.add_loop_edge(past_node_id, query_node_id, R_loop, t_loop, information=Omega_loop)
+                                                    Omega_loop = np.diag([info_t, info_t, info_t, info_w, info_w, info_w])
+                                                    online_loop_edges.append({
+                                                        "i": int(past_node_id),
+                                                        "j": int(query_node_id),
+                                                        "R_loop": R_loop.copy(),
+                                                        "t_loop": t_loop.copy(),
+                                                        "inliers": int(inliers),
+                                                        "eff_ang_deg": float(eff_ang_deg),
+                                                        "t_norm": float(t_norm),
+                                                        "information": Omega_loop,
+                                                    })
+
+                        imu_dv_world[:] = 0.0
+                        imu_adyn_sq_sum = 0.0
+                        imu_adyn_count = 0
+                        v_eskf_prev_cam = eskf.state.v.copy()
+                        if len(forward_states) > 0:
+                            forward_states[-1] = _copy_state(eskf.state)
+                            S_P_list[-1] = eskf.S_P.copy()
 
                         camera_snapshots.append({
                             "timestamp": ts,
@@ -1369,9 +1856,12 @@ class ServerSideVioEstimator:
                             "device_timestamp_ns": event.data.get("device_timestamp_ns", int(round(ts * 1e9))),
                             "T_wb": (eskf.state.R.copy(), eskf.state.p.copy()),
                             "state_idx": max(0, len(forward_states) - 1),
-                            "spad_depth": latest_spad_depth.copy() if latest_spad_depth is not None else None,
+                            "spad_depth": latest_spad_depth.copy() if spad_is_fresh else None,
+                            "P_zz": float(np.dot(eskf.S_P[2, :], eskf.S_P[2, :])),
+                            "q_kin": float(q_kin),
                         })
 
+                        last_fres_gray = fres.gray
                         fres.gray = None
                         del fres
         finally:
@@ -1391,88 +1881,40 @@ class ServerSideVioEstimator:
                 T_wc_last = T_wb_last @ T_bc
                 R_wc_last = T_wc_last[:3, :3]
                 p_wc_last = T_wc_last[:3, 3]
+                P_zz_last = float(last_snap.get("P_zz", float(np.dot(eskf.S_P[2, :], eskf.S_P[2, :]))))
+                q_kin_last = float(last_snap.get("q_kin", q_kin))
 
                 node_id = len(pgo_node_ids)
                 pgo.add_node(node_id, R_wc_last, p_wc_last)
-                prev_node_id = pgo_node_ids[-1]
-                R_rel_meas = last_node_R_wc.T @ R_wc_last
-                t_rel_meas = last_node_R_wc.T @ (p_wc_last - last_node_p_wc)
-
-                # Soft Scale Anchor from ARCore relative translation with motion gating
-                o_node = o_spad
-                if odo_times is not None and len(odo_times) > 1:
-                    t_prev = pgo_nodes_meta[-1]["timestamp"]
-                    t_curr = last_snap["timestamp"]
-                    idx_p = _nearest_odo_idx(odo_times, t_prev)
-                    idx_c = _nearest_odo_idx(odo_times, t_curr)
-                    dt_seg = max(1e-3, t_curr - t_prev)
-                    dp_raw = odo_pos[idx_c] - odo_pos[idx_p]
-                    dp_raw_w = (R_vio_odo @ dp_raw) if R_vio_odo is not None else dp_raw
-                    d_raw_norm = float(np.linalg.norm(dp_raw_w))
-                    s_seg = float(d_raw_norm / max(dt_seg, 0.005))
-                    if s_seg > 2.5 or dt_seg < 0.005 or d_raw_norm > 0.50:
-                        q_seg = 0.0
-                    else:
-                        q_seg = float(np.clip(1.0 - max(0.0, s_seg - 1.2), 0.0, 1.0))
-
-                    w_odo = float(np.clip(0.80 - 0.20 * o_node, 0.35, 0.85)) * q_seg
-                    if w_odo > 0.0:
-                        if R_vio_odo is not None:
-                            dp_w_odo = R_vio_odo @ dp_raw
-                            t_rel_odo = last_node_R_wc.T @ dp_w_odo
-                            t_rel_meas = (1.0 - w_odo) * t_rel_meas + w_odo * t_rel_odo
-                        else:
-                            d_odo = float(np.linalg.norm(dp_raw))
-                            meas_norm = float(np.linalg.norm(t_rel_meas))
-                            if meas_norm > 1e-4 and d_odo > 1e-4:
-                                d_eff = (1.0 - w_odo) * meas_norm + w_odo * d_odo
-                                t_rel_meas = (t_rel_meas / meas_norm) * d_eff
-                    meas_norm = float(np.linalg.norm(t_rel_meas))
-                    max_step = min(0.35, max(1.2 * d_raw_norm, 0.10 * dt_seg)) if q_seg > 0.0 else 0.15
-                    if meas_norm > max_step and meas_norm > 1e-4:
-                        t_rel_meas = t_rel_meas * (max_step / meas_norm)
-                    t_rel_meas[2] = float(np.clip(t_rel_meas[2], -0.20, 0.20))
-                else:
-                    dt_seg = max(1e-3, last_snap["timestamp"] - pgo_nodes_meta[-1]["timestamp"])
-                    meas_norm = float(np.linalg.norm(t_rel_meas))
-                    max_step = min(0.20, max(0.05, 0.30 * dt_seg))
-                    if meas_norm > max_step and meas_norm > 1e-4:
-                        t_rel_meas = t_rel_meas * (max_step / meas_norm)
-                    t_rel_meas[2] = float(np.clip(t_rel_meas[2], -0.15, 0.15))
-
-                info_trans = min(50.0, 10.0 + 40.0 * o_node)
-                info_rot = 10.0
-                pgo.add_odometry_edge(
-                    prev_node_id,
-                    node_id,
-                    R_rel_meas,
-                    t_rel_meas,
-                    information=np.diag([info_rot, info_rot, info_rot, info_trans, info_trans, info_trans]),
-                )
-
                 pgo_node_ids.append(node_id)
                 pgo_nodes_meta.append({
                     "node_id": node_id,
                     "timestamp": last_snap["timestamp"],
                     "frame_id": last_snap["frame_id"],
                     "snap_idx": last_snap_idx,
+                    "P_zz": P_zz_last,
+                    "o_node": float(o_spad),
+                    "q_kin": float(q_kin_last),
                 })
 
                 # Register last node in loop_detector for loop closure
                 if node_id not in loop_detector.db:
                     try:
-                        last_img_src = last_snap.get("image") or last_snap.get("image_path")
-                        if last_img_src is None and rgb_images:
-                            last_img_src = rgb_images[-1]
-                        last_gray = decode_gray(last_img_src)
+                        last_gray = last_fres_gray
+                        if last_gray is None:
+                            last_img_src = last_snap.get("image") or last_snap.get("image_path")
+                            if last_img_src is None and rgb_images:
+                                last_img_src = rgb_images[-1]
+                            last_gray = decode_gray(last_img_src)
                         if last_gray is not None and last_gray.size > 0:
                             orb = orb_detector if orb_detector is not None else cv2.ORB_create()
                             cv_kps, descs_out = orb.detectAndCompute(last_gray, None)
                             if descs_out is not None and len(descs_out) >= 12:
                                 pts_2d_l = np.array([[k.pt[0], k.pt[1]] for k in cv_kps], dtype=float)
                                 p_c_last = np.empty((0, 3), dtype=float)
-                                if latest_spad_depth is not None:
-                                    depth_grid = np.asarray(latest_spad_depth, dtype=np.float64)
+                                last_spad_grid = last_snap.get("spad_depth")
+                                if last_spad_grid is not None:
+                                    depth_grid = np.asarray(last_spad_grid, dtype=np.float64)
                                     if bool(flip_h or flip_v or (rot_deg != 0)):
                                         depth_grid = remap_lidar_zones_to_camera_frame(
                                             depth_grid, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
@@ -1481,266 +1923,47 @@ class ServerSideVioEstimator:
                                         hg_s, wg_s = depth_grid.shape
                                         has_remap_l = bool(flip_h or flip_v or (rot_deg != 0))
                                         T_cl_curr = T_cam_spad_eff if (has_remap_l and T_cam_spad_eff is not None) else (T_lidar_camera if T_lidar_camera is not None else T_cam_spad_eff)
-                                        R_lc_eff = np.eye(3, dtype=np.float64) if has_remap_l else (T_cl_curr[:3, :3].T if T_cl_curr is not None else np.eye(3, dtype=np.float64))
+                                        R_lc_eff = T_cl_curr[:3, :3].T if T_cl_curr is not None else np.eye(3, dtype=np.float64)
                                         xc = (pts_2d_l[:, 0] - K[0, 2]) / K[0, 0]
                                         yc = (pts_2d_l[:, 1] - K[1, 2]) / K[1, 1]
                                         rays_c = np.column_stack([xc, yc, np.ones_like(xc)])
                                         rays_l = (R_lc_eff @ rays_c.T).T
-                                        tan_h = np.tan(np.deg2rad(22.5))
+                                        step_rad_x = np.deg2rad(45.0 / float(wg_s))
+                                        step_rad_y = np.deg2rad(45.0 / float(hg_s))
                                         zl_safe = np.where(rays_l[:, 2] > 1e-6, rays_l[:, 2], 1.0)
-                                        gx_fl = (float(wg_s) / 2.0) * (1.0 + (rays_l[:, 0] / zl_safe) / tan_h)
-                                        gy_fl = (float(hg_s) / 2.0) * (1.0 + (rays_l[:, 1] / zl_safe) / tan_h)
+                                        gx_fl = np.arctan2(rays_l[:, 0], zl_safe) / step_rad_x + (float(wg_s) / 2.0)
+                                        gy_fl = np.arctan2(rays_l[:, 1], zl_safe) / step_rad_y + (float(hg_s) / 2.0)
                                         in_cone = (rays_l[:, 2] > 1e-6) & (gx_fl >= 0) & (gx_fl < wg_s) & (gy_fl >= 0) & (gy_fl < hg_s)
                                         gx = np.clip(np.floor(gx_fl).astype(int), 0, wg_s - 1)
                                         gy = np.clip(np.floor(gy_fl).astype(int), 0, hg_s - 1)
                                         depth_vals = depth_grid[gy, gx]
                                         val_m = in_cone & (depth_vals >= 0.20) & (depth_vals <= 4.0) & np.isfinite(depth_vals)
-                                        if np.count_nonzero(val_m) < 12:
-                                            val_m = (rays_l[:, 2] > 1e-6) & (depth_vals >= 0.20) & (depth_vals <= 4.0) & np.isfinite(depth_vals)
-                                        if np.count_nonzero(val_m) >= 12:
-                                            p_c_last = np.zeros((len(pts_2d_l), 3), dtype=np.float64)
+                                        if np.count_nonzero(val_m) >= 8:
                                             zv = depth_vals[val_m]
                                             uv_val = pts_2d_l[val_m]
-                                            p_c_last[val_m, 2] = zv
-                                            p_c_last[val_m, 0] = (uv_val[:, 0] - K[0, 2]) * zv / K[0, 0]
-                                            p_c_last[val_m, 1] = (uv_val[:, 1] - K[1, 2]) * zv / K[1, 1]
-                                loop_detector.add_keyframe(node_id, descs_out, p_c_last, K, kps_2d=pts_2d_l)
+                                            p_c_last = np.zeros((len(uv_val), 3), dtype=np.float64)
+                                            p_c_last[:, 2] = zv
+                                            p_c_last[:, 0] = (uv_val[:, 0] - K[0, 2]) * zv / K[0, 0]
+                                            p_c_last[:, 1] = (uv_val[:, 1] - K[1, 2]) * zv / K[1, 1]
+                                            descs_out = descs_out[val_m]
+                                            pts_2d_l = uv_val
+                                loop_detector.add_keyframe(
+                                    node_id,
+                                    descs_out,
+                                    p_c_last,
+                                    K,
+                                    kps_2d=pts_2d_l,
+                                    position_w=p_wc_last,
+                                    view_dir_w=R_wc_last[:, 2].copy(),
+                                )
                     except Exception:
                         pass
-
-        # Check start-to-end direct loop pairing if zero parallax at start/end prevented open-loop detection
-        if len(pgo_nodes_meta) >= 10:
-            t_start = pgo_nodes_meta[0]["timestamp"]
-            t_end = pgo_nodes_meta[-1]["timestamp"]
-            start_end_loop_count = 0
-            for (i, j, *_) in pgo.edges:
-                if abs(j - i) > 1:
-                    ti = pgo_nodes_meta[i]["timestamp"] if i < len(pgo_nodes_meta) else t_start
-                    tj = pgo_nodes_meta[j]["timestamp"] if j < len(pgo_nodes_meta) else t_end
-                    if (ti <= t_start + 15.0 and tj >= t_end - 10.0) or (tj <= t_start + 15.0 and ti >= t_end - 10.0):
-                        start_end_loop_count += 1
-
-            if start_end_loop_count < 2:
-                early_nodes = [m for m in pgo_nodes_meta if m["timestamp"] <= t_start + 20.0 or m["node_id"] <= 20]
-                late_nodes = [m for m in pgo_nodes_meta if m["timestamp"] >= t_end - 15.0 or m["node_id"] >= len(pgo_nodes_meta) - 15]
-                matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
-                orb_se = orb_detector if orb_detector is not None else cv2.ORB_create(nfeatures=1000)
-                se_matches = []
-                node_features_cache: dict[int, tuple[Any, Any, Any]] = {}
-
-                def _get_node_features(meta_node):
-                    nid = meta_node["node_id"]
-                    if nid in node_features_cache:
-                        return node_features_cache[nid]
-
-                    desc = None
-                    kps2d = None
-                    kps3d = None
-
-                    s_idx = meta_node.get("snap_idx", 0)
-                    img_src = None
-                    if s_idx < len(camera_snapshots):
-                        snap = camera_snapshots[s_idx]
-                        img_src = snap.get("image_path") or snap.get("image")
-                    if img_src is None and rgb_images and s_idx < len(rgb_images):
-                        img_src = rgb_images[s_idx]
-
-                    if img_src is not None:
-                        gray = decode_gray(img_src)
-                        if gray is not None and gray.size > 0:
-                            cv_kps, desc_out = orb_se.detectAndCompute(gray, None)
-                            if desc_out is not None and len(desc_out) >= 15:
-                                kps2d = np.array([[k.pt[0], k.pt[1]] for k in cv_kps], dtype=float)
-                                desc = desc_out
-
-                    # Fallback to loop_detector.db if image extraction failed
-                    if desc is None and nid in loop_detector.db:
-                        desc = loop_detector.db[nid].get("descriptors")
-                        kps2d = loop_detector.db[nid].get("kps_2d")
-                        kps3d = loop_detector.db[nid].get("kps_3d")
-
-                    # Associate SPAD LiDAR depth
-                    if desc is not None and kps2d is not None:
-                        spad_src = None
-                        if camera_snapshots:
-                            for offset in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 8, -8]:
-                                o_idx = s_idx + offset
-                                if 0 <= o_idx < len(camera_snapshots) and camera_snapshots[o_idx].get("spad_depth") is not None:
-                                    cand_spad = np.asarray(camera_snapshots[o_idx]["spad_depth"], dtype=np.float64)
-                                    val_cnt = np.count_nonzero((cand_spad >= 0.20) & (cand_spad <= 4.0) & np.isfinite(cand_spad))
-                                    if val_cnt >= 10:
-                                        spad_src = cand_spad
-                                        break
-                        if spad_src is None and latest_spad_depth is not None:
-                            cand_spad = np.asarray(latest_spad_depth, dtype=np.float64)
-                            val_cnt = np.count_nonzero((cand_spad >= 0.20) & (cand_spad <= 4.0) & np.isfinite(cand_spad))
-                            if val_cnt >= 10:
-                                spad_src = cand_spad
-
-                        if spad_src is not None and spad_src.ndim == 2:
-                            has_remap_se = bool(flip_h or flip_v or (rot_deg != 0))
-                            if has_remap_se:
-                                spad_src = remap_lidar_zones_to_camera_frame(
-                                    spad_src, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
-                                )
-                            hg_s, wg_s = spad_src.shape
-                            T_cl_curr = T_cam_spad_eff if (has_remap_se and T_cam_spad_eff is not None) else (T_lidar_camera if T_lidar_camera is not None else T_cam_spad_eff)
-                            R_lc_eff = np.eye(3, dtype=np.float64) if has_remap_se else (T_cl_curr[:3, :3].T if T_cl_curr is not None else np.eye(3, dtype=np.float64))
-                            xc = (kps2d[:, 0] - K[0, 2]) / K[0, 0]
-                            yc = (kps2d[:, 1] - K[1, 2]) / K[1, 1]
-                            rays_c = np.column_stack([xc, yc, np.ones_like(xc)])
-                            rays_l = (R_lc_eff @ rays_c.T).T
-                            tan_h = np.tan(np.deg2rad(22.5))
-                            zl_safe = np.where(rays_l[:, 2] > 1e-6, rays_l[:, 2], 1.0)
-                            gx_fl = (float(wg_s) / 2.0) * (1.0 + (rays_l[:, 0] / zl_safe) / tan_h)
-                            gy_fl = (float(hg_s) / 2.0) * (1.0 + (rays_l[:, 1] / zl_safe) / tan_h)
-                            in_cone = (rays_l[:, 2] > 1e-6) & (gx_fl >= 0) & (gx_fl < wg_s) & (gy_fl >= 0) & (gy_fl < hg_s)
-                            gx = np.clip(np.floor(gx_fl).astype(int), 0, wg_s - 1)
-                            gy = np.clip(np.floor(gy_fl).astype(int), 0, hg_s - 1)
-                            dvals = spad_src[gy, gx]
-                            val_m = in_cone & (dvals >= 0.20) & (dvals <= 4.0) & np.isfinite(dvals)
-                            if np.count_nonzero(val_m) < 15:
-                                val_m = (rays_l[:, 2] > 1e-6) & (dvals >= 0.20) & (dvals <= 4.0) & np.isfinite(dvals)
-                            if np.count_nonzero(val_m) >= 15:
-                                kps3d = np.zeros((len(kps2d), 3), dtype=np.float64)
-                                zv = dvals[val_m]
-                                uv_val = kps2d[val_m]
-                                kps3d[val_m, 2] = zv
-                                kps3d[val_m, 0] = (uv_val[:, 0] - K[0, 2]) * zv / K[0, 0]
-                                kps3d[val_m, 1] = (uv_val[:, 1] - K[1, 2]) * zv / K[1, 1]
-
-                    if kps3d is None:
-                        kps3d = np.empty((0, 3), dtype=float)
-
-                    node_features_cache[nid] = (desc, kps2d, kps3d)
-                    return desc, kps2d, kps3d
-
-                early_step = max(1, len(early_nodes) // 15)
-                sub_early = list(early_nodes[::early_step])
-                sub_late = [m for m in late_nodes if m["timestamp"] >= t_end - 4.0 or m["node_id"] >= len(pgo_nodes_meta) - 8]
-                if not sub_late:
-                    sub_late = list(late_nodes[-8:])
-                if early_nodes and early_nodes[0] not in sub_early:
-                    sub_early.insert(0, early_nodes[0])
-                if late_nodes and late_nodes[-1] not in sub_late:
-                    sub_late.append(late_nodes[-1])
-
-                for e_m in sub_early:
-                    e_id = e_m["node_id"]
-                    e_desc, e_2d, e_3d = _get_node_features(e_m)
-                    if e_desc is None or len(e_desc) < 20:
-                        continue
-                    for l_m in sub_late:
-                        l_id = l_m["node_id"]
-                        ip = None
-                        iq = None
-                        if odo_times is not None and len(odo_times) > 1:
-                            te = e_m["timestamp"]
-                            tl = l_m["timestamp"]
-                            ip = _nearest_odo_idx(odo_times, te)
-                            iq = _nearest_odo_idx(odo_times, tl)
-
-                        l_desc, l_2d, l_3d = _get_node_features(l_m)
-                        if l_desc is None or len(l_desc) < 20:
-                            continue
-                        try:
-                            knn = matcher.knnMatch(e_desc, l_desc, k=2)
-                            raw_good = [m for m, n in knn if len((m, n)) == 2 and m.distance < 0.75 * n.distance]
-                            by_train_se: dict[int, Any] = {}
-                            for m in raw_good:
-                                if m.trainIdx not in by_train_se or m.distance < by_train_se[m.trainIdx].distance:
-                                    by_train_se[m.trainIdx] = m
-                            good = list(by_train_se.values())
-                            if len(good) < 20:
-                                continue
-
-                            # 1. Direct metric 3D-2D PnP RANSAC (e -> l or l -> e)
-                            if e_3d is not None and len(e_3d) > 0 and np.count_nonzero(e_3d[:, 2] > 0.05) >= 20:
-                                val_3d = [m for m in good if m.queryIdx < len(e_3d) and e_3d[m.queryIdx, 2] > 0.05 and m.trainIdx < len(l_2d)]
-                                if len(val_3d) >= 20:
-                                    obj_pts = np.array([e_3d[m.queryIdx] for m in val_3d], dtype=np.float64)
-                                    img_pts = np.array([l_2d[m.trainIdx] for m in val_3d], dtype=np.float64)
-                                    success, rvec, tvec, inliers = cv2.solvePnPRansac(
-                                        obj_pts, img_pts, K.astype(np.float64), None, reprojectionError=3.5, iterationsCount=100
-                                    )
-                                    if success and inliers is not None and len(inliers) >= 40:
-                                        inl = len(inliers)
-                                        R_ji, _ = cv2.Rodrigues(rvec)
-                                        t_ji = tvec.reshape(3, 1)
-                                        R_loop_cand = R_ji.T
-                                        t_loop_cand = (-R_ji.T @ t_ji).reshape(3)
-
-                                        ang_pnp = float(np.degrees(np.linalg.norm(so3_log(R_loop_cand))))
-                                        if odo_rots is not None and ip is not None and iq is not None and len(odo_rots) > max(ip, iq):
-                                            R_rel_odo = odo_rots[ip].T @ odo_rots[iq]
-                                            T_cv_gl = np.diag([1.0, -1.0, -1.0])
-                                            R_loop_gl = T_cv_gl @ R_loop_cand @ T_cv_gl
-                                            cos_a = float(np.clip((np.trace(R_rel_odo.T @ R_loop_gl) - 1.0) / 2.0, -1.0, 1.0))
-                                            ang_check = min(ang_pnp, float(np.degrees(np.arccos(cos_a))))
-                                        else:
-                                            ang_check = ang_pnp
-
-                                        t_norm_check = float(np.linalg.norm(t_loop_cand))
-                                        if ang_check <= 15.0 and t_norm_check <= 0.25:
-                                            se_matches.append((e_id, l_id, R_loop_cand, t_loop_cand, inl, True, ang_check, t_norm_check))
-
-                            elif l_3d is not None and len(l_3d) > 0 and np.count_nonzero(l_3d[:, 2] > 0.05) >= 20:
-                                val_3d_rev = [m for m in good if m.trainIdx < len(l_3d) and l_3d[m.trainIdx, 2] > 0.05 and m.queryIdx < len(e_2d)]
-                                if len(val_3d_rev) >= 20:
-                                    obj_pts = np.array([l_3d[m.trainIdx] for m in val_3d_rev], dtype=np.float64)
-                                    img_pts = np.array([e_2d[m.queryIdx] for m in val_3d_rev], dtype=np.float64)
-                                    success, rvec, tvec, inliers = cv2.solvePnPRansac(
-                                        obj_pts, img_pts, K.astype(np.float64), None, reprojectionError=3.5, iterationsCount=100
-                                    )
-                                    if success and inliers is not None and len(inliers) >= 40:
-                                        inl = len(inliers)
-                                        R_el_rot, _ = cv2.Rodrigues(rvec)
-                                        t_el_vec = tvec.reshape(3, 1)
-                                        R_loop_cand = R_el_rot
-                                        t_loop_cand = t_el_vec.reshape(3)
-
-                                        ang_pnp = float(np.degrees(np.linalg.norm(so3_log(R_loop_cand))))
-                                        if odo_rots is not None and ip is not None and iq is not None and len(odo_rots) > max(ip, iq):
-                                            R_rel_odo = odo_rots[ip].T @ odo_rots[iq]
-                                            T_cv_gl = np.diag([1.0, -1.0, -1.0])
-                                            R_loop_gl = T_cv_gl @ R_loop_cand @ T_cv_gl
-                                            cos_a = float(np.clip((np.trace(R_rel_odo.T @ R_loop_gl) - 1.0) / 2.0, -1.0, 1.0))
-                                            ang_check = min(ang_pnp, float(np.degrees(np.arccos(cos_a))))
-                                        else:
-                                            ang_check = ang_pnp
-
-                                        t_norm_check = float(np.linalg.norm(t_loop_cand))
-                                        if ang_check <= 15.0 and t_norm_check <= 0.25:
-                                            se_matches.append((e_id, l_id, R_loop_cand, t_loop_cand, inl, True, ang_check, t_norm_check))
-                        except Exception:
-                            pass
-
-                if se_matches:
-                    se_matches.sort(key=lambda m: (-m[4], m[7]))
-                    existing_edges = set((e[0], e[1]) for e in pgo.edges) | set((e[1], e[0]) for e in pgo.edges)
-                    added_e = set()
-                    added_l = set()
-                    loop_edges_added = 0
-                    for (e_id, l_id, R_loop, t_loop_out, inl, is_metric_pnp, ang_check, t_norm_check) in se_matches:
-                        if (e_id, l_id) in existing_edges or e_id in added_e or l_id in added_l:
-                            continue
-                        t_loop = t_loop_out.copy()
-                        t_loop[2] = float(np.clip(t_loop[2], -0.20, 0.20))
-                        info_w = min(40.0, max(20.0, float(inl) * 0.4))
-                        info_t = min(80.0, max(40.0, float(inl) * 0.8))
-                        Omega_loop = np.diag([info_w, info_w, info_w, info_t, info_t, info_t])
-                        logger.info("DIRECT START-END LOOP EDGE ADDED: %d -> %d, inliers=%d, ang=%.2f, metric_pnp=%s, t_norm=%.3f", e_id, l_id, inl, ang_check, is_metric_pnp, float(np.linalg.norm(t_loop)))
-                        pgo.add_loop_edge(e_id, l_id, R_loop, t_loop, information=Omega_loop)
-                        added_e.add(e_id)
-                        added_l.add(l_id)
-                        loop_edges_added += 1
-                        if loop_edges_added >= 2:
-                            break
+        last_fres_gray = None
 
         del sorted_events
         gc.collect()
 
-        # Backward RTS Smoothing
+        # Backward RTS Smoothing (executed BEFORE PGO node/edge construction & loop pairing)
         t_rts0 = time.perf_counter()
         if len(forward_states) > 1:
             smoothed_states, _ = smoother.smooth_trajectory(
@@ -1766,8 +1989,10 @@ class ServerSideVioEstimator:
         del forward_states, S_P_list, F_list, pred_states, Q_list
         gc.collect()
 
-        # Construct trajectory dict output
-        trajectory = []
+        R_filter = np.empty((0, 3, 3), dtype=np.float64)
+        t_filter = np.empty((0, 3), dtype=np.float64)
+        camera_times = np.empty(0, dtype=np.float64)
+        pgo = PoseGraphOptimizer()
         if camera_snapshots:
             n_snaps = len(camera_snapshots)
             R_filter = np.zeros((n_snaps, 3, 3), dtype=np.float64)
@@ -1784,46 +2009,424 @@ class ServerSideVioEstimator:
                 t_filter[idx] = T_wc[:3, 3]
                 t_filter[idx, 2] = float(np.clip(t_filter[idx, 2], -z_bound, z_bound))
 
-            # Initialize PGO node poses
+            # Construct PGO nodes and sequential odometry edges AFTER RTS smoothing
             if pgo_nodes_meta:
-                s0 = pgo_nodes_meta[0]["snap_idx"]
-                p0_init = t_filter[s0].copy()
-                pgo.nodes[0] = (R_filter[s0].copy(), p0_init.copy())
-                edge_map = {}
-                for (i, j, R_ij, t_ij, *_) in pgo.edges:
-                    if j == i + 1:
-                        edge_map[i] = (R_ij, t_ij)
-
-                for k in range(1, len(pgo_nodes_meta)):
-                    meta = pgo_nodes_meta[k]
-                    nid = meta["node_id"]
-                    s_idx = meta["snap_idx"]
+                for idx_m, meta in enumerate(pgo_nodes_meta):
+                    nid = int(meta["node_id"])
+                    s_idx = int(meta["snap_idx"])
                     R_curr = R_filter[s_idx].copy()
-                    if (nid - 1) in edge_map and (nid - 1) in pgo.nodes:
-                        R_prev_node, t_prev_node = pgo.nodes[nid - 1]
-                        R_ij, t_ij = edge_map[nid - 1]
-                        t_curr = t_prev_node + R_prev_node @ t_ij
-                        t_curr[2] = float(np.clip(t_curr[2], -z_bound, z_bound))
-                        pgo.nodes[nid] = (R_curr, t_curr)
-                    else:
-                        pgo.nodes[nid] = (R_curr, t_filter[s_idx].copy())
+                    p_curr = t_filter[s_idx].copy()
+                    pgo.add_node(nid, R_curr, p_curr)
+                    if idx_m > 0:
+                        prev_meta = pgo_nodes_meta[idx_m - 1]
+                        prev_nid = int(prev_meta["node_id"])
+                        prev_s_idx = int(prev_meta["snap_idx"])
+                        R_prev = R_filter[prev_s_idx]
+                        p_prev = t_filter[prev_s_idx]
+                        R_rel_meas = R_prev.T @ R_curr
+                        t_rel_meas = R_prev.T @ (p_curr - p_prev)
+                        o_node_m = float(meta.get("o_node", o_spad))
+                        q_kin_m = float(meta.get("q_kin", 1.0))
+                        P_zz_prev = float(prev_meta.get("P_zz", 0.0))
+                        P_zz_curr = float(meta.get("P_zz", 0.0))
+                        dz_ref = float(p_curr[2] - p_prev[2])
+                        sigma_dz = float(max(3.0 * np.sqrt(max(0.0, P_zz_prev + P_zz_curr)), 0.08))
+                        t_prev = float(prev_meta["timestamp"])
+                        t_curr = float(meta["timestamp"])
+                        dt_seg = max(1e-3, t_curr - t_prev)
+                        if odo_times is not None and len(odo_times) > 1:
+                            idx_p = _nearest_odo_idx(odo_times, t_prev)
+                            idx_c = _nearest_odo_idx(odo_times, t_curr)
+                            dp_raw = odo_pos[idx_c] - odo_pos[idx_p]
+                            dp_raw_w = (R_vio_odo @ dp_raw) if R_vio_odo is not None else dp_raw
+                            d_raw_norm = float(np.linalg.norm(dp_raw_w))
+                            s_seg = float(d_raw_norm / max(dt_seg, 0.005))
+                            seg_has_froz = bool(
+                                odo_frozen is not None
+                                and np.any(
+                                    odo_frozen[min(idx_p, idx_c) : max(idx_p, idx_c) + 1] != 0
+                                )
+                            )
+                            if s_seg > 2.5 or dt_seg < 0.005 or d_raw_norm > 0.50:
+                                q_seg = 0.0
+                            elif seg_has_froz and d_raw_norm < 1e-4:
+                                q_seg = 0.0
+                            else:
+                                q_seg = float(np.clip(1.0 - max(0.0, s_seg - 1.2), 0.0, 1.0))
+                                if seg_has_froz:
+                                    q_seg *= 0.35
 
-                # Synchronize sequential odometry edges with RTS-smoothed node poses
-                for edge_idx, (ei, ej, _R_ij, _t_ij, Omega_e) in enumerate(pgo.edges):
-                    if ej == ei + 1 and ei in pgo.nodes and ej in pgo.nodes:
-                        R_ei, t_ei = pgo.nodes[ei]
-                        R_ej, t_ej = pgo.nodes[ej]
-                        pgo.edges[edge_idx] = (
-                            ei,
-                            ej,
-                            R_ei.T @ R_ej,
-                            (R_ei.T @ (t_ej - t_ei)).reshape(3),
-                            Omega_e,
+                            w_odo = float(np.clip(0.80 - 0.20 * o_node_m, 0.35, 0.85)) * q_seg * q_kin_m
+                            if w_odo > 0.0:
+                                if R_vio_odo is not None:
+                                    dp_w_odo = R_vio_odo @ dp_raw
+                                    t_rel_odo = R_prev.T @ dp_w_odo
+                                    t_rel_meas = (1.0 - w_odo) * t_rel_meas + w_odo * t_rel_odo
+                                else:
+                                    d_odo = float(np.linalg.norm(dp_raw))
+                                    meas_norm = float(np.linalg.norm(t_rel_meas))
+                                    if meas_norm > 1e-4 and d_odo > 1e-4:
+                                        d_eff = (1.0 - w_odo) * meas_norm + w_odo * d_odo
+                                        t_rel_meas = (t_rel_meas / meas_norm) * d_eff
+                            meas_norm = float(np.linalg.norm(t_rel_meas))
+                            max_step = min(0.35, max(1.2 * d_raw_norm, 0.10 * dt_seg)) if q_seg > 0.0 else 0.15
+                            if meas_norm > max_step and meas_norm > 1e-4:
+                                t_rel_meas = t_rel_meas * (max_step / meas_norm)
+                            dp_w = R_prev @ t_rel_meas
+                            dp_w[2] = float(np.clip(dp_w[2], dz_ref - sigma_dz, dz_ref + sigma_dz))
+                            t_rel_meas = R_prev.T @ dp_w
+                        else:
+                            meas_norm = float(np.linalg.norm(t_rel_meas))
+                            max_step = min(0.20, max(0.05, 0.30 * dt_seg))
+                            if meas_norm > max_step and meas_norm > 1e-4:
+                                t_rel_meas = t_rel_meas * (max_step / meas_norm)
+                            dp_w = R_prev @ t_rel_meas
+                            dp_w[2] = float(np.clip(dp_w[2], dz_ref - sigma_dz, dz_ref + sigma_dz))
+                            t_rel_meas = R_prev.T @ dp_w
+
+                        info_trans = min(50.0, 10.0 + 40.0 * o_node_m) * max(0.20, q_kin_m)
+                        info_rot = 10.0
+                        pgo.add_odometry_edge(
+                            prev_nid,
+                            nid,
+                            R_rel_meas,
+                            t_rel_meas,
+                            information=np.diag([info_trans, info_trans, info_trans, info_rot, info_rot, info_rot]),
+                        )
+
+                for le in online_loop_edges:
+                    past_node_id = le["i"]
+                    query_node_id = le["j"]
+                    if past_node_id in pgo.nodes and query_node_id in pgo.nodes:
+                        R_i, p_i = pgo.nodes[past_node_id]
+                        _, p_j = pgo.nodes[query_node_id]
+                        P_zz_i = float(pgo_nodes_meta[past_node_id].get("P_zz", 0.0)) if past_node_id < len(pgo_nodes_meta) else 0.0
+                        P_zz_j = float(pgo_nodes_meta[query_node_id].get("P_zz", 0.0)) if query_node_id < len(pgo_nodes_meta) else 0.0
+                        dz_ref_loop = float(p_j[2] - p_i[2])
+                        sigma_dz_loop = float(max(3.0 * np.sqrt(max(0.0, P_zz_i + P_zz_j)), 0.08))
+                        t_loop = le["t_loop"].copy()
+                        dp_w_loop = R_i @ t_loop
+                        dp_w_loop[2] = float(np.clip(dp_w_loop[2], dz_ref_loop - sigma_dz_loop, dz_ref_loop + sigma_dz_loop))
+                        t_loop = R_i.T @ dp_w_loop
+                        logger.info(
+                            "LOOP EDGE ADDED: %d -> %d, inliers=%d, ang_deg=%.2f, t_norm=%.3f",
+                            past_node_id,
+                            query_node_id,
+                            le["inliers"],
+                            le["eff_ang_deg"],
+                            le["t_norm"],
+                        )
+                        pgo.add_loop_edge(
+                            past_node_id,
+                            query_node_id,
+                            le["R_loop"],
+                            t_loop,
+                            information=le["information"],
                         )
 
             if 0 in pgo.nodes:
                 pgo.prior_pose_0 = (pgo.nodes[0][0].copy(), pgo.nodes[0][1].copy())
 
+        # Check start-to-end direct loop pairing if zero parallax at start/end prevented open-loop detection
+        if len(pgo_nodes_meta) >= 10:
+            t_start = pgo_nodes_meta[0]["timestamp"]
+            t_end = pgo_nodes_meta[-1]["timestamp"]
+            start_end_loop_count = 0
+            for (i, j, *_) in pgo.edges:
+                if abs(j - i) > 1:
+                    ti = pgo_nodes_meta[i]["timestamp"] if i < len(pgo_nodes_meta) else t_start
+                    tj = pgo_nodes_meta[j]["timestamp"] if j < len(pgo_nodes_meta) else t_end
+                    if (ti <= t_start + 15.0 and tj >= t_end - 10.0) or (tj <= t_start + 15.0 and ti >= t_end - 10.0):
+                        start_end_loop_count += 1
+
+            if start_end_loop_count < 2:
+                early_nodes = [m for m in pgo_nodes_meta if m["timestamp"] <= t_start + 20.0 or m["node_id"] <= 20]
+                late_nodes = [m for m in pgo_nodes_meta if m["timestamp"] >= t_end - 15.0 or m["node_id"] >= len(pgo_nodes_meta) - 15]
+                matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+                orb_se = orb_detector if orb_detector is not None else cv2.ORB_create(nfeatures=250, scaleFactor=1.2, nlevels=8)
+                se_matches = []
+                node_features_cache: dict[int, tuple[Any, Any, Any]] = {}
+
+                def _get_node_features(meta_node):
+                    nid = meta_node["node_id"]
+                    if nid in node_features_cache:
+                        return node_features_cache[nid]
+
+                    desc = None
+                    kps2d = None
+                    kps3d = None
+                    cached_feat = loop_detector.get_cached_features(nid)
+                    if isinstance(cached_feat, dict):
+                        desc = cached_feat.get("descriptors")
+                        kps2d = cached_feat.get("kps_2d")
+                        kps3d = cached_feat.get("kps_3d")
+                    elif isinstance(cached_feat, tuple) and len(cached_feat) == 3:
+                        desc, kps2d, kps3d = cached_feat
+                    if desc is not None and kps2d is not None and kps3d is not None and len(kps3d) == len(desc) and np.count_nonzero(kps3d[:, 2] > 0.05) >= 8:
+                        node_features_cache[nid] = (desc, kps2d, kps3d)
+                        return desc, kps2d, kps3d
+
+                    s_idx = meta_node.get("snap_idx", 0)
+                    img_src = None
+                    if s_idx < len(camera_snapshots):
+                        snap = camera_snapshots[s_idx]
+                        img_src = snap.get("image_path") or snap.get("image")
+                    if img_src is None and rgb_images and s_idx < len(rgb_images):
+                        img_src = rgb_images[s_idx]
+
+                    if (desc is None or kps2d is None) and img_src is not None:
+                        gray = decode_gray(img_src)
+                        if gray is not None and gray.size > 0:
+                            cv_kps, desc_out = orb_se.detectAndCompute(gray, None)
+                            if desc_out is not None and len(desc_out) >= 15:
+                                kps2d = np.array([[k.pt[0], k.pt[1]] for k in cv_kps], dtype=float)
+                                desc = desc_out
+
+                    # Associate SPAD LiDAR depth
+                    if desc is not None and kps2d is not None:
+                        spad_src = None
+                        if camera_snapshots:
+                            for offset in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 8, -8]:
+                                o_idx = s_idx + offset
+                                if 0 <= o_idx < len(camera_snapshots) and camera_snapshots[o_idx].get("spad_depth") is not None:
+                                    cand_spad = np.asarray(camera_snapshots[o_idx]["spad_depth"], dtype=np.float64)
+                                    val_cnt = np.count_nonzero((cand_spad >= 0.20) & (cand_spad <= 4.0) & np.isfinite(cand_spad))
+                                    if val_cnt >= 10:
+                                        spad_src = cand_spad
+                                        break
+                        if spad_src is not None and spad_src.ndim == 2:
+                            has_remap_se = bool(flip_h or flip_v or (rot_deg != 0))
+                            if has_remap_se:
+                                spad_src = remap_lidar_zones_to_camera_frame(
+                                    spad_src, flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
+                                )
+                            hg_s, wg_s = spad_src.shape
+                            T_cl_curr = T_cam_spad_eff if (has_remap_se and T_cam_spad_eff is not None) else (T_lidar_camera if T_lidar_camera is not None else T_cam_spad_eff)
+                            R_lc_eff = T_cl_curr[:3, :3].T if T_cl_curr is not None else np.eye(3, dtype=np.float64)
+                            xc = (kps2d[:, 0] - K[0, 2]) / K[0, 0]
+                            yc = (kps2d[:, 1] - K[1, 2]) / K[1, 1]
+                            rays_c = np.column_stack([xc, yc, np.ones_like(xc)])
+                            rays_l = (R_lc_eff @ rays_c.T).T
+                            step_rad_x = np.deg2rad(45.0 / float(wg_s))
+                            step_rad_y = np.deg2rad(45.0 / float(hg_s))
+                            zl_safe = np.where(rays_l[:, 2] > 1e-6, rays_l[:, 2], 1.0)
+                            gx_fl = np.arctan2(rays_l[:, 0], zl_safe) / step_rad_x + (float(wg_s) / 2.0)
+                            gy_fl = np.arctan2(rays_l[:, 1], zl_safe) / step_rad_y + (float(hg_s) / 2.0)
+                            in_cone = (rays_l[:, 2] > 1e-6) & (gx_fl >= 0) & (gx_fl < wg_s) & (gy_fl >= 0) & (gy_fl < hg_s)
+                            gx = np.clip(np.floor(gx_fl).astype(int), 0, wg_s - 1)
+                            gy = np.clip(np.floor(gy_fl).astype(int), 0, hg_s - 1)
+                            dvals = spad_src[gy, gx]
+                            val_m = in_cone & (dvals >= 0.20) & (dvals <= 4.0) & np.isfinite(dvals)
+                            if np.count_nonzero(val_m) >= 8:
+                                kps3d = np.zeros((len(kps2d), 3), dtype=np.float64)
+                                zv = dvals[val_m]
+                                uv_val = kps2d[val_m]
+                                kps3d[val_m, 2] = zv
+                                kps3d[val_m, 0] = (uv_val[:, 0] - K[0, 2]) * zv / K[0, 0]
+                                kps3d[val_m, 1] = (uv_val[:, 1] - K[1, 2]) * zv / K[1, 1]
+
+                    if kps3d is None:
+                        kps3d = np.empty((0, 3), dtype=float)
+
+                    node_features_cache[nid] = (desc, kps2d, kps3d)
+                    return desc, kps2d, kps3d
+
+                early_step = max(1, len(early_nodes) // 15)
+                sub_early = list(early_nodes[::early_step])
+                sub_late = [m for m in late_nodes if m["timestamp"] >= t_end - 4.0 or m["node_id"] >= len(pgo_nodes_meta) - 8]
+                if not sub_late:
+                    sub_late = list(late_nodes[-8:])
+                if early_nodes and early_nodes[0] not in sub_early:
+                    sub_early.insert(0, early_nodes[0])
+                if late_nodes and late_nodes[-1] not in sub_late:
+                    sub_late.append(late_nodes[-1])
+
+                tan_half_fov_se = float(
+                    max(
+                        K[0, 2] / max(K[0, 0], 1e-6),
+                        K[1, 2] / max(K[1, 1], 1e-6),
+                        0.45,
+                    )
+                )
+
+                for e_m in sub_early:
+                    e_id = e_m["node_id"]
+                    e_desc, e_2d, e_3d = _get_node_features(e_m)
+                    if e_desc is None or len(e_desc) < 20:
+                        continue
+                    for l_m in sub_late:
+                        l_id = l_m["node_id"]
+                        if e_id in pgo.nodes and l_id in pgo.nodes:
+                            R_e_node, p_e_node = pgo.nodes[e_id]
+                            R_l_node, p_l_node = pgo.nodes[l_id]
+                            if float(np.linalg.norm(p_l_node - p_e_node)) > loop_detector.max_spatial_dist_m:
+                                continue
+                            v_e = R_e_node[:, 2]
+                            v_l = R_l_node[:, 2]
+                            cos_v = float(np.clip(np.dot(v_e, v_l), -1.0, 1.0))
+                            if float(np.degrees(np.arccos(cos_v))) > loop_detector.max_angle_diff_deg:
+                                continue
+                        ip = None
+                        iq = None
+                        if odo_times is not None and len(odo_times) > 1:
+                            te = e_m["timestamp"]
+                            tl = l_m["timestamp"]
+                            ip = _nearest_odo_idx(odo_times, te)
+                            iq = _nearest_odo_idx(odo_times, tl)
+
+                        l_desc, l_2d, l_3d = _get_node_features(l_m)
+                        if l_desc is None or len(l_desc) < 20:
+                            continue
+                        try:
+                            knn = matcher.knnMatch(e_desc, l_desc, k=2)
+                            raw_good = [m for m, n in knn if len((m, n)) == 2 and m.distance < 0.75 * n.distance]
+                            by_train_se: dict[int, Any] = {}
+                            for m in raw_good:
+                                if m.trainIdx not in by_train_se or m.distance < by_train_se[m.trainIdx].distance:
+                                    by_train_se[m.trainIdx] = m
+                            good = list(by_train_se.values())
+                            if len(good) < 20:
+                                continue
+
+                            # 1. Direct metric 3D-2D PnP RANSAC (e -> l or l -> e)
+                            matched_fwd = False
+                            if e_3d is not None and len(e_3d) > 0 and np.count_nonzero(e_3d[:, 2] > 0.05) >= 20:
+                                val_3d = [m for m in good if m.queryIdx < len(e_3d) and e_3d[m.queryIdx, 2] > 0.05 and m.trainIdx < len(l_2d)]
+                                if len(val_3d) >= 20:
+                                    obj_pts = np.array([e_3d[m.queryIdx] for m in val_3d], dtype=np.float64)
+                                    img_pts = np.array([l_2d[m.trainIdx] for m in val_3d], dtype=np.float64)
+                                    success, rvec, tvec, inliers = cv2.solvePnPRansac(
+                                        obj_pts, img_pts, K.astype(np.float64), None, reprojectionError=3.5, iterationsCount=100
+                                    )
+                                    if success and inliers is not None and len(inliers) >= 32:
+                                        inl = len(inliers)
+                                        inlier_ratio = float(inl / max(len(val_3d), 1))
+                                        R_ji, _ = cv2.Rodrigues(rvec)
+                                        t_ji = tvec.reshape(3, 1)
+                                        R_loop_cand = R_ji.T
+                                        t_loop_cand = (-R_ji.T @ t_ji).reshape(3)
+
+                                        z_med_se = float(np.median(obj_pts[inliers.ravel(), 2]))
+                                        frustum_baseline_max = float(
+                                            max(0.50, 2.0 * z_med_se * tan_half_fov_se * (2.0 / 3.0))
+                                        )
+                                        ang_pnp = float(np.degrees(np.linalg.norm(so3_log(R_loop_cand))))
+                                        if e_id in pgo.nodes and l_id in pgo.nodes:
+                                            R_e_node = pgo.nodes[e_id][0]
+                                            R_l_node = pgo.nodes[l_id][0]
+                                            R_rel_rts = R_e_node.T @ R_l_node
+                                            cos_rts = float(np.clip((np.trace(R_rel_rts.T @ R_loop_cand) - 1.0) / 2.0, -1.0, 1.0))
+                                            ang_rts = float(np.degrees(np.arccos(cos_rts)))
+                                            u_e = R_e_node[2, :]
+                                            u_l_in_e = R_loop_cand @ R_l_node[2, :]
+                                            grav_ang = float(np.degrees(np.arccos(float(np.clip(np.dot(u_e, u_l_in_e), -1.0, 1.0)))))
+                                            ang_check = min(ang_pnp, ang_rts)
+                                        else:
+                                            grav_ang = ang_pnp
+                                            ang_check = ang_pnp
+                                        if odo_rots is not None and ip is not None and iq is not None and len(odo_rots) > max(ip, iq):
+                                            R_rel_odo = odo_rots[ip].T @ odo_rots[iq]
+                                            T_cv_gl = np.diag([1.0, -1.0, -1.0])
+                                            R_loop_gl = T_cv_gl @ R_loop_cand @ T_cv_gl
+                                            cos_a = float(np.clip((np.trace(R_rel_odo.T @ R_loop_gl) - 1.0) / 2.0, -1.0, 1.0))
+                                            ang_check = min(ang_check, float(np.degrees(np.arccos(cos_a))))
+
+                                        t_norm_check = float(np.linalg.norm(t_loop_cand))
+                                        if (
+                                            inlier_ratio >= 0.35
+                                            and grav_ang <= 12.0
+                                            and ang_check <= 35.0
+                                            and t_norm_check <= frustum_baseline_max
+                                        ):
+                                            se_matches.append((e_id, l_id, R_loop_cand, t_loop_cand, inl, True, ang_check, t_norm_check))
+                                            matched_fwd = True
+
+                            if not matched_fwd and l_3d is not None and len(l_3d) > 0 and np.count_nonzero(l_3d[:, 2] > 0.05) >= 20:
+                                val_3d_rev = [m for m in good if m.trainIdx < len(l_3d) and l_3d[m.trainIdx, 2] > 0.05 and m.queryIdx < len(e_2d)]
+                                if len(val_3d_rev) >= 20:
+                                    obj_pts = np.array([l_3d[m.trainIdx] for m in val_3d_rev], dtype=np.float64)
+                                    img_pts = np.array([e_2d[m.queryIdx] for m in val_3d_rev], dtype=np.float64)
+                                    success, rvec, tvec, inliers = cv2.solvePnPRansac(
+                                        obj_pts, img_pts, K.astype(np.float64), None, reprojectionError=3.5, iterationsCount=100
+                                    )
+                                    if success and inliers is not None and len(inliers) >= 32:
+                                        inl = len(inliers)
+                                        inlier_ratio = float(inl / max(len(val_3d_rev), 1))
+                                        R_el_rot, _ = cv2.Rodrigues(rvec)
+                                        t_el_vec = tvec.reshape(3, 1)
+                                        R_loop_cand = R_el_rot
+                                        t_loop_cand = t_el_vec.reshape(3)
+
+                                        z_med_se = float(np.median(obj_pts[inliers.ravel(), 2]))
+                                        frustum_baseline_max = float(
+                                            max(0.50, 2.0 * z_med_se * tan_half_fov_se * (2.0 / 3.0))
+                                        )
+                                        ang_pnp = float(np.degrees(np.linalg.norm(so3_log(R_loop_cand))))
+                                        if e_id in pgo.nodes and l_id in pgo.nodes:
+                                            R_e_node = pgo.nodes[e_id][0]
+                                            R_l_node = pgo.nodes[l_id][0]
+                                            R_rel_rts = R_e_node.T @ R_l_node
+                                            cos_rts = float(np.clip((np.trace(R_rel_rts.T @ R_loop_cand) - 1.0) / 2.0, -1.0, 1.0))
+                                            ang_rts = float(np.degrees(np.arccos(cos_rts)))
+                                            u_e = R_e_node[2, :]
+                                            u_l_in_e = R_loop_cand @ R_l_node[2, :]
+                                            grav_ang = float(np.degrees(np.arccos(float(np.clip(np.dot(u_e, u_l_in_e), -1.0, 1.0)))))
+                                            ang_check = min(ang_pnp, ang_rts)
+                                        else:
+                                            grav_ang = ang_pnp
+                                            ang_check = ang_pnp
+                                        if odo_rots is not None and ip is not None and iq is not None and len(odo_rots) > max(ip, iq):
+                                            R_rel_odo = odo_rots[ip].T @ odo_rots[iq]
+                                            T_cv_gl = np.diag([1.0, -1.0, -1.0])
+                                            R_loop_gl = T_cv_gl @ R_loop_cand @ T_cv_gl
+                                            cos_a = float(np.clip((np.trace(R_rel_odo.T @ R_loop_gl) - 1.0) / 2.0, -1.0, 1.0))
+                                            ang_check = min(ang_check, float(np.degrees(np.arccos(cos_a))))
+
+                                        t_norm_check = float(np.linalg.norm(t_loop_cand))
+                                        if (
+                                            inlier_ratio >= 0.35
+                                            and grav_ang <= 12.0
+                                            and ang_check <= 35.0
+                                            and t_norm_check <= frustum_baseline_max
+                                        ):
+                                            se_matches.append((e_id, l_id, R_loop_cand, t_loop_cand, inl, True, ang_check, t_norm_check))
+                        except Exception:
+                            pass
+
+                if se_matches:
+                    se_matches.sort(key=lambda m: (-m[4], m[7]))
+                    existing_edges = set((e[0], e[1]) for e in pgo.edges) | set((e[1], e[0]) for e in pgo.edges)
+                    added_e = set()
+                    added_l = set()
+                    loop_edges_added = 0
+                    for (e_id, l_id, R_loop, t_loop_out, inl, is_metric_pnp, ang_check, t_norm_check) in se_matches:
+                        if (e_id, l_id) in existing_edges or e_id in added_e or l_id in added_l:
+                            continue
+                        t_loop = t_loop_out.copy()
+                        if e_id in pgo.nodes and l_id in pgo.nodes:
+                            R_e_se, p_e_se = pgo.nodes[e_id]
+                            _, p_l_se = pgo.nodes[l_id]
+                            P_zz_e = float(pgo_nodes_meta[e_id].get("P_zz", 0.0)) if e_id < len(pgo_nodes_meta) else 0.0
+                            P_zz_l = float(pgo_nodes_meta[l_id].get("P_zz", 0.0)) if l_id < len(pgo_nodes_meta) else 0.0
+                            dz_ref_se = float(p_l_se[2] - p_e_se[2])
+                            sigma_dz_se = float(max(3.0 * np.sqrt(max(0.0, P_zz_e + P_zz_l)), 0.08))
+                            dp_w_se = R_e_se @ t_loop
+                            dp_w_se[2] = float(np.clip(dp_w_se[2], dz_ref_se - sigma_dz_se, dz_ref_se + sigma_dz_se))
+                            t_loop = R_e_se.T @ dp_w_se
+                        info_w = min(40.0, max(20.0, float(inl) * 0.4))
+                        info_t = min(80.0, max(40.0, float(inl) * 0.8))
+                        Omega_loop = np.diag([info_t, info_t, info_t, info_w, info_w, info_w])
+                        logger.info("DIRECT START-END LOOP EDGE ADDED: %d -> %d, inliers=%d, ang=%.2f, metric_pnp=%s, t_norm=%.3f", e_id, l_id, inl, ang_check, is_metric_pnp, float(np.linalg.norm(t_loop)))
+                        pgo.add_loop_edge(e_id, l_id, R_loop, t_loop, information=Omega_loop)
+                        added_e.add(e_id)
+                        added_l.add(l_id)
+                        loop_edges_added += 1
+                        if loop_edges_added >= 2:
+                            break
+
+        # Construct trajectory dict output
+        trajectory = []
+        if camera_snapshots:
             # Pose Graph Optimization (only if there are loop closure edges)
             t_pgo0 = time.perf_counter()
             has_loop_edges = any(abs(j - i) > 1 for (i, j, *_) in pgo.edges)
@@ -1832,7 +2435,7 @@ class ServerSideVioEstimator:
                 pgo.optimize(max_iterations=30)
 
             # Apply PGO SE(3) spline interpolation onto all camera rows
-            if pgo_nodes_meta:
+            if has_loop_edges and len(pgo.nodes) > 1 and pgo_nodes_meta:
                 node_times = np.array([m["timestamp"] for m in pgo_nodes_meta], dtype=np.float64)
                 R_opt = np.array([pgo.nodes[m["node_id"]][0] for m in pgo_nodes_meta], dtype=np.float64)
                 t_opt = np.array([pgo.nodes[m["node_id"]][1] for m in pgo_nodes_meta], dtype=np.float64)
@@ -2172,7 +2775,13 @@ def _extract_lidar_matched_timestamps(session_dir: str) -> dict[int, int]:
         return {}
 
     ts_col = None
-    for cand in ("device_timestamp_ns", "lidar_android_timestamp_nanos", "mobile_receive_timestamp_nanos", "device_timestamp_nanos"):
+    for cand in (
+        "device_timestamp_ns",
+        "timestamp",
+        "lidar_android_timestamp_nanos",
+        "mobile_receive_timestamp_nanos",
+        "device_timestamp_nanos",
+    ):
         if cand in df.columns:
             ts_col = cand
             break
@@ -2229,10 +2838,13 @@ def _extract_odometry_frame_timestamps(session_dir: str) -> dict[int, int]:
         if valid_df.empty:
             continue
         matched = valid_df.drop_duplicates(subset=["frame"], keep="first")
+        ts_arr = pd.to_numeric(matched[ts_col], errors="coerce").to_numpy(dtype=np.float64)
+        dt_odo = float(np.nanmedian(np.abs(np.diff(ts_arr)))) if len(ts_arr) >= 2 else 0.0
+        is_nanos = dt_odo >= 1e5 or float(np.nanmedian(np.abs(ts_arr))) >= 1e11
         for _, row in matched.iterrows():
             f_idx = int(round(float(row["frame"])))
             raw_t = float(row[ts_col])
-            ts_ns = int(round(raw_t)) if raw_t > 1e11 else int(round(raw_t * 1e9))
+            ts_ns = int(round(raw_t)) if is_nanos else int(round(raw_t * 1e9))
             out[f_idx] = ts_ns
     return out
 
@@ -2283,17 +2895,17 @@ def list_session_rgb_frames(session_dir: str) -> list[tuple[int, int, str]]:
             continue
 
         if not is_timestamp_named:
-            if lidar_map is None:
-                lidar_map = _extract_lidar_matched_timestamps(session_dir)
-            if target_val in lidar_map:
-                device_ts = lidar_map[target_val]
+            if odo_map is None:
+                odo_map = _extract_odometry_frame_timestamps(session_dir)
+            if target_val in odo_map:
+                device_ts = odo_map[target_val]
                 frame_id = target_val
             else:
-                if odo_map is None:
-                    odo_map = _extract_odometry_frame_timestamps(session_dir)
-                if target_val not in odo_map:
+                if lidar_map is None:
+                    lidar_map = _extract_lidar_matched_timestamps(session_dir)
+                if target_val not in lidar_map:
                     continue
-                device_ts = odo_map[target_val]
+                device_ts = lidar_map[target_val]
                 frame_id = target_val
 
         filepath = os.path.join(rgb_dir, fname)
@@ -2994,7 +3606,50 @@ def publish_session_vio(session_dir: str) -> bool:
             if "is_frozen_interpolated" in item:
                 row_dict["is_frozen_interpolated"] = int(item["is_frozen_interpolated"])
             rows.append(row_dict)
-        pd.DataFrame(rows).to_csv(vio_csv_path, index=False)
+        vio_df = pd.DataFrame(rows)
+        raw_vio_path = os.path.join(session_dir, "processed_vio_raw.csv")
+        tmp_raw_path = raw_vio_path + ".tmp"
+        vio_df.to_csv(tmp_raw_path, index=False)
+        os.replace(tmp_raw_path, raw_vio_path)
+        num_planes_pgo = 0
+        try:
+            from app.services.vio_core.pose_graph_optimizer import (
+                _atomic_write_csv_and_pgo_metadata,
+                optimize_vio_submap_coplanar_pgo,
+            )
+
+            vio_df = optimize_vio_submap_coplanar_pgo(session_dir, vio_df)
+            num_planes_pgo = int(vio_df.attrs.get("pgo_num_planes", 0))
+            if len(vio_df) == len(trajectory):
+                x_col = vio_df["x"].to_numpy(dtype=np.float64)
+                y_col = vio_df["y"].to_numpy(dtype=np.float64)
+                z_col = vio_df["z"].to_numpy(dtype=np.float64)
+                has_q = all(c in vio_df.columns for c in ("qx", "qy", "qz", "qw"))
+                if has_q:
+                    qx_col = vio_df["qx"].to_numpy(dtype=np.float64)
+                    qy_col = vio_df["qy"].to_numpy(dtype=np.float64)
+                    qz_col = vio_df["qz"].to_numpy(dtype=np.float64)
+                    qw_col = vio_df["qw"].to_numpy(dtype=np.float64)
+                for idx_t, item in enumerate(trajectory):
+                    item["x"] = float(x_col[idx_t])
+                    item["y"] = float(y_col[idx_t])
+                    item["z"] = float(z_col[idx_t])
+                    if has_q:
+                        item["qx"] = float(qx_col[idx_t])
+                        item["qy"] = float(qy_col[idx_t])
+                        item["qz"] = float(qz_col[idx_t])
+                        item["qw"] = float(qw_col[idx_t])
+            _atomic_write_csv_and_pgo_metadata(
+                session_dir,
+                vio_df,
+                num_planes=num_planes_pgo,
+                write_raw_backup=False,
+            )
+        except Exception as pgo_exc:
+            logger.warning("Submap coplanar PGO skipped in publish_session_vio: %s", pgo_exc)
+            tmp_vio_path = vio_csv_path + ".tmp"
+            vio_df.to_csv(tmp_vio_path, index=False)
+            os.replace(tmp_vio_path, vio_csv_path)
         timings["publish_total"] = time.monotonic() - t_start
         _write_vio_diagnostics(session_dir, True, None, gates, timings)
         return True

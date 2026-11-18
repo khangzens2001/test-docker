@@ -2,19 +2,70 @@ import os
 
 # DevOps/SRE: Default threading env vars at import time (optimized for single-job RunPod Serverless worker;
 # override OMP_NUM_THREADS=1 via env var when running multi-worker Celery/API servers).
-os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("VIO_CV_THREADS", "4")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("ARROW_IO_THREADS", "2")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "2")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "2")
 os.environ.setdefault("ORT_NUM_THREADS", "2")
 
+from pathlib import Path
+import subprocess
 from typing import List, Optional
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def resolve_model_weights_path(raw_path: str, start_dir: Path | None = None) -> str:
+    """Giải quyết đường dẫn tệp trọng số qua biến môi trường, chuỗi thư mục cha và Git common-dir (hỗ trợ .worktrees/)."""
+    env_override = os.environ.get("DEPTHOR_ONNX_PATH", "").strip()
+    candidates: list[Path] = []
+    if env_override:
+        candidates.append(Path(env_override).expanduser())
+
+    p_raw = Path(raw_path).expanduser()
+    if p_raw.is_absolute():
+        candidates.append(p_raw)
+
+    base = Path(start_dir).resolve() if start_dir is not None else Path(__file__).resolve().parent
+    rel_subpath = Path("weights") / p_raw.name if p_raw.name else Path("weights/depthor.onnx")
+
+    # 1. Duyệt ngược toàn bộ chuỗi thư mục cha (bắt được repo_root khi worktree nằm trong repo_root/.worktrees/<name>)
+    if not p_raw.is_absolute():
+        for ancestor in [base, *base.parents]:
+            candidates.append(ancestor / p_raw)
+            candidates.append(ancestor / rel_subpath)
+
+        # 2. Truy vấn git rev-parse --git-common-dir cho các worktree nằm ngoài cây thư mục repo gốc
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=str(base),
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                git_common = Path(proc.stdout.strip())
+                if not git_common.is_absolute():
+                    git_common = (base / git_common).resolve()
+                main_repo_root = git_common.parent
+                candidates.append(main_repo_root / p_raw)
+                candidates.append(main_repo_root / rel_subpath)
+        except Exception:
+            pass
+
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return str(p_raw)
 
 
 class Settings(BaseSettings):
@@ -56,14 +107,15 @@ class Settings(BaseSettings):
 
     ONNX_INTRA_THREADS: int = 2
     ONNX_INTER_THREADS: int = 2
-    ONNX_VRAM_LIMIT_BYTES: int = 2 * 1024 * 1024 * 1024
+    ONNX_VRAM_LIMIT_BYTES: int = 4 * 1024 * 1024 * 1024
     CUDA_DEVICE_ID: int = 0
-    MODEL_WEIGHTS_SHA: str = "5b69a73a98435e5c3e222197b579497546377a30665e89f8ee3c288634211fef"
+    MODEL_WEIGHTS_SHA: str = "dedb808acf10819c47aae81523e67622d290386cca1f53918fab142f415fb16e"
     ENABLE_TOF_PIPELINE: bool = True
     ENABLE_SERVER_VIO: bool = True
     REQUIRE_CUDA: bool = False
     MODEL_WEIGHTS_PATH: str = "weights/depthor.onnx"
-    ENABLE_VGGT: bool = True
+    ALLOW_DUMMY_DEPTHOR_FALLBACK: bool = False
+    ENABLE_VGGT: bool = False
     PARALLEL_RECONSTRUCTION_ENABLED: bool = True
     MIN_PARALLEL_VRAM_GB: float = 11.0
     PARALLEL_RECONSTRUCTION_TIMEOUT_S: float = 300.0
@@ -77,6 +129,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _fill_paths_and_validate(self) -> "Settings":
+        self.MODEL_WEIGHTS_PATH = resolve_model_weights_path(self.MODEL_WEIGHTS_PATH)
         if not self.UPLOAD_DIR:
             self.UPLOAD_DIR = os.path.join(self.DATA_DIR, "uploads")
         if not self.SESSION_DIR:

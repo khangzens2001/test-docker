@@ -2,6 +2,8 @@ import copy
 import gc
 import logging
 import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import open3d as o3d
 
@@ -11,10 +13,12 @@ logger = logging.getLogger(__name__)
 
 VOXEL_LENGTH = 0.02
 SDF_TRUNC = 0.12
-DEPTH_TRUNC = 8.01
+DEPTH_TRUNC = 25.0
 RADIAL_GAMMA = 1.0
 RADIAL_WEIGHT_TAU = 0.50
-QEM_TRIANGLE_LIMIT = 15000
+TSDF_RADIAL_WEIGHT_TAU = 0.35
+QEM_TRIANGLE_LIMIT = 45000
+HIGH_RES_QEM_TRIANGLE_LIMIT = 120000
 POINT_CLOUD_SAMPLE_POINTS = 300000
 ODOMETRY_RGB_MATCH_NS = 50_000_000
 WHITEFLAT_RGB = (245, 245, 245)
@@ -30,20 +34,1650 @@ def radial_confidence_weight(height: int, width: int, K: np.ndarray) -> np.ndarr
     return weight
 
 
-def apply_radial_gate(depth: np.ndarray, weight: np.ndarray) -> np.ndarray:
+def apply_radial_gate(
+    depth: np.ndarray, weight: np.ndarray, tau: float = RADIAL_WEIGHT_TAU
+) -> np.ndarray:
     if weight.shape != depth.shape:
         raise ValueError("Radial gate shape mismatch.")
     out = np.asarray(depth, dtype=np.float32).copy()
-    out[weight < RADIAL_WEIGHT_TAU] = 0.0
+    out[weight < float(tau)] = 0.0
     return out
 
 
-def _decimate_if_needed(mesh: o3d.geometry.TriangleMesh) -> o3d.geometry.TriangleMesh:
-    if len(mesh.triangles) > QEM_TRIANGLE_LIMIT:
+def compute_depth_incidence_weight(
+    depth: np.ndarray,
+    K: np.ndarray,
+    min_cos_theta: float = 0.18,
+    max_rel_grad: float = 0.08,
+) -> np.ndarray:
+    """Compute per-pixel incidence-angle confidence weight in [0, 1] from depth surface normals.
+
+    Pixels at extreme grazing angles (cos(theta_inc) < min_cos_theta) or across sharp depth
+    discontinuity silhouettes (|grad(Z)| / Z > max_rel_grad) receive zero weight to prevent
+    double-wall ghosting and flying-pixel sheets during TSDF integration.
+    """
+    d = np.asarray(depth, dtype=np.float32)
+    if d.ndim != 2 or d.size == 0:
+        return np.ones_like(d, dtype=np.float32)
+    fx = max(float(K[0, 0]), 1.0)
+    fy = max(float(K[1, 1]), 1.0)
+    valid = (d > 0.1) & np.isfinite(d)
+    if not np.any(valid):
+        return np.zeros_like(d, dtype=np.float32)
+
+    d_safe = np.where(valid, d, 0.0)
+    dz_dv, dz_du = np.gradient(d_safe)
+    inv_z = np.where(valid, 1.0 / np.maximum(d_safe, 0.1), 0.0)
+
+    # Normal-to-ray slope components in normalized camera coordinates
+    sx = fx * dz_du * inv_z
+    sy = fy * dz_dv * inv_z
+    cos_inc = 1.0 / np.sqrt(1.0 + sx * sx + sy * sy)
+
+    rel_grad = np.hypot(dz_du, dz_dv) * inv_z
+    w_inc = np.clip((cos_inc - min_cos_theta) / max(1.0 - min_cos_theta, 1e-6), 0.0, 1.0)
+    w_inc = np.where(
+        (cos_inc >= min_cos_theta) & (rel_grad <= max_rel_grad) & valid,
+        np.maximum(w_inc, 0.50),
+        0.0,
+    )
+    # Preserve uniform synthetic depth maps (zero gradient everywhere) with unit weight
+    if float(np.max( np.abs(dz_du) + np.abs(dz_dv) )) <= 1e-6:
+        return np.where(valid, 1.0, 0.0).astype(np.float32)
+    return w_inc.astype(np.float32)
+
+
+def compute_pose_motion_factors(poses: list[np.ndarray]) -> list[float]:
+    """Compute per-frame motion stability factor in (0, 1] from consecutive camera poses.
+
+    Frames with high angular velocity (rotational jump > 0.08 rad between keyframes) or rapid
+    translational jerk have a lower factor, tightening the peripheral/grazing gate during TSDF
+    fusion to suppress motion-induced double-wall ghosting.
+    """
+    n = len(poses)
+    if n <= 1:
+        return [1.0] * n
+    factors: list[float] = []
+    for i in range(n):
+        j = max(0, i - 1) if i > 0 else min(n - 1, 1)
+        p_a = np.asarray(poses[j], dtype=float)
+        p_b = np.asarray(poses[i], dtype=float)
+        r_a = p_a[:3, :3]
+        r_b = p_b[:3, :3]
+        t_a = p_a[:3, 3]
+        t_b = p_b[:3, 3]
+        r_rel = r_a.T @ r_b
+        tr_val = float(np.clip(0.5 * (np.trace(r_rel) - 1.0), -1.0, 1.0))
+        rot_rad = float(np.arccos(tr_val))
+        trans_m = float(np.linalg.norm(t_b - t_a))
+        excess_rot = max(0.0, rot_rad - 0.08)
+        excess_trans = max(0.0, trans_m - 0.25)
+        f = float(np.exp(-1.5 * excess_rot - 1.0 * excess_trans))
+        factors.append(float(np.clip(f, 0.35, 1.0)))
+    return factors
+
+
+def _decimate_if_needed(
+    mesh: o3d.geometry.TriangleMesh, target_triangles: int = QEM_TRIANGLE_LIMIT
+) -> o3d.geometry.TriangleMesh:
+    if len(mesh.triangles) > int(target_triangles):
         mesh = mesh.simplify_quadric_decimation(
-            target_number_of_triangles=QEM_TRIANGLE_LIMIT
+            target_number_of_triangles=int(target_triangles)
         )
     return mesh
+
+
+def _compute_layout_world_to_canon(
+    layout: dict, gravity: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute rigid transform (r_tot, t_tot) mapping world points into canonical layout frame."""
+    from app.services.plane_segmentation import align_rotation, is_usable_gravity
+
+    r_align = np.eye(3, dtype=float)
+    grav_use = (
+        gravity
+        if (gravity is not None and is_usable_gravity(gravity))
+        else layout.get("gravity_vector")
+    )
+    if grav_use is not None and is_usable_gravity(grav_use):
+        g = np.asarray(grav_use, dtype=float).reshape(3)
+        nrm = float(np.linalg.norm(g))
+        if nrm > 0.0 and abs(g[2]) > 0.9 * nrm:
+            gv = layout.get("gravity_vector")
+            if isinstance(gv, (list, tuple, np.ndarray)) and len(gv) == 3:
+                gv_arr = np.asarray(gv, dtype=float).reshape(3)
+                gv_nrm = float(np.linalg.norm(gv_arr))
+                if gv_nrm > 0.0 and abs(gv_arr[1]) > 0.9 * gv_nrm:
+                    g = gv_arr
+                    nrm = gv_nrm
+        if nrm > 0.0:
+            r_align = align_rotation(g / nrm)
+
+    lf = layout.get("level_frame") if isinstance(layout.get("level_frame"), dict) else {}
+    try:
+        r_level = np.asarray(lf.get("rotation_3x3", np.eye(3)), dtype=float).reshape(3, 3)
+        t_level = np.asarray(lf.get("translation", [0.0, 0.0, 0.0]), dtype=float).reshape(3)
+    except (TypeError, ValueError):
+        r_level = np.eye(3, dtype=float)
+        t_level = np.zeros(3, dtype=float)
+
+    r_fp = np.eye(3, dtype=float)
+    t_fp = np.zeros(3, dtype=float)
+    ff = layout.get("floorplan_frame") if isinstance(layout.get("floorplan_frame"), dict) else None
+    if ff is not None:
+        try:
+            r2 = np.asarray(ff.get("rotation_2x2", np.eye(2)), dtype=float).reshape(2, 2)
+            t2 = np.asarray(ff.get("translation_xy", [0.0, 0.0]), dtype=float).reshape(2)
+            if float(np.linalg.det(r2)) > 0:
+                r_fp[:2, :2] = r2
+                t_fp[:2] = t2
+        except (TypeError, ValueError):
+            pass
+
+    r_tot = r_fp @ r_level @ r_align
+    t_tot = (r_fp @ t_level) + t_fp
+    return r_tot, t_tot
+
+
+def _resolve_layout_height(layout: dict | None, default_m: float = 2.4) -> float:
+    """Resolve canonical room height in meters from layout metadata."""
+    if not isinstance(layout, dict):
+        return float(default_m)
+    room_d = layout.get("room") if isinstance(layout.get("room"), dict) else {}
+    walls = layout.get("walls")
+    raw_h = (
+        layout.get("height_m")
+        or room_d.get("height_meters")
+        or (
+            walls[0].get("height_meters")
+            if isinstance(walls, list) and walls and isinstance(walls[0], dict)
+            else None
+        )
+        or default_m
+    )
+    try:
+        h_val = float(raw_h)
+        if np.isfinite(h_val) and h_val > 1e-6:
+            return h_val
+    except (TypeError, ValueError):
+        pass
+    return float(default_m)
+
+
+def _characteristic_layout_length(
+    layout: dict | None, pts_canon: np.ndarray | None = None
+) -> float:
+    """Return characteristic room length in meters from layout dimensions or canonical points."""
+    span_x = 0.0
+    span_y = 0.0
+    h_l = 0.0
+    if isinstance(layout, dict):
+        verts_dict = layout.get("vertices")
+        if isinstance(verts_dict, dict):
+            v_rows = [
+                [float(vc[0]), float(vc[1])]
+                for vc in verts_dict.values()
+                if isinstance(vc, (list, tuple, np.ndarray)) and len(vc) >= 2
+            ]
+            if len(v_rows) >= 3:
+                span_xy = np.ptp(np.asarray(v_rows, dtype=np.float64), axis=0)
+                span_x = float(span_xy[0])
+                span_y = float(span_xy[1])
+        h_l = _resolve_layout_height(layout, default_m=0.0)
+    dims = [float(d) for d in (span_x, span_y, h_l) if np.isfinite(d) and d > 1e-6]
+    if dims:
+        return float(np.median(dims))
+    if pts_canon is not None and len(pts_canon) >= 4:
+        return max(float(np.median(np.ptp(pts_canon, axis=0))), 1e-3)
+    return 2.0
+
+
+def _resolve_sensor_gravity_rotation(
+    poses: list[np.ndarray],
+    cam_centers: np.ndarray,
+    gravity: np.ndarray | None,
+) -> np.ndarray:
+    """Resolve world-to-level rotation purely from sensor gravity or camera-down + PCA."""
+    from app.services.plane_segmentation import align_rotation, is_usable_gravity
+
+    if gravity is not None and is_usable_gravity(gravity):
+        g_vec = np.asarray(gravity, dtype=np.float64).reshape(3)
+        g_nrm = float(np.linalg.norm(g_vec))
+        if g_nrm > 1e-6:
+            return align_rotation(g_vec / g_nrm)
+    cam_down = np.mean([np.asarray(p, dtype=np.float64)[:3, 1] for p in poses], axis=0)
+    c_cam = cam_centers - np.mean(cam_centers, axis=0)
+    _, eigvecs_cam = np.linalg.eigh((c_cam.T @ c_cam) / float(max(len(c_cam), 1)))
+    z_ax = eigvecs_cam[:, 0]
+    if float(np.linalg.norm(cam_down)) > 1e-6 and float(np.dot(z_ax, cam_down)) < 0.0:
+        z_ax = -z_ax
+    return align_rotation(z_ax / max(float(np.linalg.norm(z_ax)), 1e-9))
+
+
+def _estimate_horizontal_manhattan_frame(
+    tn_g: np.ndarray, tri_areas: np.ndarray
+) -> np.ndarray:
+    """Estimate O(2)-equivariant 2x2 horizontal Manhattan rotation from triangle normals."""
+    horiz = (np.abs(tn_g[:, 2]) <= 0.35) & (tri_areas > 1e-12)
+    if int(np.count_nonzero(horiz)) < 16:
+        return np.eye(2, dtype=np.float64)
+    w_h = tri_areas[horiz]
+    phi_h = np.arctan2(tn_g[horiz, 1], tn_g[horiz, 0])
+    m4 = np.sum(w_h * np.exp(4j * phi_h))
+    th0 = 0.25 * float(np.angle(m4)) if np.isfinite(m4) else 0.0
+    best_th = th0
+    best_score = -1.0
+    for th in np.linspace(th0 - 0.09, th0 + 0.09, 41):
+        ang = phi_h - float(th)
+        score = float(np.sum(w_h * (np.cos(ang) ** 4 + np.sin(ang) ** 4)))
+        if score > best_score:
+            best_score = score
+            best_th = float(th)
+    c_th, s_th = float(np.cos(best_th)), float(np.sin(best_th))
+    return np.array([[c_th, s_th], [-s_th, c_th]], dtype=np.float64)
+
+
+def _pick_outermost_modal_peak(
+    coords: np.ndarray,
+    weights: np.ndarray,
+    bin_w: float,
+    sigma: float,
+    side: str,
+    min_peak_frac: float,
+) -> float | None:
+    """Pick the outermost Gaussian-smoothed area-weighted modal peak above threshold."""
+    if len(coords) == 0:
+        return None
+    c_min = float(np.min(coords))
+    c_max = float(np.max(coords))
+    if not (np.isfinite(c_min) and np.isfinite(c_max)):
+        return None
+    if c_max - c_min <= 1e-6:
+        return float(c_min)
+    pad = max(3.0 * sigma, 2.0 * bin_w)
+    lo_edge = c_min - pad
+    hi_edge = c_max + pad
+    n_bins = int(np.clip(np.ceil((hi_edge - lo_edge) / max(bin_w, 1e-6)), 3, 20000))
+    edges = np.linspace(lo_edge, lo_edge + n_bins * bin_w, n_bins + 1)
+    hist, _ = np.histogram(coords, bins=edges, weights=weights)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    sig_bins = max(sigma / max(bin_w, 1e-6), 0.5)
+    rad = int(np.ceil(3.5 * sig_bins))
+    kx = np.arange(-rad, rad + 1, dtype=np.float64)
+    ker = np.exp(-0.5 * (kx / sig_bins) ** 2)
+    ker /= np.sum(ker)
+    smooth = np.convolve(hist, ker, mode="same")
+    max_peak = float(np.max(smooth))
+    if max_peak <= 1e-12:
+        return None
+    thresh = float(min_peak_frac) * max_peak
+    is_peak = np.zeros(len(smooth), dtype=bool)
+    if len(smooth) >= 3:
+        is_peak[1:-1] = (
+            (smooth[1:-1] >= smooth[:-2])
+            & (smooth[1:-1] > smooth[2:])
+            & (smooth[1:-1] >= thresh)
+        )
+    if len(smooth) >= 2:
+        if smooth[0] > smooth[1] and smooth[0] >= thresh:
+            is_peak[0] = True
+        if smooth[-1] >= smooth[-2] and smooth[-1] >= thresh:
+            is_peak[-1] = True
+    peak_idxs = np.flatnonzero(is_peak)
+    if len(peak_idxs) == 0:
+        return float(centers[int(np.argmax(smooth))])
+    return float(centers[int(peak_idxs[0] if side == "low" else peak_idxs[-1])])
+
+
+_NATIVE_O3D_SAMPLE_UNIFORMLY = o3d.geometry.TriangleMesh.sample_points_uniformly
+
+
+def _sample_mesh_points_deterministic(
+    mesh: o3d.geometry.TriangleMesh,
+    number_of_points: int,
+    use_triangle_normal: bool = True,
+    seed: int = 42,
+) -> o3d.geometry.PointCloud:
+    """Sample points uniformly by triangle area using stratified deterministic quotas and a local RNG."""
+    if (
+        not isinstance(mesh, o3d.geometry.TriangleMesh)
+        or o3d.geometry.TriangleMesh.sample_points_uniformly is not _NATIVE_O3D_SAMPLE_UNIFORMLY
+        or "sample_points_uniformly" in getattr(mesh, "__dict__", {})
+    ):
+        return mesh.sample_points_uniformly(
+            number_of_points=int(number_of_points),
+            use_triangle_normal=bool(use_triangle_normal),
+        )
+    pcd = o3d.geometry.PointCloud()
+    n = int(number_of_points)
+    if n <= 0 or len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
+        return pcd
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    tris = np.asarray(mesh.triangles, dtype=np.int64)
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    tot_area = float(np.sum(areas))
+    rng = np.random.default_rng(int(seed))
+    if not np.isfinite(tot_area) or tot_area <= 1e-18:
+        probs = np.full(len(tris), 1.0 / float(len(tris)), dtype=np.float64)
+    else:
+        probs = areas / tot_area
+    exact = float(n) * probs
+    counts = np.floor(exact).astype(np.int64)
+    rem = n - int(np.sum(counts))
+    if rem > 0:
+        frac = exact - counts
+        f_sum = float(np.sum(frac))
+        extra = rng.choice(len(tris), size=rem, replace=False, p=(frac / f_sum) if f_sum > 1e-12 else None)
+        counts[extra] += 1
+    tri_idx = np.repeat(np.arange(len(tris), dtype=np.int64), counts)
+    r1 = np.sqrt(rng.random(n))
+    r2 = rng.random(n)
+    w0 = 1.0 - r1
+    w1 = r1 * (1.0 - r2)
+    w2 = r1 * r2
+    i0, i1, i2 = tris[tri_idx, 0], tris[tri_idx, 1], tris[tri_idx, 2]
+    pts = w0[:, None] * verts[i0] + w1[:, None] * verts[i1] + w2[:, None] * verts[i2]
+    pcd.points = o3d.utility.Vector3dVector(pts)
+    if mesh.has_vertex_colors() and len(mesh.vertex_colors) == len(verts):
+        vc = np.asarray(mesh.vertex_colors, dtype=np.float64)
+        cols = w0[:, None] * vc[i0] + w1[:, None] * vc[i1] + w2[:, None] * vc[i2]
+        pcd.colors = o3d.utility.Vector3dVector(np.clip(cols, 0.0, 1.0))
+    if use_triangle_normal:
+        if not mesh.has_triangle_normals() or len(mesh.triangle_normals) != len(tris):
+            mesh.compute_triangle_normals()
+        tn = np.asarray(mesh.triangle_normals, dtype=np.float64)
+        pcd.normals = o3d.utility.Vector3dVector(tn[tri_idx])
+    elif mesh.has_vertex_normals() and len(mesh.vertex_normals) == len(verts):
+        vn = np.asarray(mesh.vertex_normals, dtype=np.float64)
+        nrm = w0[:, None] * vn[i0] + w1[:, None] * vn[i1] + w2[:, None] * vn[i2]
+        nlen = np.linalg.norm(nrm, axis=1, keepdims=True)
+        pcd.normals = o3d.utility.Vector3dVector(nrm / np.maximum(nlen, 1e-12))
+    return pcd
+
+
+def _points_in_polygon_2d(poly_buf, pts_xy: np.ndarray) -> np.ndarray:
+    """Return boolean mask indicating whether 2D points lie inside a Shapely polygon."""
+    if len(pts_xy) == 0:
+        return np.zeros(0, dtype=bool)
+    import shapely
+
+    if hasattr(shapely, "contains_xy"):
+        return np.asarray(shapely.contains_xy(poly_buf, pts_xy[:, 0], pts_xy[:, 1]), dtype=bool)
+    from matplotlib.path import Path as MplPath
+
+    geoms = list(poly_buf.geoms) if hasattr(poly_buf, "geoms") else [poly_buf]
+    inside = np.zeros(len(pts_xy), dtype=bool)
+    for g in geoms:
+        if g.is_empty:
+            continue
+        ext_c = np.asarray(g.exterior.coords, dtype=np.float64)
+        if len(ext_c) >= 3:
+            inside |= MplPath(ext_c[:, :2]).contains_points(pts_xy[:, :2])
+    return inside
+
+
+def _build_layout_polygon_2d(layout: dict | None) -> tuple[object, np.ndarray, float]:
+    """Build valid 2D canonical Shapely polygon, vertex array, and signed double area."""
+    if not isinstance(layout, dict):
+        return None, np.zeros((0, 2), dtype=np.float64), 0.0
+    verts_dict = layout.get("vertices")
+    walls_list = layout.get("walls")
+    if not isinstance(verts_dict, dict) or not isinstance(walls_list, list):
+        return None, np.zeros((0, 2), dtype=np.float64), 0.0
+
+    ring_xy: list[list[float]] = []
+    for w in walls_list:
+        if not isinstance(w, dict):
+            continue
+        v_refs = w.get("joints") or w.get("vertices") or []
+        if isinstance(v_refs, (list, tuple)) and len(v_refs) >= 1:
+            vc = verts_dict.get(v_refs[0])
+            if isinstance(vc, (list, tuple, np.ndarray)) and len(vc) >= 2:
+                ring_xy.append([float(vc[0]), float(vc[1])])
+
+    v_xy_list = [
+        [float(vc[0]), float(vc[1])]
+        for vc in verts_dict.values()
+        if isinstance(vc, (list, tuple, np.ndarray)) and len(vc) >= 2
+    ]
+    v_xy_arr = np.asarray(v_xy_list, dtype=np.float64) if v_xy_list else np.zeros((0, 2), dtype=np.float64)
+
+    signed_area2 = 0.0
+    poly_c = None
+    if len(ring_xy) >= 3:
+        r_arr = np.asarray(ring_xy, dtype=np.float64)
+        signed_area2 = float(
+            np.sum(r_arr[:, 0] * np.roll(r_arr[:, 1], -1) - np.roll(r_arr[:, 0], -1) * r_arr[:, 1])
+        )
+        try:
+            from shapely.geometry import Polygon as ShapelyPolygon
+
+            poly_cand = ShapelyPolygon(ring_xy)
+            if not poly_cand.is_valid:
+                poly_cand = poly_cand.buffer(0)
+            if poly_cand.is_valid and poly_cand.area > 1e-6:
+                poly_c = poly_cand
+        except Exception:
+            poly_c = None
+    return poly_c, v_xy_arr, signed_area2
+
+
+def _extract_layout_canonical_segments(
+    layout: dict | None, l_char: float
+) -> tuple[list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None], object, np.ndarray]:
+    """Extract canonical 2D wall segments (wall_idx, a, b, t_hat, n_in, len) with room-interior normals."""
+    if not isinstance(layout, dict):
+        return [], None, np.zeros((0, 2), dtype=np.float64)
+    verts_dict = layout.get("vertices")
+    walls_list = layout.get("walls")
+    if not isinstance(verts_dict, dict) or not isinstance(walls_list, list) or not walls_list:
+        return [], None, np.zeros((0, 2), dtype=np.float64)
+
+    poly_c, v_xy_arr, signed_area2 = _build_layout_polygon_2d(layout)
+
+    eps = max(1e-3 * max(float(l_char), 1e-3), 1e-4)
+    min_seg_len = 1e-6 * max(float(l_char), 1e-3)
+    segments: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None] = []
+    for idx, w in enumerate(walls_list):
+        if not isinstance(w, dict):
+            segments.append(None)
+            continue
+        v_refs = w.get("joints") or w.get("vertices") or []
+        if not isinstance(v_refs, (list, tuple)) or len(v_refs) < 2:
+            segments.append(None)
+            continue
+        p_a = verts_dict.get(v_refs[0])
+        p_b = verts_dict.get(v_refs[1])
+        if (
+            not isinstance(p_a, (list, tuple, np.ndarray))
+            or not isinstance(p_b, (list, tuple, np.ndarray))
+            or len(p_a) < 2
+            or len(p_b) < 2
+        ):
+            segments.append(None)
+            continue
+        a_k = np.array([float(p_a[0]), float(p_a[1])], dtype=np.float64)
+        b_k = np.array([float(p_b[0]), float(p_b[1])], dtype=np.float64)
+        seg = b_k - a_k
+        len_k = float(np.linalg.norm(seg))
+        if not np.isfinite(len_k) or len_k <= min_seg_len:
+            segments.append(None)
+            continue
+        t_k = seg / len_k
+        n_cand = np.array([-t_k[1], t_k[0]], dtype=np.float64)
+        n_in_k = n_cand if signed_area2 >= 0.0 else -n_cand
+        if poly_c is not None:
+            try:
+                mid = 0.5 * (a_k + b_k)
+                probes = np.array([mid + eps * n_cand, mid - eps * n_cand], dtype=np.float64)
+                in_probes = _points_in_polygon_2d(poly_c, probes)
+                if bool(in_probes[0]) and not bool(in_probes[1]):
+                    n_in_k = n_cand
+                elif bool(in_probes[1]) and not bool(in_probes[0]):
+                    n_in_k = -n_cand
+            except Exception:
+                pass
+        try:
+            wall_idx = int(w.get("wall_index", idx))
+        except (TypeError, ValueError):
+            wall_idx = idx
+        segments.append((wall_idx, a_k, b_k, t_k, n_in_k, len_k))
+    return segments, poly_c, v_xy_arr
+
+
+def _compute_parallel_wall_distances(
+    segments: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None],
+    l_char: float,
+) -> tuple[list[float], float]:
+    """Return per-wall nearest codirectional/anti-parallel wall gap and global min codirectional step."""
+    min_sep = 0.04 * max(float(l_char), 1e-3)
+    overlap_min = 1e-4 * max(float(l_char), 1e-3)
+    n_w = len(segments)
+    d_min_list = [np.inf] * n_w
+    min_codir_step = np.inf
+
+    for k, seg_k in enumerate(segments):
+        if seg_k is None:
+            continue
+        _, a_k, _, t_k, n_in_k, len_k = seg_k
+        for j, seg_j in enumerate(segments):
+            if j == k or seg_j is None:
+                continue
+            _, a_j, b_j, _, n_in_j, _ = seg_j
+            dot_n = float(np.dot(n_in_k, n_in_j))
+            perp_sep = abs(float(np.dot(a_j - a_k, n_in_k)))
+            if perp_sep <= min_sep:
+                continue
+            if dot_n > 0.85:
+                d_min_list[k] = min(d_min_list[k], perp_sep)
+                min_codir_step = min(min_codir_step, perp_sep)
+            elif dot_n < -0.85:
+                s_j0 = float(np.dot(a_j - a_k, t_k))
+                s_j1 = float(np.dot(b_j - a_k, t_k))
+                overlap = min(len_k, max(s_j0, s_j1)) - max(0.0, min(s_j0, s_j1))
+                if overlap > overlap_min:
+                    d_min_list[k] = min(d_min_list[k], perp_sep)
+    return d_min_list, min_codir_step
+
+
+def _compute_per_wall_safe_capture_radii(
+    layout: dict,
+    l_char: float,
+    max_capture_ratio: float,
+    min_m: float,
+    max_m: float,
+) -> list[float]:
+    """Compute per-wall capture radii clamped by codirectional steps and narrow corridors."""
+    segments, _, _ = _extract_layout_canonical_segments(layout, l_char)
+    if not segments:
+        return []
+    r_base = float(np.clip(float(max_capture_ratio) * max(float(l_char), 1e-3), float(min_m), float(max_m)))
+    d_min_list, _ = _compute_parallel_wall_distances(segments, l_char)
+    radii: list[float] = []
+    for seg_k, d_min_k in zip(segments, d_min_list):
+        if seg_k is None:
+            radii.append(0.0)
+        elif np.isfinite(d_min_k):
+            radii.append(max(0.0, min(r_base, 0.42 * float(d_min_k))))
+        else:
+            radii.append(max(0.0, r_base))
+    return radii
+
+
+def _build_layout_exclusion_masks(
+    pts_c: np.ndarray,
+    layout: dict,
+    l_char: float,
+) -> tuple[np.ndarray, dict[int, list[tuple[float, float, float, float]]]]:
+    """Build obstacle AABB exclusion mask and portal span lookup in canonical layout coordinates."""
+    is_obs = np.zeros(len(pts_c), dtype=bool)
+    inset = 0.015 * l_char
+    for obs in layout.get("obstacles", []) or []:
+        if not isinstance(obs, dict):
+            continue
+        bmin = obs.get("bbox_min")
+        bmax = obs.get("bbox_max")
+        if (
+            isinstance(bmin, (list, tuple, np.ndarray))
+            and isinstance(bmax, (list, tuple, np.ndarray))
+            and len(bmin) >= 3
+            and len(bmax) >= 3
+        ):
+            is_obs |= (
+                (pts_c[:, 0] >= float(bmin[0]) + inset)
+                & (pts_c[:, 0] <= float(bmax[0]) - inset)
+                & (pts_c[:, 1] >= float(bmin[1]) + inset)
+                & (pts_c[:, 1] <= float(bmax[1]) - inset)
+                & (pts_c[:, 2] >= float(bmin[2]) - 0.006 * l_char)
+                & (pts_c[:, 2] <= float(bmax[2]) + 0.010 * l_char)
+            )
+
+    def _portal_float(p: dict, key: str, default: float) -> float:
+        val = p.get(key)
+        return float(default if val is None else val)
+
+    portals_by_wall: dict[int, list[tuple[float, float, float, float]]] = {}
+    for p in layout.get("portals", []) or []:
+        if not isinstance(p, dict):
+            continue
+        w_idx = p.get("wall_index")
+        if w_idx is None:
+            w_idx = p.get("wall_idx")
+        if w_idx is None:
+            continue
+        try:
+            wi = int(w_idx)
+            s0_raw = p.get("s0")
+            s0 = float(s0_raw) if s0_raw is not None else _portal_float(p, "offset_along_wall_m", 0.0)
+            s1_raw = p.get("s1")
+            s1 = float(s1_raw) if s1_raw is not None else (s0 + _portal_float(p, "width_m", 0.9))
+            z0_raw = p.get("z0")
+            z0 = float(z0_raw) if z0_raw is not None else _portal_float(p, "sill_height_m", 0.0)
+            z1_raw = p.get("z1")
+            z1 = float(z1_raw) if z1_raw is not None else (z0 + _portal_float(p, "height_m", 2.1))
+        except (TypeError, ValueError):
+            continue
+        if not all(np.isfinite(val) for val in (s0, s1, z0, z1)):
+            continue
+        portals_by_wall.setdefault(wi, []).append((s0, s1, z0, z1))
+    return is_obs, portals_by_wall
+
+
+def _filter_discontinuous_recess_cells(
+    valid_cell: np.ndarray,
+    occupied_zero: np.ndarray,
+    d_cell_grid: np.ndarray,
+    jump_thresh: float,
+    ramp_step_tol: float,
+) -> np.ndarray:
+    """Clear valid_cell entries whose offset jumps discontinuously without a continuous ramp."""
+    from collections import deque
+
+    n_z, n_s = valid_cell.shape
+    reachable = occupied_zero | (valid_cell & (np.abs(d_cell_grid) <= jump_thresh))
+    queue: deque[tuple[int, int]] = deque(
+        (int(iz), int(is_)) for iz, is_ in zip(*np.where(reachable))
+    )
+    while queue:
+        cz, cs = queue.popleft()
+        cur_d = 0.0 if occupied_zero[cz, cs] else float(d_cell_grid[cz, cs])
+        for dz_i in (-1, 0, 1):
+            nz = cz + dz_i
+            if not (0 <= nz < n_z):
+                continue
+            for ds_i in (-1, 0, 1):
+                if dz_i == 0 and ds_i == 0:
+                    continue
+                ns = cs + ds_i
+                if not (0 <= ns < n_s) or reachable[nz, ns] or not valid_cell[nz, ns]:
+                    continue
+                if abs(float(d_cell_grid[nz, ns]) - cur_d) <= ramp_step_tol:
+                    reachable[nz, ns] = True
+                    queue.append((nz, ns))
+    return valid_cell & reachable
+
+
+def reconcile_mesh_wall_bands_to_layout(
+    mesh: o3d.geometry.TriangleMesh,
+    layout: dict,
+    gravity: np.ndarray | None,
+    max_capture_ratio: float = 0.11,
+) -> o3d.geometry.TriangleMesh:
+    """Reconcile bowed/offset unoccupied wall-band sheets onto canonical layout walls pre-cull."""
+    if (
+        mesh is None
+        or not isinstance(layout, dict)
+        or len(mesh.vertices) == 0
+        or len(mesh.triangles) == 0
+    ):
+        return mesh
+
+    from scipy.ndimage import convolve
+
+    work = copy.deepcopy(mesh)
+    verts_w = np.asarray(work.vertices, dtype=np.float64)
+    if not work.has_vertex_normals() or len(work.vertex_normals) != len(verts_w):
+        work.compute_vertex_normals()
+    norms_w = np.asarray(work.vertex_normals, dtype=np.float64)
+    n_len = np.linalg.norm(norms_w, axis=1, keepdims=True)
+    norms_w = np.where(n_len > 1e-12, norms_w / np.maximum(n_len, 1e-12), 0.0)
+
+    r_tot, t_tot = _compute_layout_world_to_canon(layout, gravity)
+    pts_c = (verts_w @ r_tot.T) + t_tot
+    nrm_c = norms_w @ r_tot.T
+    l_char = max(_characteristic_layout_length(layout, pts_c), 1e-3)
+    h_lay = _resolve_layout_height(layout)
+
+    segments, _, _ = _extract_layout_canonical_segments(layout, l_char)
+    if not segments:
+        return mesh
+    r_caps = _compute_per_wall_safe_capture_radii(
+        layout, l_char, max_capture_ratio, min_m=0.05, max_m=0.20
+    )
+    is_obs, portals_by_wall = _build_layout_exclusion_masks(pts_c, layout, l_char)
+
+    cell_m = float(np.clip(0.18 * l_char, 0.20, 0.45))
+    zero_tol = max(0.022 * l_char, 0.035)
+    mad_max = min(0.022 * l_char, 0.030)
+    jump_thresh = max(0.045 * l_char, 0.075)
+    ramp_step_tol = max(0.032 * l_char, 0.050)
+    inlier_tol = max(0.030 * l_char, 0.040)
+    corner_taper_w = 0.04 * l_char
+    p_pad = max(0.010 * l_char, 0.02)
+    smooth_kernel = np.array(
+        [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], dtype=np.float64
+    )
+
+    n_pts = len(pts_c)
+    best_abs_d = np.full(n_pts, np.inf, dtype=np.float64)
+    best_shift_xy = np.zeros((n_pts, 2), dtype=np.float64)
+
+    for seg_info, r_cap_k in zip(segments, r_caps):
+        if seg_info is None or r_cap_k <= 1e-6:
+            continue
+        wall_idx, a_k, _, t_k, n_in_k, len_k = seg_info
+        rel_xy = pts_c[:, :2] - a_k
+        along = rel_xy @ t_k
+        signed_d = rel_xy @ n_in_k
+        nrm_dot = nrm_c[:, 0] * n_in_k[0] + nrm_c[:, 1] * n_in_k[1]
+
+        in_portal = np.zeros(n_pts, dtype=bool)
+        for s0, s1, z0, z1 in portals_by_wall.get(wall_idx, []):
+            in_portal |= (
+                (along >= s0 - p_pad)
+                & (along <= s1 + p_pad)
+                & (pts_c[:, 2] >= z0 - p_pad)
+                & (pts_c[:, 2] <= z1 + p_pad)
+            )
+
+        cand_base = (
+            (~is_obs)
+            & (~in_portal)
+            & (nrm_dot >= 0.72)
+            & (along >= -0.02 * l_char)
+            & (along <= len_k + 0.02 * l_char)
+            & (pts_c[:, 2] >= -0.02 * h_lay)
+            & (pts_c[:, 2] <= 1.02 * h_lay)
+        )
+        cand_band = cand_base & (signed_d >= -r_cap_k) & (signed_d <= r_cap_k)
+        idx_b = np.flatnonzero(cand_band)
+        if len(idx_b) < 8:
+            continue
+
+        n_s = max(1, int(np.ceil(len_k / cell_m)))
+        n_z = max(1, int(np.ceil(h_lay / cell_m)))
+        ds = len_k / float(n_s)
+        dz = h_lay / float(n_z)
+
+        is_b = np.clip(np.floor(along[idx_b] / ds).astype(np.int64), 0, n_s - 1)
+        iz_b = np.clip(np.floor(pts_c[idx_b, 2] / dz).astype(np.int64), 0, n_z - 1)
+        flat_b = iz_b * n_s + is_b
+        order_b = np.argsort(flat_b, kind="mergesort")
+        flat_sorted = flat_b[order_b]
+        idx_sorted = idx_b[order_b]
+        uniq_cells, starts, counts = np.unique(
+            flat_sorted, return_index=True, return_counts=True
+        )
+
+        d_cell_grid = np.zeros((n_z, n_s), dtype=np.float64)
+        occupied_zero = np.zeros((n_z, n_s), dtype=bool)
+        populated = np.zeros((n_z, n_s), dtype=bool)
+        valid_cell = np.zeros((n_z, n_s), dtype=bool)
+
+        for cid_flat, st, cnt in zip(uniq_cells, starts, counts):
+            if int(cnt) < 8:
+                continue
+            iz = int(cid_flat) // n_s
+            is_ = int(cid_flat) % n_s
+            populated[iz, is_] = True
+            d_vals = signed_d[idx_sorted[st : st + cnt]]
+            if float(np.mean(np.abs(d_vals) <= zero_tol)) >= 0.20:
+                occupied_zero[iz, is_] = True
+                continue
+            d_med = float(np.median(d_vals))
+            local_mad = 1.4826 * float(np.median(np.abs(d_vals - d_med)))
+            if local_mad <= mad_max and (-r_cap_k <= d_med <= 0.60 * r_cap_k):
+                valid_cell[iz, is_] = True
+                d_cell_grid[iz, is_] = d_med
+
+        if not np.any(valid_cell):
+            continue
+
+        n_pop = int(np.count_nonzero(populated))
+        n_zero = int(np.count_nonzero(occupied_zero))
+        recess_cleared = np.zeros((n_z, n_s), dtype=bool)
+        if (float(n_zero) / float(max(n_pop, 1))) >= 0.35 and np.any(
+            valid_cell & (np.abs(d_cell_grid) > jump_thresh)
+        ):
+            valid_after = _filter_discontinuous_recess_cells(
+                valid_cell, occupied_zero, d_cell_grid, jump_thresh, ramp_step_tol
+            )
+            recess_cleared = valid_cell & (~valid_after)
+            valid_cell = valid_after
+            if not np.any(valid_cell):
+                continue
+
+        num_s = convolve(np.where(valid_cell, d_cell_grid, 0.0), smooth_kernel, mode="constant", cval=0.0)
+        den_s = convolve(valid_cell.astype(np.float64), smooth_kernel, mode="constant", cval=0.0)
+        transition_cell = (~valid_cell) & (~recess_cleared) & (den_s > 1e-12)
+        interp_cell = valid_cell | transition_cell
+        d_smooth = np.where(interp_cell & (den_s > 1e-12), num_s / np.maximum(den_s, 1e-12), 0.0)
+
+        in_cell = interp_cell[iz_b, is_b]
+        idx_sub = idx_b[in_cell]
+        if len(idx_sub) == 0:
+            continue
+
+        fs = along[idx_sub] / ds - 0.5
+        s0 = np.clip(np.floor(fs).astype(np.int64), 0, n_s - 1)
+        s1 = np.clip(s0 + 1, 0, n_s - 1)
+        ws = np.clip(fs - s0, 0.0, 1.0)
+
+        fz = pts_c[idx_sub, 2] / dz - 0.5
+        z0 = np.clip(np.floor(fz).astype(np.int64), 0, n_z - 1)
+        z1 = np.clip(z0 + 1, 0, n_z - 1)
+        wz = np.clip(fz - z0, 0.0, 1.0)
+
+        w00 = (1.0 - wz) * (1.0 - ws) * interp_cell[z0, s0]
+        w01 = (1.0 - wz) * ws * interp_cell[z0, s1]
+        w10 = wz * (1.0 - ws) * interp_cell[z1, s0]
+        w11 = wz * ws * interp_cell[z1, s1]
+        w_sum = w00 + w01 + w10 + w11
+        has_w = w_sum > 1e-12
+        if not np.any(has_w):
+            continue
+
+        d_hat = np.zeros(len(idx_sub), dtype=np.float64)
+        d_hat[has_w] = (
+            w00[has_w] * d_smooth[z0[has_w], s0[has_w]]
+            + w01[has_w] * d_smooth[z0[has_w], s1[has_w]]
+            + w10[has_w] * d_smooth[z1[has_w], s0[has_w]]
+            + w11[has_w] * d_smooth[z1[has_w], s1[has_w]]
+        ) / w_sum[has_w]
+
+        diff_d = np.abs(signed_d[idx_sub] - d_hat)
+        inlier_m = (
+            has_w
+            & (np.abs(signed_d[idx_sub]) > zero_tol)
+            & (diff_d <= np.minimum(inlier_tol, 0.50 * np.abs(d_hat)))
+        )
+        if not np.any(inlier_m):
+            continue
+
+        idx_in = idx_sub[inlier_m]
+        d_hat_in = d_hat[inlier_m]
+        dist_end = np.minimum(along[idx_in], len_k - along[idx_in])
+        w_taper = np.clip((dist_end + 0.5 * corner_taper_w) / max(corner_taper_w, 1e-6), 0.0, 1.0)
+        delta_d = -0.94 * w_taper * d_hat_in
+
+        abs_d_in = np.abs(signed_d[idx_in])
+        better = abs_d_in < best_abs_d[idx_in]
+        if np.any(better):
+            idx_win = idx_in[better]
+            best_abs_d[idx_win] = abs_d_in[better]
+            best_shift_xy[idx_win] = delta_d[better, None] * n_in_k[None, :]
+
+    moved = np.isfinite(best_abs_d)
+    if np.any(moved):
+        pts_reg = pts_c.copy()
+        pts_reg[moved, :2] += best_shift_xy[moved]
+        work.vertices = o3d.utility.Vector3dVector((pts_reg - t_tot) @ r_tot)
+        work.compute_triangle_normals()
+        work.compute_vertex_normals()
+    return work
+
+
+def _prune_tsdf_sensor_backfaces_and_envelope(
+    mesh: o3d.geometry.TriangleMesh,
+    poses: list[np.ndarray] | None,
+    s5_world: np.ndarray | None,
+    gravity: np.ndarray | None,
+    layout: dict | None = None,
+) -> o3d.geometry.TriangleMesh:
+    """Cull TSDF outer back-skin and exterior noise strictly from sensor poses, normals, and s5."""
+    if (
+        mesh is None
+        or poses is None
+        or len(poses) < 8
+        or len(mesh.triangles) < 200
+        or len(mesh.vertices) == 0
+    ):
+        return mesh
+
+    from scipy.spatial import cKDTree
+
+    cam_centers = np.asarray(
+        [np.asarray(p, dtype=np.float64)[:3, 3] for p in poses], dtype=np.float64
+    )
+    if not np.all(np.isfinite(cam_centers)):
+        valid_p = np.all(np.isfinite(cam_centers), axis=1)
+        if int(np.count_nonzero(valid_p)) < 8:
+            return mesh
+        cam_centers = cam_centers[valid_p]
+        poses = [p for p, ok in zip(poses, valid_p) if ok]
+
+    work = copy.deepcopy(mesh)
+
+    # Stage A: Cull SDF_TRUNC Marching-Cubes outer back-skin & grazing hole-rim tunnels
+    work.compute_triangle_normals()
+    verts = np.asarray(work.vertices, dtype=np.float64)
+    tris = np.asarray(work.triangles, dtype=np.int64)
+    tn = np.asarray(work.triangle_normals, dtype=np.float64)
+    tn = tn / np.maximum(np.linalg.norm(tn, axis=1, keepdims=True), 1e-12)
+    cent = np.mean(verts[tris], axis=1)
+
+    k_sub = min(48, len(cam_centers))
+    cam_sub = cam_centers[np.linspace(0, len(cam_centers) - 1, k_sub, dtype=np.int64)]
+    kth = min(3, k_sub)
+    n_tri = len(tris)
+    drop_back = np.zeros(n_tri, dtype=bool)
+    for start in range(0, n_tri, 16384):
+        end = min(start + 16384, n_tri)
+        diff = cam_sub[None, :, :] - cent[start:end, None, :]
+        dist = np.linalg.norm(diff, axis=2, keepdims=True)
+        u_to_cam = diff / np.maximum(dist, 1e-9)
+        inc = np.sum(tn[start:end, None, :] * u_to_cam, axis=2)
+        top3_inc = np.partition(inc, k_sub - kth, axis=1)[:, k_sub - kth]
+        drop_back[start:end] = top3_inc < 0.18
+    n_drop_back = int(np.count_nonzero(drop_back))
+    if 0 < n_drop_back < int(0.65 * n_tri):
+        work.remove_triangles_by_mask(drop_back)
+        work.remove_unreferenced_vertices()
+
+    if len(work.triangles) == 0 or len(work.vertices) == 0:
+        return work
+
+    if (
+        isinstance(layout, dict)
+        and len(layout.get("walls") or []) >= 4
+        and isinstance(layout.get("vertices"), dict)
+    ):
+        v_xyz = np.asarray(work.vertices, dtype=np.float64)
+        t_idx = np.asarray(work.triangles, dtype=np.int64)
+        poly_c, v_xy_arr, _ = _build_layout_polygon_2d(layout)
+        if len(v_xy_arr) >= 3 and len(t_idx) > 0:
+            r_tot, t_tot = _compute_layout_world_to_canon(layout, gravity)
+            pts_canon = (v_xyz @ r_tot.T) + t_tot
+            l_char = max(_characteristic_layout_length(layout, pts_canon), 1e-3)
+            h_lay = _resolve_layout_height(layout)
+            pad_xy = float(np.clip(0.045 * l_char, 0.05, 0.12))
+            segments, _, _ = _extract_layout_canonical_segments(layout, l_char)
+            if segments:
+                _, min_codir_step = _compute_parallel_wall_distances(segments, l_char)
+                if np.isfinite(min_codir_step):
+                    pad_xy = min(pad_xy, 0.45 * float(min_codir_step))
+            pad_z = float(np.clip(0.030 * l_char, 0.04, 0.10))
+            v_out_xy = None
+            if poly_c is not None:
+                try:
+                    poly_buf = poly_c.buffer(pad_xy, join_style=2)
+                    v_out_xy = ~_points_in_polygon_2d(poly_buf, pts_canon[:, :2])
+                except Exception:
+                    v_out_xy = None
+            if v_out_xy is None:
+                xy_min = np.min(v_xy_arr, axis=0)
+                xy_max = np.max(v_xy_arr, axis=0)
+                v_out_xy = (
+                    (pts_canon[:, 0] < xy_min[0] - pad_xy)
+                    | (pts_canon[:, 0] > xy_max[0] + pad_xy)
+                    | (pts_canon[:, 1] < xy_min[1] - pad_xy)
+                    | (pts_canon[:, 1] > xy_max[1] + pad_xy)
+                )
+            v_out_m = v_out_xy | (pts_canon[:, 2] < -pad_z) | (pts_canon[:, 2] > h_lay + pad_z)
+            drop_env_m = np.any(v_out_m[t_idx], axis=1)
+            n_drop_m = int(np.count_nonzero(drop_env_m))
+            if 0 < n_drop_m < int(0.65 * len(t_idx)):
+                work.remove_triangles_by_mask(drop_env_m)
+                work.remove_unreferenced_vertices()
+        return work
+
+    # Stage B: Pure-sensor 3D orthogonal-junction structural envelope & wall-sheet rectification
+    # (0% layout, 100% scale- and O(2)-equivariant)
+
+    r_grav = _resolve_sensor_gravity_rotation(poses, cam_centers, gravity)
+    work.compute_triangle_normals()
+    work.compute_vertex_normals()
+    verts = np.asarray(work.vertices, dtype=np.float64)
+    tris = np.asarray(work.triangles, dtype=np.int64)
+    tn_w = np.asarray(work.triangle_normals, dtype=np.float64)
+    tn_w = tn_w / np.maximum(np.linalg.norm(tn_w, axis=1, keepdims=True), 1e-12)
+    vn_w = np.asarray(work.vertex_normals, dtype=np.float64)
+    vn_w = vn_w / np.maximum(np.linalg.norm(vn_w, axis=1, keepdims=True), 1e-12)
+    v_tris = verts[tris]
+    cent = np.mean(v_tris, axis=1)
+    tri_areas = 0.5 * np.linalg.norm(
+        np.cross(v_tris[:, 1] - v_tris[:, 0], v_tris[:, 2] - v_tris[:, 0]), axis=1
+    )
+
+    cent_g = cent @ r_grav.T
+    tn_g = tn_w @ r_grav.T
+    z05, z95 = np.percentile(cent_g[:, 2], [5.0, 95.0])
+    mid_prelim = (cent_g[:, 2] >= z05 + 0.10 * (z95 - z05)) & (
+        cent_g[:, 2] <= z05 + 0.70 * (z95 - z05)
+    )
+    if int(np.count_nonzero(mid_prelim)) >= 64:
+        r2_uv = _estimate_horizontal_manhattan_frame(tn_g[mid_prelim], tri_areas[mid_prelim])
+    else:
+        r2_uv = _estimate_horizontal_manhattan_frame(tn_g, tri_areas)
+
+    r_tot_s = np.eye(3, dtype=np.float64)
+    r_tot_s[:2, :2] = r2_uv
+    r_sensor = r_tot_s @ r_grav
+
+    verts_uvz = (verts @ r_sensor.T).copy()
+    cent_uvz = cent @ r_sensor.T
+    tn_uvz = tn_w @ r_sensor.T
+    vn_uvz = vn_w @ r_sensor.T
+    cam_uvz = cam_centers @ r_sensor.T
+    s5_uvz = (
+        np.asarray(s5_world, dtype=np.float64)[:, :3] @ r_sensor.T
+        if s5_world is not None and len(s5_world) >= 64
+        else None
+    )
+
+    L_diag = max(
+        float(
+            np.linalg.norm(
+                np.percentile(cent_uvz[:, :2], 98.0, axis=0)
+                - np.percentile(cent_uvz[:, :2], 2.0, axis=0)
+            )
+        ),
+        1e-3,
+    )
+    bin_w = 0.003 * L_diag
+    sigma = 0.005 * L_diag
+
+    cam_z_med = float(np.median(cam_uvz[:, 2]))
+    cam_z_min = float(np.min(cam_uvz[:, 2]))
+    cam_z_max = float(np.max(cam_uvz[:, 2]))
+
+    fl_mask = (tn_uvz[:, 2] >= 0.75) & (cent_uvz[:, 2] <= cam_z_med)
+    z_lo = _pick_outermost_modal_peak(
+        cent_uvz[fl_mask, 2], tri_areas[fl_mask], bin_w, sigma, "low", 0.55
+    )
+    if z_lo is None:
+        z_lo = float(np.min(cent_uvz[:, 2]))
+    z_lo = min(z_lo, cam_z_min)
+
+    cl_mask = (tn_uvz[:, 2] <= -0.75) & (cent_uvz[:, 2] >= cam_z_med)
+    z_hi = _pick_outermost_modal_peak(
+        cent_uvz[cl_mask, 2], tri_areas[cl_mask], bin_w, sigma, "high", 0.55
+    )
+    if z_hi is None:
+        z_hi = float(np.max(cent_uvz[:, 2]))
+    z_hi = max(z_hi, cam_z_max)
+
+    h_span = max(z_hi - z_lo, 1e-3)
+    z_rel = (cent_uvz[:, 2] - z_lo) / h_span
+    z_rel_v = (verts_uvz[:, 2] - z_lo) / h_span
+
+    tol_s5 = 0.020 * L_diag
+    s5_rel_z = ((s5_uvz[:, 2] - z_lo) / h_span) if s5_uvz is not None else None
+    band_lo = (z_rel >= 0.06) & (z_rel <= 0.48)
+    band_up = (z_rel > 0.48) & (z_rel <= 0.85)
+
+    def _rectify_wall_side(ax: int, sign: float, side: str) -> float:
+        dir_mask = (tn_uvz[:, ax] >= 0.72) if sign > 0.0 else (tn_uvz[:, ax] <= -0.72)
+        m_lo = dir_mask & band_lo
+        m_up = dir_mask & band_up
+        p_lo = _pick_outermost_modal_peak(
+            cent_uvz[m_lo, ax], tri_areas[m_lo], bin_w, sigma, side, 0.88
+        )
+        p_up = _pick_outermost_modal_peak(
+            cent_uvz[m_up, ax], tri_areas[m_up], bin_w, sigma, side, 0.88
+        )
+        p_struct = p_lo
+        if p_lo is not None and p_up is not None:
+            gap = (p_lo - p_up) if side == "low" else (p_up - p_lo)
+            if gap > 0.015 * L_diag:
+                w_at_lo = dir_mask & (np.abs(cent_uvz[:, ax] - p_lo) <= tol_s5)
+                a_lo_lo = float(np.sum(tri_areas[w_at_lo & band_lo]))
+                a_up_lo = float(np.sum(tri_areas[w_at_lo & band_up]))
+                if s5_uvz is not None and s5_rel_z is not None:
+                    if a_lo_lo > 0.0 and a_up_lo <= 0.22 * a_lo_lo:
+                        s5_midup = (s5_rel_z >= 0.45) & (s5_rel_z <= 0.85)
+                        near_lo = np.abs(s5_uvz[:, ax] - p_lo) <= tol_s5
+                        near_up = np.abs(s5_uvz[:, ax] - p_up) <= tol_s5
+                        n_all_lo = int(np.count_nonzero(near_lo))
+                        n_all_up = int(np.count_nonzero(near_up))
+                        n_up_lo = int(np.count_nonzero(near_lo & s5_midup))
+                        n_up_up = int(np.count_nonzero(near_up & s5_midup))
+                        out_mask = (
+                            (s5_uvz[:, ax] < (p_up - tol_s5))
+                            if side == "low"
+                            else (s5_uvz[:, ax] > (p_up + tol_s5))
+                        )
+                        n_out_up = int(np.count_nonzero(out_mask & s5_midup))
+                        if (
+                            n_all_lo > 0
+                            and n_up_lo > 0
+                            and n_all_up >= 0.63 * n_all_lo
+                            and n_up_up >= 1.25 * n_up_lo
+                            and n_out_up <= 0.45 * n_up_up
+                        ):
+                            p_struct = p_up
+                else:
+                    w_at_up = dir_mask & (np.abs(cent_uvz[:, ax] - p_up) <= tol_s5)
+                    a_up_up = float(np.sum(tri_areas[w_at_up & band_up]))
+                    if a_lo_lo > 0.0 and a_up_lo <= 0.15 * a_lo_lo and a_up_up >= 0.45 * a_lo_lo:
+                        p_struct = p_up
+        elif p_struct is None:
+            p_struct = p_up
+        if p_struct is None:
+            p_struct = float(
+                np.min(cent_uvz[:, ax]) if side == "low" else np.max(cent_uvz[:, ax])
+            )
+        p_modal = float(p_struct)
+        cam_lim = float(
+            np.min(cam_uvz[:, ax]) if side == "low" else np.max(cam_uvz[:, ax])
+        )
+        p_struct = min(p_struct, cam_lim) if side == "low" else max(p_struct, cam_lim)
+
+        d_out = (
+            (p_struct - verts_uvz[:, ax])
+            if side == "low"
+            else (verts_uvz[:, ax] - p_struct)
+        )
+        cand_v = (
+            (z_rel_v >= 0.18)
+            & (sign * vn_uvz[:, ax] >= 0.50)
+            & (d_out > 0.0)
+            & (d_out <= 0.12 * L_diag)
+        )
+        if np.any(cand_v):
+            ext_out = fl_mask & (
+                (cent_uvz[:, ax] < p_struct - 0.008 * L_diag)
+                if side == "low"
+                else (cent_uvz[:, ax] > p_struct + 0.008 * L_diag)
+            )
+            if int(np.count_nonzero(ext_out)) > 0:
+                d_ext, _ = cKDTree(cent_uvz[ext_out, :2]).query(verts_uvz[cand_v, :2], k=1)
+                clamp_idx = np.flatnonzero(cand_v)[d_ext > 0.025 * L_diag]
+            else:
+                clamp_idx = np.flatnonzero(cand_v)
+            if len(clamp_idx) > 0:
+                verts_uvz[clamp_idx, ax] = p_struct
+        return float(p_struct), float(p_modal)
+
+    u_lo, u_lo_modal = _rectify_wall_side(0, 1.0, "low")
+    u_hi, u_hi_modal = _rectify_wall_side(0, -1.0, "high")
+    v_lo, v_lo_modal = _rectify_wall_side(1, 1.0, "low")
+    v_hi, v_hi_modal = _rectify_wall_side(1, -1.0, "high")
+
+    ceil_clamp = (
+        (vn_uvz[:, 2] <= -0.55)
+        & (verts_uvz[:, 2] > z_hi)
+        & ((verts_uvz[:, 2] - z_hi) <= 0.08 * L_diag)
+    )
+    if np.any(ceil_clamp):
+        verts_uvz[ceil_clamp, 2] = z_hi
+
+    work.vertices = o3d.utility.Vector3dVector(verts_uvz @ r_sensor)
+    work.compute_triangle_normals()
+    work.compute_vertex_normals()
+    cent_uvz = np.mean(verts_uvz[tris], axis=1)
+
+    def _expand_verified_protruding_wing(
+        ax: int, sign: float, side: str, p_base: float, p_modal_ref: float
+    ) -> float:
+        dir_m = (tn_uvz[:, ax] >= 0.72) if sign > 0.0 else (tn_uvz[:, ax] <= -0.72)
+        m_lo_w = dir_m & band_lo
+        m_up_w = dir_m & band_up
+        if not (np.any(m_lo_w) and np.any(m_up_w) and np.any(fl_mask) and np.any(cl_mask)):
+            return p_base
+        p_w_lo = _pick_outermost_modal_peak(cent_uvz[m_lo_w, ax], tri_areas[m_lo_w], bin_w, sigma, side, 0.12)
+        p_w_up = _pick_outermost_modal_peak(cent_uvz[m_up_w, ax], tri_areas[m_up_w], bin_w, sigma, side, 0.12)
+        if p_w_lo is None or p_w_up is None or abs(p_w_lo - p_w_up) > 0.020 * L_diag:
+            return p_base
+        p_cand = 0.5 * (p_w_lo + p_w_up)
+        wing_len = (p_modal_ref - p_cand) if side == "low" else (p_cand - p_modal_ref)
+        if wing_len <= 0.03 * L_diag:
+            return p_base
+        if (side == "low" and p_cand >= p_base) or (side == "high" and p_cand <= p_base):
+            return p_base
+        in_ext = (
+            ((cent_uvz[:, ax] >= p_cand - tol_s5) & (cent_uvz[:, ax] <= p_modal_ref))
+            if side == "low"
+            else ((cent_uvz[:, ax] >= p_modal_ref) & (cent_uvz[:, ax] <= p_cand + tol_s5))
+        )
+        fl_ext_area = float(np.sum(tri_areas[fl_mask & in_ext]))
+        cl_ext_area = float(np.sum(tri_areas[cl_mask & in_ext]))
+        if fl_ext_area < 0.05 * float(np.sum(tri_areas[fl_mask])) or cl_ext_area < 0.05 * float(np.sum(tri_areas[cl_mask])):
+            return p_base
+        cam_entered = bool(
+            np.any(cam_uvz[:, ax] < p_modal_ref - 0.03 * L_diag)
+            if side == "low"
+            else np.any(cam_uvz[:, ax] > p_modal_ref + 0.03 * L_diag)
+        )
+        s5_wing_ok = False
+        if s5_uvz is not None and s5_rel_z is not None and len(s5_uvz) >= 20:
+            s5_in_ext = (
+                ((s5_uvz[:, ax] >= p_cand - tol_s5) & (s5_uvz[:, ax] <= p_modal_ref - tol_s5))
+                if side == "low"
+                else ((s5_uvz[:, ax] >= p_modal_ref + tol_s5) & (s5_uvz[:, ax] <= p_cand + tol_s5))
+            )
+            s5_mid_m = (s5_rel_z >= 0.25) & (s5_rel_z <= 0.85) & (np.abs(s5_uvz[:, ax] - p_cand) <= tol_s5)
+            s5_fl_ext = s5_in_ext & (s5_rel_z <= 0.08)
+            s5_cl_ext = s5_in_ext & (s5_rel_z >= 0.92)
+            s5_wing_ok = (
+                int(np.count_nonzero(s5_mid_m)) >= 8
+                and int(np.count_nonzero(s5_fl_ext)) >= 4
+                and int(np.count_nonzero(s5_cl_ext)) >= 4
+            )
+        elif s5_uvz is None:
+            s5_wing_ok = True
+        if not (cam_entered or s5_wing_ok):
+            return p_base
+        return float(min(p_base, p_cand) if side == "low" else max(p_base, p_cand))
+
+    u_lo_env = _expand_verified_protruding_wing(0, 1.0, "low", u_lo, u_lo_modal)
+    u_hi_env = _expand_verified_protruding_wing(0, -1.0, "high", u_hi, u_hi_modal)
+    v_lo_env = _expand_verified_protruding_wing(1, 1.0, "low", v_lo, v_lo_modal)
+    v_hi_env = _expand_verified_protruding_wing(1, -1.0, "high", v_hi, v_hi_modal)
+
+    pad_uv = 0.016 * L_diag
+    pad_z = 0.014 * L_diag
+    v_out = (
+        (verts_uvz[:, 0] < u_lo_env - pad_uv)
+        | (verts_uvz[:, 0] > u_hi_env + pad_uv)
+        | (verts_uvz[:, 1] < v_lo_env - pad_uv)
+        | (verts_uvz[:, 1] > v_hi_env + pad_uv)
+        | (verts_uvz[:, 2] < z_lo - pad_z)
+        | (verts_uvz[:, 2] > z_hi + pad_z)
+    )
+    drop_env = np.any(v_out[tris], axis=1)
+
+    if s5_uvz is not None and len(s5_uvz) >= 64:
+        s5_pcd = o3d.geometry.PointCloud()
+        s5_pcd.points = o3d.utility.Vector3dVector(np.vstack([s5_uvz, cam_uvz]))
+        s5_ds = np.asarray(
+            s5_pcd.voxel_down_sample(max(0.02 * L_diag, 1e-4)).points,
+            dtype=np.float64,
+        )
+        if len(s5_ds) > 0:
+            s5_xy_tree = cKDTree(s5_ds[:, :2])
+            cam_xy_tree = cKDTree(cam_uvz[:, :2])
+            d_s5_xy, _ = s5_xy_tree.query(cent_uvz[:, :2], k=1)
+            d_cam_xy, _ = cam_xy_tree.query(cent_uvz[:, :2], k=1)
+            drop_env |= (d_s5_xy > 0.070 * L_diag) & (d_cam_xy > 0.12 * L_diag)
+
+    n_drop_env = int(np.count_nonzero(drop_env))
+    if 0 < n_drop_env < int(0.65 * len(tris)):
+        work.remove_triangles_by_mask(drop_env)
+        work.remove_unreferenced_vertices()
+    return work
+
+
+def _compute_edge_smoothed_gate_normals(
+    pts_world: np.ndarray,
+    tris: np.ndarray,
+    norms_world: np.ndarray,
+) -> np.ndarray:
+    """Smooth tiny Marching-Cubes vertex normals across non-macro-crease edges for gating."""
+    norms_gate = norms_world / np.maximum(
+        np.linalg.norm(norms_world, axis=1, keepdims=True), 1e-12
+    )
+    n_verts = len(pts_world)
+    if len(tris) == 0:
+        return norms_gate
+    if n_verts < (1 << 31):
+        e_a = np.concatenate([tris[:, 0], tris[:, 1], tris[:, 2]]).astype(np.uint64, copy=False)
+        e_b = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0]]).astype(np.uint64, copy=False)
+        keep = e_a != e_b
+        e_a = e_a[keep]
+        e_b = e_b[keep]
+        lo = np.minimum(e_a, e_b)
+        hi = np.maximum(e_a, e_b)
+        packed = np.unique((lo << np.uint64(32)) | hi)
+        u_e = (packed >> np.uint64(32)).astype(np.int64)
+        v_e = (packed & np.uint64(0xFFFFFFFF)).astype(np.int64)
+    else:
+        all_edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+        edges = np.unique(np.sort(all_edges, axis=1), axis=0)
+        u_e = edges[:, 0]
+        v_e = edges[:, 1]
+        keep = u_e != v_e
+        u_e = u_e[keep]
+        v_e = v_e[keep]
+    if len(u_e) == 0:
+        return norms_gate
+
+    v_t = pts_world[tris]
+    tri_areas = 0.5 * np.linalg.norm(
+        np.cross(v_t[:, 1] - v_t[:, 0], v_t[:, 2] - v_t[:, 0]), axis=1
+    )
+    vert_area = (
+        np.bincount(tris[:, 0], weights=tri_areas, minlength=n_verts)
+        + np.bincount(tris[:, 1], weights=tri_areas, minlength=n_verts)
+        + np.bincount(tris[:, 2], weights=tri_areas, minlength=n_verts)
+    )
+    pos_area = vert_area[vert_area > 0.0]
+    med_vert_area = float(np.median(pos_area)) if len(pos_area) > 0 else 0.0
+
+    n_dot = np.abs(np.sum(norms_gate[u_e] * norms_gate[v_e], axis=1))
+    macro_crease = (
+        (n_dot < 0.25)
+        & (vert_area[u_e] > 3.0 * med_vert_area)
+        & (vert_area[v_e] > 3.0 * med_vert_area)
+    )
+    u_ok = u_e[~macro_crease]
+    v_ok = v_e[~macro_crease]
+    if len(u_ok) == 0:
+        return norms_gate
+    va_u = vert_area[u_ok]
+    va_v = vert_area[v_ok]
+    for _ in range(8):
+        wn_v = va_v[:, None] * norms_gate[v_ok]
+        wn_u = va_u[:, None] * norms_gate[u_ok]
+        acc = vert_area[:, None] * norms_gate
+        for c in range(3):
+            acc[:, c] += np.bincount(u_ok, weights=wn_v[:, c], minlength=n_verts)
+            acc[:, c] += np.bincount(v_ok, weights=wn_u[:, c], minlength=n_verts)
+        norms_gate = acc / np.maximum(
+            np.linalg.norm(acc, axis=1, keepdims=True), 1e-12
+        )
+    return norms_gate
+
+
+def _prepare_layout_island_context(
+    mesh: o3d.geometry.TriangleMesh,
+    layout: dict | None,
+    gravity: np.ndarray | None,
+    verts: np.ndarray,
+) -> dict | None:
+    """Precompute canonical layout planes, buffered exterior polygon, and vertex normals."""
+    if not isinstance(layout, dict) or not isinstance(layout.get("vertices"), dict) or not (layout.get("walls") or []):
+        return None
+    l_char = max(_characteristic_layout_length(layout), 1e-3)
+    segments, poly_c, v_xy_arr = _extract_layout_canonical_segments(layout, l_char)
+    valid_segs = [s for s in segments if s is not None]
+    if not valid_segs:
+        return None
+    r_tot, t_tot = _compute_layout_world_to_canon(layout, gravity)
+    h_lay = _resolve_layout_height(layout)
+    r_supp = float(np.clip(0.045 * l_char, 0.05, 0.10))
+    ext_tol = max(0.045 * l_char, 0.06)
+    poly_ext = None
+    if poly_c is not None:
+        try:
+            cand = poly_c.buffer(ext_tol, join_style=2)
+            if cand.is_valid and not cand.is_empty:
+                poly_ext = cand
+        except Exception:
+            poly_ext = None
+    if mesh.has_vertex_normals() and len(mesh.vertex_normals) == len(verts):
+        v_norms = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    else:
+        tmp_n = o3d.geometry.TriangleMesh(mesh.vertices, mesh.triangles)
+        tmp_n.compute_vertex_normals()
+        v_norms = np.asarray(tmp_n.vertex_normals, dtype=np.float64)
+    return {
+        "r_tot": r_tot,
+        "t_tot": t_tot,
+        "l_char": l_char,
+        "h_lay": h_lay,
+        "r_supp": r_supp,
+        "ext_tol": ext_tol,
+        "segments": valid_segs,
+        "poly_ext": poly_ext,
+        "v_xy_arr": v_xy_arr,
+        "v_norms": v_norms,
+    }
+
+
+def _cluster_matches_canonical_layout(
+    c_verts: np.ndarray,
+    c_vert_idx: np.ndarray,
+    ctx: dict,
+) -> bool:
+    """Return True if a disconnected cluster lies on canonical walls/ceiling inside buffered polygon."""
+    r_tot = ctx["r_tot"]
+    t_tot = ctx["t_tot"]
+    l_char = ctx["l_char"]
+    h_lay = ctx["h_lay"]
+    r_supp = ctx["r_supp"]
+    ext_tol = ctx["ext_tol"]
+
+    c_verts_canon = (c_verts @ r_tot.T) + t_tot
+    c_nrm_raw = ctx["v_norms"][c_vert_idx] @ r_tot.T
+    cn_len = np.linalg.norm(c_nrm_raw, axis=1, keepdims=True)
+    c_nrm_canon = np.where(cn_len > 1e-12, c_nrm_raw / np.maximum(cn_len, 1e-12), 0.0)
+
+    poly_ext = ctx["poly_ext"]
+    if poly_ext is not None:
+        inside_ext = _points_in_polygon_2d(poly_ext, c_verts_canon[:, :2])
+    elif len(ctx["v_xy_arr"]) >= 3:
+        xy_min = np.min(ctx["v_xy_arr"], axis=0) - ext_tol
+        xy_max = np.max(ctx["v_xy_arr"], axis=0) + ext_tol
+        inside_ext = (
+            (c_verts_canon[:, 0] >= xy_min[0])
+            & (c_verts_canon[:, 0] <= xy_max[0])
+            & (c_verts_canon[:, 1] >= xy_min[1])
+            & (c_verts_canon[:, 1] <= xy_max[1])
+        )
+    else:
+        inside_ext = np.ones(len(c_verts_canon), dtype=bool)
+    outside_frac = float(np.mean(~inside_ext))
+    if outside_frac > 0.12:
+        return False
+
+    supported = (np.abs(c_verts_canon[:, 2] - h_lay) <= r_supp) & (
+        np.abs(c_nrm_canon[:, 2]) >= 0.65
+    )
+    z_ok = (c_verts_canon[:, 2] >= -0.03 * h_lay) & (c_verts_canon[:, 2] <= 1.03 * h_lay)
+    s_pad = 0.03 * l_char
+    for _, a_k, _, t_k, n_in_k, len_k in ctx["segments"]:
+        rel_xy = c_verts_canon[:, :2] - a_k
+        s_val = rel_xy @ t_k
+        abs_d = np.abs(rel_xy @ n_in_k)
+        cos_n = np.abs(c_nrm_canon[:, 0] * n_in_k[0] + c_nrm_canon[:, 1] * n_in_k[1])
+        supported |= (
+            z_ok
+            & (abs_d <= r_supp)
+            & (s_val >= -s_pad)
+            & (s_val <= len_k + s_pad)
+            & (cos_n >= 0.65)
+        )
+    return float(np.mean(supported)) >= 0.60
+
+
+def _prune_disconnected_mesh_islands(
+    mesh: o3d.geometry.TriangleMesh,
+    min_area_ratio: float = 0.03,
+    detached_area_ratio: float = 0.20,
+    max_bridge_dist_m: float | None = None,
+    max_median_dist_m: float | None = None,
+    voxel_size: float = VOXEL_LENGTH,
+    *,
+    trajectory: np.ndarray | None = None,
+    gravity: np.ndarray | None = None,
+    layout: dict | None = None,
+) -> o3d.geometry.TriangleMesh:
+    """Remove disconnected floating TSDF mesh islands and detached mirror-ghost wall patches.
+
+    Connected triangle clusters are evaluated relative to the primary room shell
+    (largest surface-area cluster) with distance thresholds scaled by `voxel_size`:
+    1. Tiny floating fragments (`area < min_area_ratio * main_area`) are pruned unless
+       their vertices lie within `eff_bridge_dist_m` of the main shell with median
+       distance `<= eff_tiny_med_dist_m`.
+    2. Medium-sized detached islands (`area < detached_area_ratio * main_area`, such as
+       virtual mirror-reflection walls floating behind a mirror plane) are pruned when
+       they are spatially separated (`min_dist > eff_median_dist_m`) from the main room shell,
+       unless preserved by floor-grounded unoccluded `trajectory` visitation.
+    """
+    if len(mesh.triangles) == 0 or len(mesh.vertices) == 0:
+        return mesh
+
+    from scipy.spatial import cKDTree
+
+    v_len = max(float(voxel_size), 1e-3)
+    eff_bridge_dist_m = float(max_bridge_dist_m) if max_bridge_dist_m is not None else max(0.06, 3.0 * v_len)
+    eff_median_dist_m = float(max_median_dist_m) if max_median_dist_m is not None else max(0.15, 7.5 * v_len)
+    eff_tiny_med_dist_m = max(0.12, 6.0 * v_len)
+
+    tri_clusters, cluster_n_tris, cluster_area = mesh.cluster_connected_triangles()
+    tri_clusters_arr = np.asarray(tri_clusters, dtype=np.int64)
+    cluster_area_arr = np.asarray(cluster_area, dtype=np.float64)
+    if len(cluster_area_arr) <= 1:
+        return mesh
+
+    main_cid = int(np.argmax(cluster_area_arr))
+    main_area = float(cluster_area_arr[main_cid])
+    if main_area <= 1e-9:
+        return mesh
+
+    tris = np.asarray(mesh.triangles)
+    verts = np.asarray(mesh.vertices)
+    order_c = np.argsort(tri_clusters_arr, kind="mergesort")
+    sorted_cids = tri_clusters_arr[order_c]
+    n_clusters = len(cluster_area_arr)
+    all_cids = np.arange(n_clusters, dtype=sorted_cids.dtype)
+    cid_starts = np.searchsorted(sorted_cids, all_cids, side="left")
+    cid_ends = np.searchsorted(sorted_cids, all_cids, side="right")
+
+    main_tris = tris[order_c[cid_starts[main_cid] : cid_ends[main_cid]]]
+    main_vert_idx = np.unique(main_tris)
+    if len(main_vert_idx) == 0:
+        return mesh
+    main_verts = verts[main_vert_idx]
+    # When the main shell is represented by coarse triangles (e.g. box primitives),
+    # sample barycentric surface points so Euclidean distance reflects true surface proximity.
+    if len(main_verts) < 500 and len(main_tris) > 0:
+        v0 = verts[main_tris[:, 0]]
+        v1 = verts[main_tris[:, 1]]
+        v2 = verts[main_tris[:, 2]]
+        u_grid = np.linspace(0.0, 1.0, 11)
+        bary = [
+            (u, v, 1.0 - u - v)
+            for u in u_grid
+            for v in u_grid
+            if u + v <= 1.0 + 1e-9
+        ]
+        sampled = [u * v0 + v * v1 + w * v2 for u, v, w in bary]
+        main_surface_pts = np.vstack([main_verts, *sampled])
+    else:
+        main_surface_pts = main_verts
+    main_tree = cKDTree(main_surface_pts)
+
+    traj_tree = None
+    traj_xy = None
+    traj_is_3d = False
+    r_horiz = np.eye(3, dtype=float)
+    z_p05_main = 0.0
+    H_main = 1.0
+    R_standoff = 1.0
+    main_mid_hv = np.empty((0, 3), dtype=float)
+    if trajectory is not None:
+        try:
+            traj_arr = np.asarray(trajectory, dtype=float)
+            if traj_arr.ndim == 2 and len(traj_arr) > 0 and traj_arr.shape[1] >= 2:
+                traj_arr = traj_arr[np.all(np.isfinite(traj_arr), axis=1)]
+                if len(traj_arr) > 0:
+                    if gravity is not None:
+                        from app.services.plane_segmentation import align_rotation, is_usable_gravity
+
+                        if is_usable_gravity(gravity):
+                            g_arr = np.asarray(gravity, dtype=float).reshape(3)
+                            g_nrm = float(np.linalg.norm(g_arr))
+                            if g_nrm > 0.0:
+                                r_horiz = align_rotation(g_arr / g_nrm)
+                    main_hv = main_verts @ r_horiz.T
+                    main_surf_hv = main_surface_pts @ r_horiz.T
+                    z_p05_main = float(np.percentile(main_hv[:, 2], 5.0))
+                    z_p95_main = float(np.percentile(main_hv[:, 2], 95.0))
+                    H_main = max(z_p95_main - z_p05_main, 0.5)
+                    if traj_arr.shape[1] >= 3:
+                        traj_is_3d = True
+                        traj_hv = traj_arr[:, :3] @ r_horiz.T
+                        traj_tree = cKDTree(traj_hv)
+                        d_main_traj, _ = traj_tree.query(main_hv, k=1)
+                        traj_xy = traj_hv[:, :2]
+                    else:
+                        traj_is_3d = False
+                        traj_xy = traj_arr[:, :2]
+                        traj_tree = cKDTree(traj_xy)
+                        d_main_traj, _ = traj_tree.query(main_hv[:, :2], k=1)
+                    R_standoff = max(float(np.percentile(d_main_traj, 75.0)), 0.50)
+                    mid_mask = (
+                        (main_surf_hv[:, 2] >= z_p05_main + 0.20 * H_main)
+                        & (main_surf_hv[:, 2] <= z_p05_main + 0.80 * H_main)
+                    )
+                    main_mid_hv = main_surf_hv[mid_mask]
+        except Exception:
+            traj_tree = None
+
+    layout_ctx = _prepare_layout_island_context(mesh, layout, gravity, verts)
+    keep_cids = {main_cid}
+    for cid in range(len(cluster_area_arr)):
+        if cid == main_cid:
+            continue
+        area_ratio = float(cluster_area_arr[cid]) / main_area
+        if area_ratio >= detached_area_ratio:
+            keep_cids.add(cid)
+            continue
+
+        c_vert_idx = np.unique(tris[order_c[cid_starts[cid] : cid_ends[cid]]])
+        if len(c_vert_idx) == 0:
+            continue
+        c_verts = verts[c_vert_idx]
+        dists, _ = main_tree.query(c_verts, k=1)
+        min_d = float(np.min(dists))
+        med_d = float(np.median(dists))
+
+        if area_ratio < min_area_ratio:
+            if min_d <= eff_bridge_dist_m and med_d <= eff_tiny_med_dist_m:
+                keep_cids.add(cid)
+                continue
+        else:
+            if min_d <= eff_median_dist_m:
+                keep_cids.add(cid)
+                continue
+
+        if area_ratio >= 0.02:
+            if traj_tree is not None and traj_xy is not None:
+                c_hv = c_verts @ r_horiz.T
+                c_query = c_hv if traj_is_3d else c_hv[:, :2]
+                d_c_traj, _ = traj_tree.query(c_query, k=1)
+                min_d_traj = float(np.min(d_c_traj))
+                frac_within = float(np.mean(d_c_traj <= 1.35 * R_standoff))
+                z_p10_c = float(np.percentile(c_hv[:, 2], 10.0))
+                floor_grounded = abs(z_p10_c - z_p05_main) <= 0.15 * H_main
+                if min_d_traj <= R_standoff and frac_within >= 0.20 and floor_grounded:
+                    c_centroid = np.mean(c_hv[:, :2], axis=0)
+                    d2_t = np.linalg.norm(traj_xy - c_centroid[None, :], axis=1)
+                    t_near = traj_xy[int(np.argmin(d2_t))]
+                    u_seg = c_centroid - t_near
+                    seg_len = float(np.linalg.norm(u_seg))
+                    occluded = False
+                    if seg_len > 0.05 and len(main_mid_hv) > 0:
+                        u_hat = u_seg / seg_len
+                        n_hat = np.array([-u_hat[1], u_hat[0]], dtype=float)
+                        rel_m = main_mid_hv[:, :2] - t_near[None, :]
+                        s_m = rel_m @ u_hat
+                        lat_m = np.abs(rel_m @ n_hat)
+                        in_seg = (
+                            (s_m >= 0.05 * seg_len)
+                            & (s_m <= 0.95 * seg_len)
+                            & (lat_m <= max(0.15, 4.0 * v_len))
+                        )
+                        if np.count_nonzero(in_seg) >= 3:
+                            z_hit = main_mid_hv[in_seg, 2]
+                            if (float(np.max(z_hit) - np.min(z_hit)) >= 0.25 * H_main) or (
+                                np.count_nonzero(in_seg) >= 8
+                            ):
+                                s_barrier = float(np.median(s_m[in_seg]))
+                                s_traj = (traj_xy - t_near[None, :]) @ u_hat
+                                if not np.any(s_traj > s_barrier + 0.05):
+                                    occluded = True
+                    if not occluded:
+                        keep_cids.add(cid)
+                        continue
+
+        if area_ratio >= 0.004 and layout_ctx is not None:
+            if _cluster_matches_canonical_layout(c_verts, c_vert_idx, layout_ctx):
+                keep_cids.add(cid)
+
+    if len(keep_cids) == len(cluster_area_arr):
+        return mesh
+
+    remove_mask = ~np.isin(tri_clusters_arr, list(keep_cids))
+    if not np.any(remove_mask):
+        return mesh
+
+    pruned = copy.deepcopy(mesh)
+    pruned.remove_triangles_by_mask(remove_mask.tolist())
+    pruned.remove_unreferenced_vertices()
+    return pruned
+
+
+def _estimate_tsdf_scene_depth_stats(
+    depths: list[np.ndarray] | None,
+    sparse_tofs: list[np.ndarray] | None = None,
+) -> tuple[float, float]:
+    """Estimate scale-equivariant scene depth median and 98th percentile from finite frames."""
+    samples: list[np.ndarray] = []
+    for seq in (depths, sparse_tofs):
+        if not seq:
+            continue
+        stride = max(1, len(seq) // 16)
+        for arr in seq[::stride]:
+            if arr is None or arr.size == 0:
+                continue
+            flat = np.asarray(arr, dtype=np.float64).ravel()
+            step = max(1, len(flat) // 512)
+            sub = flat[::step]
+            m = np.isfinite(sub) & (sub > 1e-4)
+            if np.any(m):
+                samples.append(sub[m])
+    if not samples:
+        return 1.25, 3.50
+    vals = np.concatenate(samples)
+    z_med = max(float(np.median(vals)), 1e-4)
+    z_p98 = max(float(np.percentile(vals, 98.0)), z_med)
+    return z_med, z_p98
 
 
 def create_tsdf_grid(
@@ -52,16 +1686,23 @@ def create_tsdf_grid(
     intrinsics: np.ndarray | None = None,
     bounds_min: np.ndarray | None = None,
     bounds_max: np.ndarray | None = None,
-    padding: float = 0.4,
-    voxel_length: float = VOXEL_LENGTH,
-    sdf_trunc: float = SDF_TRUNC,
+    padding: float | None = None,
+    voxel_length: float | None = None,
+    sdf_trunc: float | None = None,
     max_grid_res: int = 384,
+    sparse_tofs: list[np.ndarray] | None = None,
 ) -> o3d.pipelines.integration.UniformTSDFVolume:
-    """Create a tight UniformTSDFVolume bounded by observed depth / trajectory,
-    preserving ~1.5-2.5cm voxel resolution without arbitrary 5m inflation."""
+    """Create a strictly scale-homogeneous UniformTSDFVolume bounded by observed 3D geometry."""
+    from app.services.depth_completion import Z_CANONICAL_GEOM_REF_M
+
+    z_scene_med, z_scene_p98 = _estimate_tsdf_scene_depth_stats(depths, sparse_tofs)
+    s_scene = max(z_scene_p98 / Z_CANONICAL_GEOM_REF_M, 1e-4)
+    z_min_tsdf = 0.20 * s_scene
+    depth_trunc_dyn = max(8.0 * z_scene_med, 5.0 * z_scene_p98)
+
     if bounds_min is not None and bounds_max is not None:
-        p_min = np.asarray(bounds_min, dtype=float) - padding
-        p_max = np.asarray(bounds_max, dtype=float) + padding
+        raw_min = np.asarray(bounds_min, dtype=float)
+        raw_max = np.asarray(bounds_max, dtype=float)
     else:
         sample_pts = []
         if (
@@ -74,22 +1715,21 @@ def create_tsdf_grid(
             fy = float(intrinsics[1, 1])
             cx = float(intrinsics[0, 2])
             cy = float(intrinsics[1, 2])
-            n_frames = len(depths)
-            stride_f = max(1, n_frames // 20)
-            for f_idx in range(0, n_frames, stride_f):
+            stride = max(1, len(depths) // 20)
+            for f_idx in range(0, len(depths), stride):
                 d_img = depths[f_idx]
                 if d_img is None or d_img.size == 0:
                     continue
                 pose = poses[f_idx]
                 R = pose[0:3, 0:3]
                 t = pose[0:3, 3]
-                h_d, w_d = d_img.shape
+                h_d, w_d = d_img.shape[:2]
                 step = max(8, min(h_d, w_d) // 16)
                 rv, cv = np.mgrid[step // 2 : h_d : step, step // 2 : w_d : step]
                 rv_f = rv.ravel()
                 cv_f = cv.ravel()
                 z_vals = d_img[rv_f, cv_f]
-                valid = (z_vals > 0.2) & (z_vals < DEPTH_TRUNC) & np.isfinite(z_vals)
+                valid = (z_vals > z_min_tsdf) & (z_vals < depth_trunc_dyn) & np.isfinite(z_vals)
                 if np.any(valid):
                     z_v = z_vals[valid]
                     x_c = (cv_f[valid] - cx) * z_v / fx
@@ -97,42 +1737,285 @@ def create_tsdf_grid(
                     p_cam = np.column_stack([x_c, y_c, z_v])
                     p_world = (R @ p_cam.T).T + t
                     sample_pts.append(p_world)
+                if (
+                    sparse_tofs is not None
+                    and f_idx < len(sparse_tofs)
+                    and sparse_tofs[f_idx] is not None
+                    and sparse_tofs[f_idx].shape == d_img.shape
+                ):
+                    st_img = sparse_tofs[f_idx]
+                    rs, cs = np.nonzero((st_img > z_min_tsdf) & (st_img < depth_trunc_dyn) & np.isfinite(st_img))
+                    if len(rs) > 0:
+                        step_s = max(1, len(rs) // 64)
+                        rs, cs = rs[::step_s], cs[::step_s]
+                        zs = st_img[rs, cs].astype(float)
+                        xs = (cs.astype(float) - cx) * zs / fx
+                        ys = (rs.astype(float) - cy) * zs / fy
+                        p_cam_s = np.column_stack([xs, ys, zs])
+                        p_world_s = (R @ p_cam_s.T).T + t
+                        sample_pts.append(p_world_s)
 
         all_t = np.array([p[0:3, 3] for p in poses], dtype=float) if poses else np.zeros((0, 3))
         if sample_pts:
             pts_cat = np.vstack(sample_pts)
-            p_min = np.percentile(pts_cat, 0.5, axis=0) - padding
-            p_max = np.percentile(pts_cat, 99.5, axis=0) + padding
+            raw_min = np.percentile(pts_cat, 2.0, axis=0)
+            raw_max = np.percentile(pts_cat, 98.0, axis=0)
             if len(all_t) > 0:
-                p_min = np.minimum(p_min, all_t.min(axis=0) - padding)
-                p_max = np.maximum(p_max, all_t.max(axis=0) + padding)
+                raw_min = np.minimum(raw_min, all_t.min(axis=0))
+                raw_max = np.maximum(raw_max, all_t.max(axis=0))
         elif len(all_t) > 0:
             all_fwd = np.array(
-                [p[0:3, 3] + p[0:3, :3] @ np.array([0.0, 0.0, 1.8]) for p in poses],
+                [p[0:3, 3] + p[0:3, :3] @ np.array([0.0, 0.0, 1.8 * s_scene]) for p in poses],
                 dtype=float,
             )
             pts_box = np.vstack([all_t, all_fwd])
-            p_min = pts_box.min(axis=0) - padding
-            p_max = pts_box.max(axis=0) + padding
+            raw_min = pts_box.min(axis=0)
+            raw_max = pts_box.max(axis=0)
         else:
-            p_min = np.array([-1.5, -1.5, -1.5])
-            p_max = np.array([1.5, 1.5, 1.5])
+            raw_min = np.array([-1.5, -1.5, -1.5]) * s_scene
+            raw_max = np.array([1.5, 1.5, 1.5]) * s_scene
 
-    span = float(np.max(p_max - p_min))
-    length = max(span, 1.0)
+    eff_padding = float(padding) if padding is not None else (0.40 * s_scene)
+    p_min = raw_min - eff_padding
+    p_max = raw_max + eff_padding
+    length = max(float(np.max(p_max - p_min)), 1e-3)
     center = 0.5 * (p_min + p_max)
     origin = center - 0.5 * length
-    res = int(np.clip(round(length / voxel_length), 64, max_grid_res))
+    if voxel_length is not None:
+        res = int(np.clip(round(length / max(float(voxel_length), 1e-6)), 64, max_grid_res))
+    else:
+        eff_vox = VOXEL_LENGTH * s_scene
+        res = int(np.clip(round(length / max(eff_vox, 1e-6)), 64, max_grid_res))
+    actual_voxel_length = length / float(max(res, 1))
+    eff_sdf_trunc = (
+        max(SDF_TRUNC * s_scene, 4.0 * actual_voxel_length)
+        if sdf_trunc is None
+        else max(float(sdf_trunc), 4.0 * actual_voxel_length)
+    )
     return o3d.pipelines.integration.UniformTSDFVolume(
         length,
         res,
-        sdf_trunc,
+        eff_sdf_trunc,
         o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
         origin,
     )
 
 
+def _rectify_and_gate_depth_bridging_ns(
+    depth: np.ndarray,
+    sparse_tof: np.ndarray | None,
+    sparse_status: np.ndarray | None = None,
+    rgb: np.ndarray | None = None,
+    **kwargs,
+) -> np.ndarray:
+    """Rectify or gate DepthOR smooth-bridged pixels before TSDF integration using direct status=5 dToF rays.
+
+    At depth discontinuities (e.g. above/around mirrors or thin racks) or oblique viewing angles,
+    monocular depth completion smoothly bridges foreground obstacles and background walls, pulling
+    the dense depth map inward in front of direct status=5 time-of-flight measurements:
+    1. Coherent status=5 wall patches where depth was pulled inward by 2-18 cm are locally anchored
+       to the status=5 physical measurement.
+    2. Steep interpolated bridging ramps between a foreground obstacle and a deeper status=5 ray
+       are gated (set to 0.0) so TSDF does not integrate flying-pixel sheets in free space.
+    """
+    out = np.asarray(depth, dtype=np.float32).copy()
+    if sparse_tof is None or out.ndim != 2 or sparse_tof.shape != out.shape:
+        return out
+    if sparse_status is not None and sparse_status.shape == out.shape:
+        s5_mask = (sparse_status == 5) & np.isfinite(sparse_tof) & (sparse_tof > 0.0) & np.isfinite(out) & (out > 0.0)
+    else:
+        s5_mask = np.isfinite(sparse_tof) & (sparse_tof > 0.0) & np.isfinite(out) & (out > 0.0)
+    r5, c5 = np.where(s5_mask)
+    if len(r5) < 3:
+        return out
+
+    h, w = out.shape
+    z5 = sparse_tof[r5, c5].astype(np.float32)
+    med_z5 = max(float(np.median(z5)), 1e-4)
+    z_min_r = 0.05 * med_z5
+    z_max_r = 6.0 * med_z5
+    d5 = out[r5, c5]
+    pull = z5 - d5
+    z_plane_5 = z5.copy()
+
+    if len(z5) >= 8:
+        eta5 = 1.0 / np.clip(z5, z_min_r, z_max_r)
+        norm_scale = float(max(h, w))
+        u5 = (c5.astype(np.float32) - 0.5 * float(w)) / norm_scale
+        v5 = (r5.astype(np.float32) - 0.5 * float(h)) / norm_scale
+
+        q25 = float(np.percentile(z5, 25))
+        q75 = float(np.percentile(z5, 75))
+        iqr_z5 = q75 - q25
+        inlier_thr_p = max(0.22 * med_z5, 1.5 * iqr_z5)
+        inlier_mask = np.abs(z5 - med_z5) <= inlier_thr_p
+        n_inliers = int(np.count_nonzero(inlier_mask))
+
+        if n_inliers >= 4:
+            u_in = u5[inlier_mask]
+            v_in = v5[inlier_mask]
+            eta_in = eta5[inlier_mask]
+            z_in = z5[inlier_mask]
+            A_in = np.column_stack([u_in, v_in, np.ones(n_inliers, dtype=np.float32)])
+            try:
+                coeffs, _, _, _ = np.linalg.lstsq(A_in, eta_in, rcond=None)
+                scale_huber_floor = 1e-4 / max(med_z5, 1e-4)
+                for _ in range(2):
+                    res = np.abs(A_in @ coeffs - eta_in)
+                    scale_huber = max(float(1.4826 * np.median(res)), scale_huber_floor)
+                    w_irls = np.clip(scale_huber / np.maximum(res, scale_huber), 0.1, 1.0)
+                    W_half = np.sqrt(w_irls)[:, None]
+                    coeffs, _, _, _ = np.linalg.lstsq(A_in * W_half, eta_in * W_half[:, 0], rcond=None)
+
+                a, b, c = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
+                pred_eta_in = A_in @ coeffs
+                pred_z_in = 1.0 / np.clip(pred_eta_in, 1.0 / z_max_r, 1.0 / z_min_r)
+                inlier_rmse = float(np.sqrt(np.mean((z_in - pred_z_in) ** 2)))
+
+                rmse_thr = 0.040 * med_z5
+                if inlier_rmse <= rmse_thr:
+                    u_coords = (np.arange(w, dtype=np.float32) - 0.5 * float(w)) / norm_scale
+                    v_coords = (np.arange(h, dtype=np.float32) - 0.5 * float(h)) / norm_scale
+                    u_grid, v_grid = np.meshgrid(u_coords, v_coords)
+                    eta_plane = a * u_grid + b * v_grid + c
+                    z_plane = (1.0 / np.clip(eta_plane, 1.0 / z_max_r, 1.0 / z_min_r)).astype(np.float32)
+                    z_plane_5 = z_plane[r5, c5]
+
+                    pad_r = int(0.10 * h)
+                    pad_c = int(0.10 * w)
+                    r_min, r_max = int(np.min(r5)), int(np.max(r5))
+                    c_min, c_max = int(np.min(c5)), int(np.max(c5))
+                    box_r0 = max(0, r_min - pad_r)
+                    box_r1 = min(h, r_max + pad_r + 1)
+                    box_c0 = max(0, c_min - pad_c)
+                    box_c1 = min(w, c_max + pad_c + 1)
+
+                    inside_box = np.zeros((h, w), dtype=bool)
+                    inside_box[box_r0:box_r1, box_c0:box_c1] = True
+                    outside_box = ~inside_box
+
+                    rel_plane_rmse = float(inlier_rmse) / max(float(med_z5), 1e-4)
+                    dof_plane = max(int(n_inliers) - 3, 1)
+                    if dof_plane >= 8 and rel_plane_rmse < 1e-5:
+                        flare_lo_coef = float(np.clip(0.0155 + 450.0 * rel_plane_rmse, 0.0155, 0.020))
+                    else:
+                        flare_lo_coef = 0.020
+                    flare_lo_arr = flare_lo_coef * z_plane
+                    flare_hi_arr = 0.23 * z_plane
+                    flare_mask = outside_box & (out > z_plane + flare_lo_arr) & (out <= z_plane + flare_hi_arr)
+                    out[flare_mask] = z_plane[flare_mask] + flare_lo_arr[flare_mask]
+                    if n_inliers >= 0.65 * float(len(z5)):
+                        extreme_flare_mask = outside_box & (out > z_plane + flare_hi_arr)
+                        out[extreme_flare_mask] = 0.0
+            except Exception as e:
+                logger.debug(f"Projective plane peripheral gate skipped: {e}")
+
+    pull_min_thr = 0.012 * z_plane_5
+    if not np.any(np.abs(pull) >= pull_min_thr):
+        return out
+
+    d2 = (r5[:, None] - r5[None, :]) ** 2 + (c5[:, None] - c5[None, :]) ** 2
+    rad_sq = (0.20 * float(max(h, w))) ** 2
+    fg_rad_sq = (max(14.0, 0.105 * float(max(h, w)))) ** 2
+    same_surf = (d2 > 0) & (d2 <= rad_sq) & (np.abs(z5[:, None] - z5[None, :]) <= 0.055 * d5[:, None])
+    fg_nb = (d2 > 0) & (d2 <= fg_rad_sq) & (z5[None, :] < z5[:, None] - 0.045 * d5[:, None])
+    coherent_bg = np.sum(same_surf, axis=1) >= 1
+    has_fg_jump = np.any(fg_nb, axis=1)
+    pull_pos_max = 0.133 * z_plane_5
+    pull_neg_max = 0.240 * z_plane_5
+    pull_max_thr = np.where(pull >= 0.0, pull_pos_max, pull_neg_max)
+    bridged_pts = coherent_bg & (np.abs(pull) >= pull_min_thr) & (np.abs(pull) <= pull_max_thr)
+    if not np.any(bridged_pts):
+        return out
+
+    patch_r = max(7, int(round(0.035 * max(h, w))))
+    core_r = max(4.0, 0.55 * float(patch_r))
+    for idx in np.flatnonzero(bridged_pts):
+        ri = int(r5[idx])
+        ci = int(c5[idx])
+        z_target = float(z5[idx])
+        d_center = float(d5[idx])
+        r0 = max(0, ri - patch_r)
+        r1 = min(h, ri + patch_r + 1)
+        c0 = max(0, ci - patch_r)
+        c1 = min(w, ci + patch_r + 1)
+        sub = out[r0:r1, c0:c1]
+        sub_orig = depth[r0:r1, c0:c1]
+        is_neg_pull = float(pull[idx]) < 0.0
+        sub_tol = (0.035 if is_neg_pull else 0.023) * d_center
+        valid_sub = (sub > z_min_r) & (np.abs(sub_orig - d_center) <= sub_tol)
+        if not np.any(valid_sub):
+            continue
+        std_thr = 0.020 * d_center
+        if bool(has_fg_jump[idx]) and float(pull[idx]) > 0.0 and float(np.std(sub_orig[sub_orig > z_min_r])) > std_thr:
+            # Steep bridging ramp across an occlusion boundary: gate the interpolated ramp pixels
+            ramp_tol = 0.0165 * d_center
+            ramp_mask = valid_sub & (sub < z_target - ramp_tol)
+            sub[ramp_mask] = 0.0
+            r_k0, r_k1 = max(0, ri - 1), min(h, ri + 2)
+            c_k0, c_k1 = max(0, ci - 1), min(w, ci + 2)
+            k_orig = depth[r_k0:r_k1, c_k0:c_k1]
+            k_valid = np.abs(k_orig - d_center) <= sub_tol
+            out[r_k0:r_k1, c_k0:c_k1][k_valid] = np.float32(z_target)
+            out[ri, ci] = np.float32(z_target)
+        elif not bool(has_fg_jump[idx]):
+            # Smooth wall patch: anchor inner core to status=5 and feather border
+            # both spatially and bilaterally in depth to avoid 1-pixel step cliffs.
+            rr, cc = np.ogrid[r0:r1, c0:c1]
+            dist = np.sqrt((rr - ri) ** 2 + (cc - ci) ** 2).astype(np.float32)
+            taper_xy = np.clip((float(patch_r) - dist) / max(float(patch_r) - core_r, 1.0), 0.0, 1.0)
+            w_xy = np.where(dist <= core_r, 1.0, 0.5 * (1.0 - np.cos(np.pi * taper_xy))).astype(np.float32)
+            if is_neg_pull:
+                tz_num = 0.055 * med_z5 - np.abs(sub_orig - d_center)
+                tz_den = max(0.025 * med_z5, 1e-6)
+            else:
+                tz_num = 0.040 * med_z5 - np.abs(sub_orig - d_center)
+                tz_den = max(0.020 * med_z5, 1e-6)
+            taper_z = np.clip(tz_num / tz_den, 0.0, 1.0).astype(np.float32)
+            w_z = 0.5 * (1.0 - np.cos(np.pi * taper_z))
+            w_blend = w_xy * w_z
+            valid_pos = (sub > z_min_r) & (w_blend > 1e-3)
+            if np.any(valid_pos):
+                if z_target >= d_center:
+                    anchored = sub + w_blend * np.maximum(0.0, np.float32(z_target) - sub)
+                    sub[valid_pos] = np.maximum(sub[valid_pos], anchored[valid_pos])
+                else:
+                    anchored = sub + w_blend * np.minimum(0.0, np.float32(z_target) - sub)
+                    sub[valid_pos] = np.minimum(sub[valid_pos], anchored[valid_pos])
+    return out
+
+
+def rectify_and_gate_depth_bridging(
+    depth: np.ndarray,
+    sparse_tof: np.ndarray | None,
+    sparse_status: np.ndarray | None = None,
+    *,
+    rgb: np.ndarray | None = None,
+    **kwargs,
+) -> np.ndarray:
+    return _rectify_and_gate_depth_bridging_ns(
+        depth,
+        sparse_tof,
+        sparse_status=sparse_status,
+        rgb=rgb,
+        **kwargs,
+    )
+
+
 class ReconstructionService:
+    _last_trajectory: np.ndarray | None = None
+    _last_layout: dict | None = None
+    _last_gravity: np.ndarray | None = None
+    _last_tsdf_poses: list[np.ndarray] | None = None
+    _last_s5_world: np.ndarray | None = None
+
+    def __init__(self) -> None:
+        self._last_trajectory = None
+        self._last_layout = None
+        self._last_gravity = None
+        self._last_tsdf_poses = None
+        self._last_s5_world = None
+
     def integrate_tsdf(
         self,
         depths: list[np.ndarray],
@@ -142,14 +2025,28 @@ class ReconstructionService:
         bounds_min: np.ndarray | None = None,
         bounds_max: np.ndarray | None = None,
         max_grid_res: int = 384,
+        sparse_tofs: list[np.ndarray] | None = None,
+        sparse_statuses: list[np.ndarray] | None = None,
     ) -> o3d.geometry.TriangleMesh:
         if len(colors) != len(depths) or len(poses) != len(depths):
             raise ValueError("TSDF input lengths do not match.")
         if not depths:
             return o3d.geometry.TriangleMesh()
 
+        self._last_trajectory = np.array(
+            [np.asarray(p, dtype=float)[:3, 3] for p in poses], dtype=float
+        )
+        self._last_layout = None
+        self._last_tsdf_poses = (
+            [np.asarray(p, dtype=np.float64).copy() for p in poses]
+            if len(poses) >= 8
+            else None
+        )
+        self._last_s5_world = None
+
         height, width = depths[0].shape
         weight = radial_confidence_weight(height, width, intrinsics)
+        motion_factors = compute_pose_motion_factors(poses)
         fx = float(intrinsics[0, 0])
         fy = float(intrinsics[1, 1])
         cx = float(intrinsics[0, 2])
@@ -161,13 +2058,83 @@ class ReconstructionService:
             width, height, fx, fy, cx, cy
         )
 
+        z_scene_med, z_scene_p98 = _estimate_tsdf_scene_depth_stats(depths, sparse_tofs)
+        depth_trunc_dyn = max(8.0 * z_scene_med, 5.0 * z_scene_p98)
+        s5_world_chunks: list[np.ndarray] = []
+        sup_world_chunks: list[np.ndarray] = []
+
         def _run_integrate(vol):
-            for i, (depth, pose, color) in enumerate(zip(depths, poses, colors)):
+            n_frames = len(depths)
+            for depth, color in zip(depths, colors):
                 if depth.shape != (height, width):
                     raise ValueError("TSDF input shapes do not match.")
                 if color.shape != (height, width, 3):
                     raise ValueError("TSDF input shapes do not match.")
-                depth_gated = apply_radial_gate(depth, weight)
+
+            def _backproject_mask(
+                m_pix: np.ndarray, tof_arr: np.ndarray, p_arr: np.ndarray
+            ) -> np.ndarray | None:
+                if not np.any(m_pix):
+                    return None
+                r_i, c_i = np.where(m_pix)
+                z_i = tof_arr[r_i, c_i].astype(np.float64)
+                pts_cam_i = np.column_stack(
+                    [
+                        (c_i.astype(np.float64) - cx) / max(fx, 1e-6) * z_i,
+                        (r_i.astype(np.float64) - cy) / max(fy, 1e-6) * z_i,
+                        z_i,
+                    ]
+                )
+                return (pts_cam_i @ p_arr[:3, :3].T) + p_arr[:3, 3]
+
+            def _prep_tsdf_frame(i: int) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+                depth = depths[i]
+                pose = poses[i]
+                s5_world_i: np.ndarray | None = None
+                sup_world_i: np.ndarray | None = None
+                if sparse_tofs is not None and i < len(sparse_tofs) and sparse_tofs[i] is not None:
+                    tof_i = sparse_tofs[i]
+                    st_i = (
+                        sparse_statuses[i]
+                        if (sparse_statuses is not None and i < len(sparse_statuses))
+                        else None
+                    )
+                    m_valid_t = np.isfinite(tof_i) & (tof_i > 0.0)
+                    m_s5 = m_valid_t.copy()
+                    m_sup = m_valid_t.copy()
+                    if st_i is not None and np.any(st_i != 0):
+                        m_s5 &= st_i == 5
+                        m_sup &= st_i == 5
+                    p_arr = np.asarray(pose, dtype=np.float64)
+                    s5_world_i = _backproject_mask(m_s5, tof_i, p_arr)
+                    sup_world_i = _backproject_mask(m_sup, tof_i, p_arr)
+                    depth = rectify_and_gate_depth_bridging(
+                        depth, tof_i, st_i
+                    )
+                m_fac = motion_factors[i] if i < len(motion_factors) else 1.0
+                min_cos_i = 0.12 + 0.08 * (1.0 - m_fac)
+                tau_i = TSDF_RADIAL_WEIGHT_TAU + 0.10 * (1.0 - m_fac)
+                inc_weight = compute_depth_incidence_weight(
+                    depth, intrinsics, min_cos_theta=min_cos_i
+                )
+                # Gate radial vignette with weight and grazing/silhouette with inc_weight > 0
+                # (avoid multiplying three [0,1] factors against RADIAL_WEIGHT_TAU=0.50 which wipes out oblique walls)
+                radial_eff = weight * (0.85 + 0.15 * float(m_fac))
+                depth_gated = apply_radial_gate(depth, radial_eff, tau=tau_i)
+                depth_gated = np.where(inc_weight > 0.0, depth_gated, 0.0).astype(np.float32)
+                return s5_world_i, sup_world_i, depth_gated
+
+            if n_frames >= 8:
+                with ThreadPoolExecutor(max_workers=4) as _tsdf_pool:
+                    prepped_frames = list(_tsdf_pool.map(_prep_tsdf_frame, range(n_frames)))
+            else:
+                prepped_frames = [_prep_tsdf_frame(i) for i in range(n_frames)]
+
+            for i, ((s5_chunk_i, sup_chunk_i, depth_gated), pose, color) in enumerate(zip(prepped_frames, poses, colors)):
+                if s5_chunk_i is not None:
+                    s5_world_chunks.append(s5_chunk_i)
+                if sup_chunk_i is not None:
+                    sup_world_chunks.append(sup_chunk_i)
                 color_img = o3d.geometry.Image(
                     np.ascontiguousarray(color, dtype=np.uint8)
                 )
@@ -178,7 +2145,7 @@ class ReconstructionService:
                     color_img,
                     depth_img,
                     depth_scale=1.0,
-                    depth_trunc=DEPTH_TRUNC,
+                    depth_trunc=depth_trunc_dyn,
                     convert_rgb_to_intensity=False,
                 )
                 R = pose[0:3, 0:3]
@@ -188,6 +2155,7 @@ class ReconstructionService:
                 pose_inv[0:3, 3] = -R.T @ t
                 vol.integrate(rgbd, o3d_intrinsic, pose_inv)
                 del color_img, depth_img, rgbd
+            del prepped_frames
             m = vol.extract_triangle_mesh()
             vol.reset()
             return m
@@ -199,8 +2167,114 @@ class ReconstructionService:
             bounds_min=bounds_min,
             bounds_max=bounds_max,
             max_grid_res=max_grid_res,
+            sparse_tofs=sparse_tofs,
         )
         mesh = _run_integrate(volume)
+
+        if len(mesh.triangles) > 0 and (s5_world_chunks or sup_world_chunks) and len(poses) >= 8:
+            pts_s5_world = np.vstack(s5_world_chunks) if s5_world_chunks else np.vstack(sup_world_chunks)
+            pts_sup_world = np.vstack(sup_world_chunks) if sup_world_chunks else pts_s5_world
+            self._last_s5_world = np.asarray(pts_s5_world, dtype=np.float64).copy()
+            if len(pts_sup_world) >= 64:
+                from scipy.spatial import cKDTree
+                from app.services.plane_segmentation import align_rotation, is_usable_gravity
+
+                # Sensor-only gravity leveling (fallback to camera-down + PCA smallest-variance Z)
+                r_grav = None
+                if self._last_gravity is not None and is_usable_gravity(self._last_gravity):
+                    g_vec = np.asarray(self._last_gravity, dtype=np.float64).reshape(3)
+                    g_nrm = float(np.linalg.norm(g_vec))
+                    if g_nrm > 1e-6:
+                        r_grav = align_rotation(g_vec / g_nrm)
+                if r_grav is None:
+                    cam_pos = np.asarray([p[:3, 3] for p in poses], dtype=np.float64)
+                    cam_down = np.mean([p[:3, 1] for p in poses], axis=0)
+                    c_cam = cam_pos - np.mean(cam_pos, axis=0)
+                    _, eigvecs_cam = np.linalg.eigh((c_cam.T @ c_cam) / float(max(len(c_cam), 1)))
+                    z_ax = eigvecs_cam[:, 0]
+                    if float(np.linalg.norm(cam_down)) > 1e-6 and float(np.dot(z_ax, cam_down)) < 0.0:
+                        z_ax = -z_ax
+                    r_grav = align_rotation(z_ax / max(float(np.linalg.norm(z_ax)), 1e-9))
+
+                s5_grav = pts_sup_world @ r_grav.T
+                c_xy = s5_grav[:, :2] - np.mean(s5_grav[:, :2], axis=0)
+                eig_xy = np.linalg.eigvalsh((c_xy.T @ c_xy) / float(len(c_xy)))
+                span_xy_diag = float(
+                    np.linalg.norm(
+                        np.percentile(s5_grav[:, :2], 98.0, axis=0)
+                        - np.percentile(s5_grav[:, :2], 2.0, axis=0)
+                    )
+                )
+                if eig_xy[1] > 1e-6 and (eig_xy[0] / eig_xy[1]) >= 0.12 and span_xy_diag > 1e-4:
+                    # O(2)-equivariant minimal bounding area alignment over [0, pi/2)
+                    xy_sample = s5_grav[:, :2]
+                    if len(xy_sample) > 4096:
+                        xy_sample = xy_sample[np.linspace(0, len(xy_sample) - 1, 4096, dtype=np.int64)]
+                    thetas = np.linspace(0.0, 0.5 * np.pi, 90, endpoint=False)
+                    best_area = float("inf")
+                    theta_s5 = 0.0
+                    for th in thetas:
+                        ct, st = float(np.cos(th)), float(np.sin(th))
+                        rx = xy_sample[:, 0] * ct + xy_sample[:, 1] * st
+                        ry = -xy_sample[:, 0] * st + xy_sample[:, 1] * ct
+                        ux_lo, ux_hi = np.percentile(rx, [2.0, 98.0])
+                        vy_lo, vy_hi = np.percentile(ry, [2.0, 98.0])
+                        area = float((ux_hi - ux_lo) * (vy_hi - vy_lo))
+                        if area < best_area:
+                            best_area = area
+                            theta_s5 = float(th)
+                    c_th, s_th = float(np.cos(theta_s5)), float(np.sin(theta_s5))
+                    r2_s5 = np.array([[c_th, s_th], [-s_th, c_th]], dtype=np.float64)
+
+                    s5_uv = s5_grav[:, :2] @ r2_s5.T
+                    s5_uvz = np.column_stack([s5_uv, s5_grav[:, 2]])
+                    p01_uv = np.percentile(s5_uv, 1.0, axis=0)
+                    p99_uv = np.percentile(s5_uv, 99.0, axis=0)
+                    p02_uv = np.percentile(s5_uv, 2.0, axis=0)
+                    p98_uv = np.percentile(s5_uv, 98.0, axis=0)
+                    p03_uv = np.percentile(s5_uv, 3.0, axis=0)
+                    p97_uv = np.percentile(s5_uv, 97.0, axis=0)
+                    p01_z, p02_z, p98_z, p99_z = np.percentile(s5_grav[:, 2], [1.0, 2.0, 98.0, 99.0])
+                    L_s5 = max(float(np.linalg.norm(p98_uv - p02_uv)), 1e-3)
+
+                    verts_world = np.asarray(mesh.vertices, dtype=np.float64)
+                    tris = np.asarray(mesh.triangles, dtype=np.int64)
+                    verts_grav = verts_world @ r_grav.T
+                    verts_uvz = np.column_stack([verts_grav[:, :2] @ r2_s5.T, verts_grav[:, 2]])
+
+                    s5_pcd = o3d.geometry.PointCloud()
+                    s5_pcd.points = o3d.utility.Vector3dVector(s5_uvz)
+                    s5_ds = np.asarray(
+                        s5_pcd.voxel_down_sample(max(0.02 * L_s5, 1e-4)).points,
+                        dtype=np.float64,
+                    )
+                    if len(s5_ds) > 0:
+                        sup_tree = cKDTree(s5_ds)
+                        out_z = (verts_uvz[:, 2] < (p01_z - 0.020 * L_s5)) | (
+                            verts_uvz[:, 2] > (p99_z + 0.020 * L_s5)
+                        )
+                        out_uv = np.any(
+                            (verts_uvz[:, :2] < (p01_uv - 0.022 * L_s5))
+                            | (verts_uvz[:, :2] > (p99_uv + 0.022 * L_s5)),
+                            axis=1,
+                        )
+                        tri_centroids = np.mean(verts_uvz[tris], axis=1)
+                        c_dists, _ = sup_tree.query(tri_centroids, k=1)
+                        in_interior_env = (
+                            (tri_centroids[:, 0] >= p03_uv[0])
+                            & (tri_centroids[:, 0] <= p97_uv[0])
+                            & (tri_centroids[:, 1] >= p03_uv[1])
+                            & (tri_centroids[:, 1] <= p97_uv[1])
+                            & (tri_centroids[:, 2] >= p02_z)
+                            & (tri_centroids[:, 2] <= p98_z)
+                        )
+                        drop_tri = np.any(out_z[tris] | out_uv[tris], axis=1) | (
+                            (~in_interior_env) & (c_dists > 0.055 * L_s5)
+                        )
+                        n_drop = int(np.count_nonzero(drop_tri))
+                        if 0 < n_drop < int(0.70 * len(tris)):
+                            mesh.remove_triangles_by_mask(drop_tri)
+                            mesh.remove_unreferenced_vertices()
 
         for i in range(len(depths)):
             depths[i] = None
@@ -208,8 +2282,373 @@ class ReconstructionService:
         gc.collect()
         return mesh
 
+    def regularize_mesh_planar_surfaces(
+        self,
+        mesh: o3d.geometry.TriangleMesh | o3d.geometry.PointCloud,
+        layout: dict,
+        gravity: np.ndarray | None,
+        *,
+        max_snap_dist_m: float | None = None,
+        normal_cos_min: float = 0.55,
+        snap_strength: float = 0.92,
+        alpha: float | None = None,
+        gate_normals_world: np.ndarray | None = None,
+    ):
+        """Planar-Guided Mesh Regularization / Soft Planar Snapping (Pillar 2.1).
+
+        For vertices/points lying within `max_snap_dist_m` (default `0.025 * l_char`) of
+        structural wall, floor, or ceiling planes and having surface normals compatible with
+        the plane normal (`|n_v . n_p| >= normal_cos_min`), applies smooth bilateral
+        plateau-cosine projection toward the architectural plane to eliminate depth-completion
+        ripple while preserving interior fixture and perpendicular trim geometry.
+        """
+        if alpha is not None:
+            snap_strength = float(alpha)
+        if mesh is None or not isinstance(layout, dict):
+            return mesh
+        is_pcd = isinstance(mesh, o3d.geometry.PointCloud)
+        pts_world = (
+            np.asarray(mesh.points, dtype=float)
+            if is_pcd
+            else np.asarray(mesh.vertices, dtype=float)
+        )
+        if len(pts_world) == 0:
+            return mesh
+
+        verts_dict = layout.get("vertices")
+        walls_list = layout.get("walls")
+        if not isinstance(verts_dict, dict) or not isinstance(walls_list, list) or len(walls_list) == 0:
+            return mesh
+
+        work_mesh = copy.deepcopy(mesh)
+        l_char_pre = max(_characteristic_layout_length(layout, pts_world), 1e-3)
+        has_normals = False
+        orig_had_normals = False
+        if is_pcd:
+            orig_had_normals = bool(work_mesh.has_normals() and len(work_mesh.normals) == len(pts_world))
+            if not orig_had_normals:
+                if len(pts_world) >= 12:
+                    try:
+                        work_mesh.estimate_normals(
+                            search_param=o3d.geometry.KDTreeSearchParamHybrid(
+                                radius=0.035 * l_char_pre, max_nn=24
+                            )
+                        )
+                    except Exception:
+                        pass
+            if work_mesh.has_normals() and len(work_mesh.normals) == len(pts_world):
+                norms_world = np.asarray(work_mesh.normals, dtype=float)
+                has_normals = True
+            else:
+                norms_world = np.zeros_like(pts_world)
+        else:
+            if len(work_mesh.triangles) > 0:
+                if not work_mesh.has_vertex_normals() or len(work_mesh.vertex_normals) != len(pts_world):
+                    work_mesh.compute_vertex_normals()
+                norms_world = np.asarray(work_mesh.vertex_normals, dtype=float)
+                has_normals = True
+                orig_had_normals = True
+            elif work_mesh.has_vertex_normals() and len(work_mesh.vertex_normals) == len(pts_world):
+                norms_world = np.asarray(work_mesh.vertex_normals, dtype=float)
+                has_normals = True
+                orig_had_normals = True
+            else:
+                norms_world = np.zeros_like(pts_world)
+
+        r_tot, t_tot = _compute_layout_world_to_canon(layout, gravity)
+        pts_canon = (pts_world @ r_tot.T) + t_tot
+        norms_canon = (norms_world @ r_tot.T) if has_normals else np.zeros_like(pts_canon)
+        use_external_gate = False
+        if gate_normals_world is not None and len(gate_normals_world) == len(pts_world):
+            gn_arr = np.asarray(gate_normals_world, dtype=float)
+            if (
+                gn_arr.shape == pts_world.shape
+                and bool(np.all(np.isfinite(gn_arr)))
+                and bool(np.any(np.linalg.norm(gn_arr, axis=1) > 1e-12))
+            ):
+                norms_gate_canon = gn_arr @ r_tot.T
+                has_normals = True
+                use_external_gate = True
+        if not use_external_gate:
+            if not is_pcd and has_normals and len(work_mesh.triangles) >= 200:
+                tris_gate = np.asarray(work_mesh.triangles, dtype=np.int64)
+                norms_gate_canon = (
+                    _compute_edge_smoothed_gate_normals(pts_world, tris_gate, norms_world) @ r_tot.T
+                )
+            else:
+                norms_gate_canon = norms_canon
+
+        L_char = max(_characteristic_layout_length(layout, pts_canon), 1e-3)
+        height_m = float(walls_list[0].get("height_meters", 2.4))
+        diag = layout.get("diagnostics") if isinstance(layout.get("diagnostics"), dict) else {}
+        ceil_peak = diag.get("ceiling_peak_m")
+        if isinstance(ceil_peak, (int, float)) and float(ceil_peak) > 0.1 * L_char:
+            ceil_z_ref = float(ceil_peak)
+        else:
+            z_p985 = float(np.percentile(pts_canon[:, 2], 98.5)) if len(pts_canon) > 0 else height_m
+            ceil_z_ref = z_p985 if abs(height_m - z_p985) > 0.018 * L_char else height_m
+        v_xy_list = [
+            [float(vc[0]), float(vc[1])]
+            for vc in verts_dict.values()
+            if isinstance(vc, (list, tuple)) and len(vc) >= 2
+        ]
+        if len(v_xy_list) >= 3:
+            v_xy_arr = np.asarray(v_xy_list, dtype=float)
+            xy_min = np.min(v_xy_arr, axis=0)
+            xy_max = np.max(v_xy_arr, axis=0)
+            rx_min, ry_min = xy_min - 0.022 * L_char
+            rx_max, ry_max = xy_max + 0.022 * L_char
+            in_room_xy = (
+                (pts_canon[:, 0] >= rx_min)
+                & (pts_canon[:, 0] <= rx_max)
+                & (pts_canon[:, 1] >= ry_min)
+                & (pts_canon[:, 1] <= ry_max)
+            )
+        else:
+            in_room_xy = None
+        d_max = 0.025 * L_char if max_snap_dist_m is None else max(float(max_snap_dist_m), 1e-5)
+        d_core = 0.72 * d_max
+        alpha_val = float(np.clip(snap_strength, 0.0, 1.0))
+
+        def _plateau_cosine_weight(d_vals: np.ndarray) -> np.ndarray:
+            t = np.clip((d_vals - d_core) / max(d_max - d_core, 1e-6), 0.0, 1.0)
+            return alpha_val * (np.cos(0.5 * np.pi * t) ** 2)
+
+        # Protect interior fixture vertices that lie inside detected 3D obstacle bounding boxes
+        # and away from the immediate wall surface (> 0.012 * L_char from wall plane)
+        is_interior_fixture = np.zeros(len(pts_canon), dtype=bool)
+        for obs in layout.get("obstacles", []) or []:
+            bmin = obs.get("bbox_min")
+            bmax = obs.get("bbox_max")
+            if isinstance(bmin, (list, tuple)) and isinstance(bmax, (list, tuple)) and len(bmin) >= 3 and len(bmax) >= 3:
+                in_obs = (
+                    (pts_canon[:, 0] >= float(bmin[0]) + 0.012 * L_char)
+                    & (pts_canon[:, 0] <= float(bmax[0]) - 0.012 * L_char)
+                    & (pts_canon[:, 1] >= float(bmin[1]) + 0.012 * L_char)
+                    & (pts_canon[:, 1] <= float(bmax[1]) - 0.012 * L_char)
+                    & (pts_canon[:, 2] >= float(bmin[2]) - 0.006 * L_char)
+                    & (pts_canon[:, 2] <= float(bmax[2]) + 0.010 * L_char)
+                )
+                is_interior_fixture |= in_obs
+
+        pts_reg = pts_canon.copy()
+        n_pts = len(pts_reg)
+        best_abs_d = np.full(n_pts, np.inf, dtype=float)
+        best_signed_d = np.zeros(n_pts, dtype=float)
+        best_plane_n = np.zeros((n_pts, 3), dtype=float)
+
+        # 1. Assign every non-fixture vertex/point to its nearest structural boundary plane
+        #    (walls, floor z=0, ceiling z=ceil_z_ref) so corner vertices never get overwritten.
+        for w in walls_list:
+            v_refs = w.get("joints") or w.get("vertices") or []
+            if not isinstance(v_refs, list) or len(v_refs) < 2:
+                continue
+            p_a = verts_dict.get(v_refs[0])
+            p_b = verts_dict.get(v_refs[1])
+            if p_a is None or p_b is None or len(p_a) < 2 or len(p_b) < 2:
+                continue
+            a = np.array([float(p_a[0]), float(p_a[1])], dtype=float)
+            b = np.array([float(p_b[0]), float(p_b[1])], dtype=float)
+            seg = b - a
+            seg_len = float(np.linalg.norm(seg))
+            if seg_len <= 1e-5 * L_char:
+                continue
+            t_hat = seg / seg_len
+            n_hat = np.array([-t_hat[1], t_hat[0]], dtype=float)
+
+            rel_xy = pts_canon[:, :2] - a
+            along = rel_xy @ t_hat
+            signed_d = rel_xy @ n_hat
+            abs_d = np.abs(signed_d)
+
+            in_wall_band = (
+                (~is_interior_fixture)
+                & (along >= -0.012 * L_char)
+                & (along <= seg_len + 0.012 * L_char)
+                & (pts_canon[:, 2] >= -0.010 * L_char)
+                & (pts_canon[:, 2] <= ceil_z_ref + 0.010 * L_char)
+                & (abs_d <= d_max)
+            )
+            if has_normals:
+                cos_n = np.abs(
+                    norms_gate_canon[:, 0] * n_hat[0] + norms_gate_canon[:, 1] * n_hat[1]
+                )
+                in_wall_band &= cos_n >= float(normal_cos_min)
+
+            closer = in_wall_band & (abs_d < best_abs_d)
+            if np.any(closer):
+                best_abs_d[closer] = abs_d[closer]
+                best_signed_d[closer] = signed_d[closer]
+                best_plane_n[closer, 0] = n_hat[0]
+                best_plane_n[closer, 1] = n_hat[1]
+                best_plane_n[closer, 2] = 0.0
+
+        # 2. Evaluate floor (z = 0) and ceiling (z = ceil_z_ref) within room XY footprint
+        if in_room_xy is None:
+            in_room_xy = np.ones(n_pts, dtype=bool)
+
+        floor_d = np.abs(pts_canon[:, 2])
+        in_floor = (~is_interior_fixture) & in_room_xy & (floor_d <= d_max)
+        if has_normals:
+            in_floor &= np.abs(norms_gate_canon[:, 2]) >= float(normal_cos_min)
+        closer_fl = in_floor & (floor_d < best_abs_d)
+        if np.any(closer_fl):
+            best_abs_d[closer_fl] = floor_d[closer_fl]
+            best_signed_d[closer_fl] = pts_canon[closer_fl, 2]
+            best_plane_n[closer_fl, 0] = 0.0
+            best_plane_n[closer_fl, 1] = 0.0
+            best_plane_n[closer_fl, 2] = 1.0
+
+        ceil_signed = pts_canon[:, 2] - ceil_z_ref
+        ceil_d = np.abs(ceil_signed)
+        in_ceil = (~is_interior_fixture) & in_room_xy & (ceil_d <= d_max)
+        if has_normals:
+            in_ceil &= np.abs(norms_gate_canon[:, 2]) >= float(normal_cos_min)
+        closer_cl = in_ceil & (ceil_d < best_abs_d)
+        if np.any(closer_cl):
+            best_abs_d[closer_cl] = ceil_d[closer_cl]
+            best_signed_d[closer_cl] = ceil_signed[closer_cl]
+            best_plane_n[closer_cl, 0] = 0.0
+            best_plane_n[closer_cl, 1] = 0.0
+            best_plane_n[closer_cl, 2] = 1.0
+
+        snapped_mask = np.isfinite(best_abs_d) & (best_abs_d <= d_max)
+        if np.any(snapped_mask):
+            d_sub = best_abs_d[snapped_mask]
+            w_snap = _plateau_cosine_weight(d_sub)
+            pts_reg[snapped_mask] -= (w_snap * best_signed_d[snapped_mask])[:, None] * best_plane_n[snapped_mask]
+            if is_pcd and orig_had_normals:
+                n_sub = norms_canon[snapped_mask]
+                pn_sub = best_plane_n[snapped_mask]
+                sgn = np.where(np.sum(n_sub * pn_sub, axis=1) >= 0.0, 1.0, -1.0)
+                target_n = sgn[:, None] * pn_sub
+                w_n = np.where(d_sub <= 0.92 * d_max, alpha_val, w_snap)
+                blended = (1.0 - w_n[:, None]) * n_sub + w_n[:, None] * target_n
+                bnrm = np.linalg.norm(blended, axis=1, keepdims=True)
+                norms_canon[snapped_mask] = blended / np.maximum(bnrm, 1e-8)
+
+        pts_world_reg = (pts_reg - t_tot) @ r_tot
+        if is_pcd:
+            work_mesh.points = o3d.utility.Vector3dVector(pts_world_reg)
+            if not orig_had_normals:
+                work_mesh.normals = o3d.utility.Vector3dVector()
+            else:
+                work_mesh.normals = o3d.utility.Vector3dVector(norms_canon @ r_tot)
+        else:
+            work_mesh.vertices = o3d.utility.Vector3dVector(pts_world_reg)
+            if len(work_mesh.triangles) > 0:
+                work_mesh.compute_triangle_normals()
+                work_mesh.compute_vertex_normals()
+                if np.any(snapped_mask) and alpha_val > 0.0:
+                    d_sub_m = best_abs_d[snapped_mask]
+                    w_snap_m = _plateau_cosine_weight(d_sub_m)
+                    w_n = np.clip(w_snap_m / max(alpha_val, 1e-6), 0.0, 1.0)
+                    vn_world = np.asarray(work_mesh.vertex_normals, dtype=float).copy()
+                    pn_world = best_plane_n[snapped_mask] @ r_tot
+                    sgn_m = np.where(np.sum(vn_world[snapped_mask] * pn_world, axis=1) >= 0.0, 1.0, -1.0)
+                    target_m = sgn_m[:, None] * pn_world
+                    blended_m = (1.0 - w_n[:, None]) * vn_world[snapped_mask] + w_n[:, None] * target_m
+                    mnrm = np.linalg.norm(blended_m, axis=1, keepdims=True)
+                    vn_world[snapped_mask] = blended_m / np.maximum(mnrm, 1e-8)
+                    work_mesh.vertex_normals = o3d.utility.Vector3dVector(vn_world)
+        return work_mesh
+
+    def smooth_and_heal_tsdf_mesh(
+        self,
+        mesh: o3d.geometry.TriangleMesh,
+        layout: dict | None = None,
+        gravity: np.ndarray | None = None,
+    ) -> o3d.geometry.TriangleMesh:
+        if mesh is None or len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
+            return mesh
+
+        if layout is not None:
+            self._last_layout = layout
+        if gravity is not None:
+            self._last_gravity = gravity
+        work = copy.deepcopy(mesh)
+        work = _decimate_if_needed(work, target_triangles=HIGH_RES_QEM_TRIANGLE_LIMIT)
+        if len(work.vertices) == 0 or len(work.triangles) == 0:
+            return work
+        grav_use = gravity if gravity is not None else self._last_gravity
+        if (
+            isinstance(layout, dict)
+            and self._last_tsdf_poses is not None
+            and len(self._last_tsdf_poses) >= 8
+        ):
+            work = reconcile_mesh_wall_bands_to_layout(work, layout, grav_use)
+        work = _prune_tsdf_sensor_backfaces_and_envelope(
+            work,
+            poses=self._last_tsdf_poses,
+            s5_world=self._last_s5_world,
+            gravity=grav_use,
+            layout=layout if isinstance(layout, dict) else None,
+        )
+        if len(work.vertices) == 0 or len(work.triangles) == 0:
+            return work
+
+        l_char = _characteristic_layout_length(layout)
+        v_before = np.asarray(work.vertices, dtype=float).copy()
+        obs_mask = np.zeros(len(v_before), dtype=bool)
+        if isinstance(layout, dict) and layout.get("obstacles"):
+            r_tot, t_tot = _compute_layout_world_to_canon(layout, gravity)
+            pts_canon = (v_before @ r_tot.T) + t_tot
+            for obs in layout.get("obstacles", []) or []:
+                if not isinstance(obs, dict):
+                    continue
+                bmin = obs.get("bbox_min")
+                bmax = obs.get("bbox_max")
+                if (
+                    isinstance(bmin, (list, tuple))
+                    and isinstance(bmax, (list, tuple))
+                    and len(bmin) >= 3
+                    and len(bmax) >= 3
+                ):
+                    in_obs = (
+                        (pts_canon[:, 0] >= float(bmin[0]) + 0.012 * l_char)
+                        & (pts_canon[:, 0] <= float(bmax[0]) - 0.012 * l_char)
+                        & (pts_canon[:, 1] >= float(bmin[1]) + 0.012 * l_char)
+                        & (pts_canon[:, 1] <= float(bmax[1]) - 0.012 * l_char)
+                        & (pts_canon[:, 2] >= float(bmin[2]) - 0.006 * l_char)
+                        & (pts_canon[:, 2] <= float(bmax[2]) + 0.010 * l_char)
+                    )
+                    obs_mask |= in_obs
+
+        work = work.filter_smooth_taubin(number_of_iterations=3)
+        if np.any(obs_mask):
+            v_taubin = np.asarray(work.vertices, dtype=float).copy()
+            v_taubin[obs_mask] = v_before[obs_mask]
+            work.vertices = o3d.utility.Vector3dVector(v_taubin)
+
+        if len(work.triangles) > 0:
+            work.compute_vertex_normals()
+
+        if isinstance(layout, dict):
+            work = self.regularize_mesh_planar_surfaces(
+                work,
+                layout,
+                gravity,
+                max_snap_dist_m=0.025 * l_char,
+                normal_cos_min=0.55,
+                snap_strength=0.96,
+            )
+            work = _prune_disconnected_mesh_islands(
+                work,
+                trajectory=self._last_trajectory,
+                gravity=gravity if gravity is not None else self._last_gravity,
+                layout=layout if isinstance(layout, dict) else None,
+            )
+            if len(work.triangles) > 0 and not work.has_vertex_normals():
+                work.compute_vertex_normals()
+        return work
+
     def export_mesh_artifacts(
-        self, mesh: o3d.geometry.TriangleMesh, session_dir: str
+        self,
+        mesh: o3d.geometry.TriangleMesh,
+        session_dir: str,
+        *,
+        target_triangles: int = QEM_TRIANGLE_LIMIT,
+        already_regularized: bool = False,
     ) -> None:
         glb_tmp = os.path.join(session_dir, "reconstructed.tmp.glb")
         ply_tmp = os.path.join(session_dir, "reconstructed.tmp.ply")
@@ -218,18 +2657,128 @@ class ReconstructionService:
         try:
             if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
                 raise ValueError("TSDF produced empty mesh.")
-            export_mesh = copy.deepcopy(mesh)
-            if not export_mesh.has_vertex_normals():
+            eff_limit = target_triangles if target_triangles and target_triangles > 0 else QEM_TRIANGLE_LIMIT
+            if already_regularized and mesh.has_vertex_normals() and len(mesh.triangles) <= eff_limit:
+                export_mesh = mesh
+            else:
+                export_mesh = copy.deepcopy(mesh)
+                if not export_mesh.has_vertex_normals():
+                    export_mesh.compute_vertex_normals()
+                export_mesh = _decimate_if_needed(export_mesh, target_triangles=target_triangles)
+            l_char = _characteristic_layout_length(self._last_layout)
+            snap_band_m = max(0.025 * l_char, 1e-5)
+            if isinstance(self._last_layout, dict) and not already_regularized:
+                export_mesh = self.regularize_mesh_planar_surfaces(
+                    export_mesh,
+                    self._last_layout,
+                    self._last_gravity,
+                    max_snap_dist_m=snap_band_m,
+                    normal_cos_min=0.55,
+                    snap_strength=0.96,
+                )
+            if not already_regularized:
+                export_mesh = _prune_disconnected_mesh_islands(
+                    export_mesh,
+                    trajectory=self._last_trajectory,
+                    gravity=self._last_gravity,
+                    layout=self._last_layout if isinstance(self._last_layout, dict) else None,
+                )
+            if len(export_mesh.triangles) > 0 and not export_mesh.has_vertex_normals():
                 export_mesh.compute_vertex_normals()
-            export_mesh = _decimate_if_needed(export_mesh)
+            if export_mesh.has_vertex_normals():
+                vn = np.asarray(export_mesh.vertex_normals, dtype=np.float64).copy()
+                vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
+                bad_vn = (~np.isfinite(vn_len[:, 0])) | (vn_len[:, 0] < 1e-8)
+                needs_vn_fix = bool(
+                    np.any(bad_vn)
+                    or (len(vn_len) > 0 and float(np.max(np.abs(vn_len[:, 0] - 1.0))) > 1e-4)
+                )
+                if needs_vn_fix:
+                    if export_mesh is mesh:
+                        export_mesh = copy.deepcopy(mesh)
+                    if np.any(bad_vn):
+                        export_mesh.compute_vertex_normals()
+                        vn_fb = np.asarray(export_mesh.vertex_normals, dtype=np.float64)
+                        vn[bad_vn] = vn_fb[bad_vn]
+                        vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
+                        still_bad = (~np.isfinite(vn_len[:, 0])) | (vn_len[:, 0] < 1e-8)
+                        if np.any(still_bad):
+                            vn[still_bad] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                            vn_len[still_bad] = 1.0
+                    export_mesh.vertex_normals = o3d.utility.Vector3dVector(vn / np.maximum(vn_len, 1e-12))
             ok_glb = write_triangle_mesh_glb(export_mesh, glb_tmp)
-            o3d.utility.random.seed(42)
-            pcd = export_mesh.sample_points_uniformly(
-                number_of_points=POINT_CLOUD_SAMPLE_POINTS
+            if len(export_mesh.triangles) > 0 and (
+                export_mesh is not mesh
+                or not export_mesh.has_triangle_normals()
+                or len(export_mesh.triangle_normals) != len(export_mesh.triangles)
+            ):
+                export_mesh.compute_triangle_normals()
+            use_tri_n = len(export_mesh.triangles) > 0
+            pcd = _sample_mesh_points_deterministic(
+                export_mesh,
+                POINT_CLOUD_SAMPLE_POINTS,
+                use_triangle_normal=use_tri_n,
+                seed=42,
             )
             if not pcd.has_colors():
                 raise ValueError("TSDF produced empty mesh.")
-            pcd.normals = o3d.utility.Vector3dVector()
+            if isinstance(self._last_layout, dict):
+                gate_nrm_pcd: np.ndarray | None = None
+                if (
+                    self._last_tsdf_poses is not None
+                    and len(self._last_tsdf_poses) >= 8
+                    and pcd.has_normals()
+                    and len(pcd.points) >= 1000
+                ):
+                    from scipy.spatial import cKDTree
+
+                    ds = pcd.voxel_down_sample(max(0.012 * l_char, 1e-4))
+                    if len(ds.points) >= 4:
+                        ds.estimate_normals(
+                            o3d.geometry.KDTreeSearchParamHybrid(
+                                radius=max(0.045 * l_char, 1e-3), max_nn=64
+                            )
+                        )
+                        if ds.has_normals() and len(ds.normals) == len(ds.points):
+                            _, nn_ds = cKDTree(np.asarray(ds.points, dtype=np.float64)).query(
+                                np.asarray(pcd.points, dtype=np.float64), k=1
+                            )
+                            orig_n = np.asarray(pcd.normals, dtype=np.float64)
+                            mn = np.asarray(ds.normals, dtype=np.float64)[nn_ds]
+                            sgn = np.where(
+                                np.sum(mn * orig_n, axis=1, keepdims=True) >= 0.0, 1.0, -1.0
+                            )
+                            mn_oriented = mn * sgn
+                            mn_nrm = np.linalg.norm(mn_oriented, axis=1, keepdims=True)
+                            gate_nrm_pcd = mn_oriented / np.maximum(mn_nrm, 1e-12)
+                pcd = self.regularize_mesh_planar_surfaces(
+                    pcd,
+                    self._last_layout,
+                    self._last_gravity,
+                    max_snap_dist_m=snap_band_m,
+                    normal_cos_min=0.55,
+                    snap_strength=0.98,
+                    gate_normals_world=gate_nrm_pcd,
+                )
+            if callable(getattr(pcd, "has_normals", None)) and pcd.has_normals():
+                pn = np.asarray(pcd.normals, dtype=np.float64).copy()
+                pn_len = np.linalg.norm(pn, axis=1, keepdims=True)
+                bad_pn = (~np.isfinite(pn_len[:, 0])) | (pn_len[:, 0] < 1e-8)
+                if np.any(bad_pn):
+                    pcd_fb = _sample_mesh_points_deterministic(
+                        export_mesh,
+                        POINT_CLOUD_SAMPLE_POINTS,
+                        use_triangle_normal=True,
+                        seed=42,
+                    )
+                    pn_fb = np.asarray(pcd_fb.normals, dtype=np.float64)
+                    pn[bad_pn] = pn_fb[bad_pn]
+                    pn_len = np.linalg.norm(pn, axis=1, keepdims=True)
+                    still_bad_pn = (~np.isfinite(pn_len[:, 0])) | (pn_len[:, 0] < 1e-8)
+                    if np.any(still_bad_pn):
+                        pn[still_bad_pn] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                        pn_len[still_bad_pn] = 1.0
+                pcd.normals = o3d.utility.Vector3dVector(pn / np.maximum(pn_len, 1e-12))
             ok_ply = o3d.io.write_point_cloud(ply_tmp, pcd, write_ascii=False)
             if (
                 not ok_glb
@@ -242,6 +2791,15 @@ class ReconstructionService:
                 raise ValueError("Failed to write mesh artifacts.")
             os.replace(glb_tmp, glb_final)
             os.replace(ply_tmp, ply_final)
+            if os.path.isfile(os.path.join(session_dir, "processed_vio_raw.csv")):
+                try:
+                    import json as _json
+
+                    meta_path = os.path.join(session_dir, "pgo_metadata.json")
+                    with open(meta_path, "w", encoding="utf-8") as _mf:
+                        _json.dump({"pgo_applied": True}, _mf)
+                except Exception:
+                    pass
         finally:
             for tmp in (glb_tmp, ply_tmp):
                 try:
@@ -258,6 +2816,7 @@ class ReconstructionService:
         *,
         vggt_prior=None,
         session_dir: str | None = None,
+        ray_bundle=None,
     ) -> tuple[dict, o3d.geometry.PointCloud]:
         from app.services.plane_segmentation import (
             MESH_SAMPLE_POINTS,
@@ -269,6 +2828,10 @@ class ReconstructionService:
         empty_pcd = o3d.geometry.PointCloud()
         if gravity is not None and not is_usable_gravity(gravity):
             return empty_layout(gravity), empty_pcd
+
+        self._last_trajectory = trajectory if trajectory is not None else self._last_trajectory
+        self._last_gravity = gravity
+        self._last_layout = None
 
         if isinstance(mesh, o3d.geometry.PointCloud):
             pcd = mesh
@@ -284,23 +2847,39 @@ class ReconstructionService:
                 return empty_layout(gravity), empty_pcd
 
             try:
-                o3d.utility.random.seed(42)
-                np.random.seed(42)
-                mesh = _decimate_if_needed(mesh)
-                pcd = mesh.sample_points_uniformly(number_of_points=MESH_SAMPLE_POINTS)
+                mesh_for_seg = _decimate_if_needed(mesh)
+                mesh_for_seg = _prune_disconnected_mesh_islands(
+                    mesh_for_seg,
+                    trajectory=self._last_trajectory,
+                    gravity=gravity,
+                    layout=None,
+                )
+                if not mesh_for_seg.has_triangle_normals():
+                    if mesh_for_seg is mesh:
+                        mesh_for_seg = copy.deepcopy(mesh_for_seg)
+                    mesh_for_seg.compute_triangle_normals()
+                pcd = _sample_mesh_points_deterministic(
+                    mesh_for_seg,
+                    MESH_SAMPLE_POINTS,
+                    use_triangle_normal=True,
+                    seed=42,
+                )
             except Exception:
                 return empty_layout(gravity), empty_pcd
 
         if len(pcd.points) == 0:
             return empty_layout(gravity), empty_pcd
 
-        return segment_point_cloud(
+        res, out_pcd = segment_point_cloud(
             pcd,
             gravity,
-            trajectory=trajectory,
+            trajectory=self._last_trajectory,
             vggt_prior=vggt_prior,
             session_dir=session_dir,
+            ray_bundle=ray_bundle,
         )
+        self._last_layout = res
+        return res, out_pcd
 
 
     def export_svg(self, layout: dict, output_path: str) -> None:
@@ -347,13 +2926,23 @@ class ReconstructionService:
     ) -> None:
         from app.services.visual_cloud import (
             build_visual_clouds,
+            build_commercial_dollhouse_cloud,
             write_visual_ply,
             get_metric_vggt_cloud,
             build_poisson_mesh_from_cloud,
+            complete_amodal_walls_and_floor,
+            inpaint_small_structural_holes,
             layout_xy_polygon,
         )
 
         try:
+            if isinstance(mesh, o3d.geometry.TriangleMesh) and len(mesh.triangles) > 0:
+                mesh = _prune_disconnected_mesh_islands(
+                    mesh,
+                    trajectory=self._last_trajectory,
+                    gravity=gravity if gravity is not None else self._last_gravity,
+                    layout=layout if isinstance(layout, dict) else None,
+                )
             xy_poly = layout_xy_polygon(layout) if isinstance(layout, dict) else np.zeros((0, 2))
             skip_vggt = (
                 isinstance(layout, dict)
@@ -380,7 +2969,9 @@ class ReconstructionService:
                     vggt_prior = None
 
             if vggt_prior is not None and hasattr(vggt_prior, "points") and len(vggt_prior.points) >= 50:
-                if isinstance(mesh, o3d.geometry.PointCloud):
+                if mesh is None:
+                    ref_pts = None
+                elif isinstance(mesh, o3d.geometry.PointCloud):
                     ref_pts = np.asarray(mesh.points) if len(mesh.points) else None
                 else:
                     ref_pts = np.asarray(mesh.vertices) if len(mesh.vertices) else None
@@ -388,15 +2979,43 @@ class ReconstructionService:
                     vggt_prior, layout, gravity, reference_points=ref_pts
                 )
                 if len(pcd_room.points) > 0:
-                    visual, dollhouse = build_visual_clouds(
-                        mesh, layout, gravity, number_of_points=number_of_points, vggt_prior=vggt_prior
+                    base_visual, _ = build_visual_clouds(
+                        mesh,
+                        layout,
+                        gravity,
+                        number_of_points=number_of_points,
+                        vggt_prior=vggt_prior,
+                        precomputed_vggt_room=pcd_room,
+                        build_dollhouse=False,
+                        inpaint_holes=False,
                     )
-                    canonical_cloud = visual if len(visual.points) >= 100 else pcd_room
+                    canonical_cloud = base_visual if len(base_visual.points) >= 100 else pcd_room
+                    canonical_shell = inpaint_small_structural_holes(
+                        complete_amodal_walls_and_floor(
+                            canonical_cloud,
+                            layout,
+                            remove_interior_clutter=False,
+                            synthesize_unobserved_360=False,
+                        ),
+                        layout=layout,
+                    )
+                    visual = inpaint_small_structural_holes(
+                        complete_amodal_walls_and_floor(
+                            canonical_cloud,
+                            layout,
+                            remove_interior_clutter=False,
+                            synthesize_unobserved_360=True,
+                        ),
+                        layout=layout,
+                    )
+                    dollhouse = build_commercial_dollhouse_cloud(
+                        visual, layout
+                    )
                     # 1. Export dense point clouds (keep TSDF reconstructed.ply intact)
                     write_visual_ply(canonical_cloud, session_dir, "reconstructed_vggt_dense.ply")
+                    write_visual_ply(canonical_shell, session_dir, "reconstructed_canonical.ply")
                     write_visual_ply(visual, session_dir, "reconstructed_visual.ply")
                     write_visual_ply(dollhouse, session_dir, "reconstructed_dollhouse.ply")
-                    write_visual_ply(canonical_cloud, session_dir, "reconstructed_canonical.ply")
 
                     # 2. Build Poisson surface reconstruction mesh (saved as reconstructed_poisson.glb, keep TSDF reconstructed.glb intact)
                     poisson_mesh = build_poisson_mesh_from_cloud(canonical_cloud, layout=layout, depth=8)
@@ -419,12 +3038,48 @@ class ReconstructionService:
                         )
                     return
 
-            visual, dollhouse = build_visual_clouds(
-                mesh, layout, gravity, number_of_points=number_of_points
+            base_visual, _ = build_visual_clouds(
+                mesh,
+                layout,
+                gravity,
+                number_of_points=number_of_points,
+                build_dollhouse=False,
+                inpaint_holes=False,
             )
-            write_visual_ply(visual, session_dir, "reconstructed_visual.ply")
-            write_visual_ply(dollhouse, session_dir, "reconstructed_dollhouse.ply")
-            write_visual_ply(visual, session_dir, "reconstructed_canonical.ply")
+
+            _amodal_cache: dict = {}
+
+            def _build_cloud_variant(remove_clutter: bool, synth_360: bool):
+                return inpaint_small_structural_holes(
+                    complete_amodal_walls_and_floor(
+                        base_visual,
+                        layout,
+                        remove_interior_clutter=remove_clutter,
+                        synthesize_unobserved_360=synth_360,
+                        _normals_already_oriented=True,
+                        _shared_cache=_amodal_cache,
+                    ),
+                    layout=layout,
+                    _normals_already_oriented=True,
+                )
+
+            with ThreadPoolExecutor(max_workers=3) as _ply_pool:
+                canonical_shell = _build_cloud_variant(False, False)
+                _w_futs = [
+                    _ply_pool.submit(write_visual_ply, canonical_shell, session_dir, "reconstructed_canonical.ply"),
+                ]
+                visual = _build_cloud_variant(False, True)
+                _w_futs.append(
+                    _ply_pool.submit(write_visual_ply, visual, session_dir, "reconstructed_visual.ply"),
+                )
+                dollhouse = build_commercial_dollhouse_cloud(
+                    visual, layout
+                )
+                _w_futs.append(
+                    _ply_pool.submit(write_visual_ply, dollhouse, session_dir, "reconstructed_dollhouse.ply")
+                )
+                for _wf in _w_futs:
+                    _wf.result()
             ply_final = os.path.join(session_dir, "reconstructed.ply")
             if not os.path.isfile(ply_final):
                 write_visual_ply(visual, session_dir, "reconstructed.ply")

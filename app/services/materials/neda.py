@@ -298,7 +298,7 @@ def estimate_neda(
     Tries vertical and horizontal orientations; selects candidate with lower
     total_length_m (tie-breaker: fewer pieces, then "vertical").
     """
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     pts = np.asarray(raw_pts, dtype=float)
 
     if len(pts) < 3:
@@ -600,9 +600,10 @@ def render_neda(
     output_path: str | Path,
     *,
     chart_only: bool = False,
+    extra_outputs: list[str | Path] | None = None,
 ) -> None:
     """Render Neda layout diagram to PNG or PDF (full sheet or chart-only)."""
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     corners_mm = np.asarray(raw_pts, dtype=float)
 
     project_name = str(metrics_mm.get("project_name") or "UNTITLED")
@@ -633,7 +634,7 @@ def render_neda(
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     if chart_only:
-        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=150)
+        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=120)
         try:
             if len(corners_mm) >= 3:
                 _draw_floor_plan(
@@ -653,15 +654,25 @@ def render_neda(
             fig.savefig(
                 str(target_path),
                 bbox_inches="tight",
-                dpi=150,
+                dpi=120,
                 facecolor="white",
             )
+            if extra_outputs:
+                for extra_path in extra_outputs:
+                    ep = Path(extra_path)
+                    ep.parent.mkdir(parents=True, exist_ok=True)
+                    fig.savefig(
+                        str(ep),
+                        bbox_inches="tight",
+                        dpi=120,
+                        facecolor="white",
+                    )
         finally:
             plt.close(fig)
         return
 
     # Full technical sheet layout (Title, Plan, Info panel, Footer)
-    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=150)
+    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=120)
     try:
         gs = gridspec.GridSpec(
             3,
@@ -1111,8 +1122,18 @@ def render_neda(
         fig.savefig(
             str(target_path),
             bbox_inches="tight",
-            dpi=150,
+            dpi=120,
             facecolor=fig.get_facecolor(),
         )
+        if extra_outputs:
+            for extra_path in extra_outputs:
+                ep = Path(extra_path)
+                ep.parent.mkdir(parents=True, exist_ok=True)
+                fig.savefig(
+                    str(ep),
+                    bbox_inches="tight",
+                    dpi=120,
+                    facecolor=fig.get_facecolor(),
+                )
     finally:
         plt.close(fig)

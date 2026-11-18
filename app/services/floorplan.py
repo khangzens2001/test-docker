@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import json
 import math
 import os
@@ -621,7 +622,7 @@ def _write_svg(layout: dict, output_path: str) -> None:
     for t in texts:
         tx, ty = sx(t["x"]), sy(t["y"])
         rot = t["rot"]
-        label = t["s"]
+        label = html.escape(str(t["s"]))
         parts.append(
             f'    <text text-anchor="middle" dominant-baseline="middle" '
             f'font-family="sans-serif" font-size="{SVG_FONT_PX}" '

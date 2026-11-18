@@ -80,12 +80,9 @@ def select_anms_ssc(
     sorted_kps = keypoints[order]
     sorted_resp = responses[order]
 
-    # Compute ANMS suppression radius for each keypoint.
-    # Thresholds c * resp_i are evaluated as numpy scalars and stored in the response dtype, which is
-    # the dtype NumPy compared in before; the radii kernel keeps distances in the keypoint dtype.
-    thr = np.empty(n_pts, dtype=sorted_resp.dtype)
-    for i in range(n_pts):
-        thr[i] = c_robust * sorted_resp[i]
+    # Thresholds c * resp_i are evaluated in float64 and stored in the response dtype, matching
+    # the original scalar `c_robust * sorted_resp[i]` promotion and truncation semantics.
+    thr = (sorted_resp.astype(np.float64) * float(c_robust)).astype(sorted_resp.dtype)
     radii = np.asarray(_anms_radii(sorted_kps, sorted_resp, thr), dtype=np.float64)
     radii[0] = np.inf
 

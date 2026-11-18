@@ -45,6 +45,7 @@ class VisualFrontend:
         self._prev_pts: np.ndarray = np.empty((0, 1, 2), dtype=np.float32)
         self._frame_id: int = -1
         self._tracks: list[list[tuple]] = []
+        self._undistort_maps: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def process_frame(
         self, gray: np.ndarray, R_prev_curr: np.ndarray | None = None
@@ -71,7 +72,14 @@ class VisualFrontend:
 
         # Lens distortion correction if coefficients provided
         if self.dist_coeffs is not None:
-            gray_prep = cv2.undistort(gray_prep, self.K, self.dist_coeffs)
+            h_u, w_u = gray_prep.shape[:2]
+            maps = self._undistort_maps.get((w_u, h_u))
+            if maps is None:
+                maps = cv2.initUndistortRectifyMap(
+                    self.K, self.dist_coeffs, None, self.K, (w_u, h_u), cv2.CV_16SC2
+                )
+                self._undistort_maps[(w_u, h_u)] = maps
+            gray_prep = cv2.remap(gray_prep, maps[0], maps[1], cv2.INTER_LINEAR)
 
         h, w = gray_prep.shape[:2]
         result = {
@@ -214,13 +222,9 @@ class VisualFrontend:
 
         # Distance filter against existing tracked features (min distance 10 px)
         if len(existing_pts) > 0 and len(selected_pts) > 0:
-            dists = np.min(
-                np.linalg.norm(
-                    selected_pts[:, None, :] - existing_pts[None, :, :], axis=2
-                ),
-                axis=1,
-            )
-            selected_pts = selected_pts[dists > 10.0]
+            dxy = selected_pts[:, None, :] - existing_pts[None, :, :]
+            d2 = np.min(dxy[..., 0] * dxy[..., 0] + dxy[..., 1] * dxy[..., 1], axis=1)
+            selected_pts = selected_pts[d2 > 100.0]
 
         quota = max(0, self.max_features - len(existing_pts))
         return selected_pts[:quota]

@@ -1,11 +1,15 @@
 import json
+import logging
 import os
+import threading
 import warnings
 import cv2
 import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation, Slerp
+
+logger = logging.getLogger(__name__)
 
 def normalize_quaternions_vectorized(q: np.ndarray) -> np.ndarray:
     """Normalize quaternion(s) to unit length, keeping trajectory continuity.
@@ -103,7 +107,8 @@ def _rays_from_schema2(data: dict) -> list[list[float]] | None:
         n = np.linalg.norm(v)
         if n < 1e-12:
             raise ValueError("tof_rays_lidar contains a zero vector")
-        out.append((v / n).tolist())
+        denom = abs(float(v[2])) if abs(float(v[2])) > 1e-6 else float(n)
+        out.append((v / denom).tolist())
     return out
 
 
@@ -170,7 +175,7 @@ T_GL_CV = np.array(
 )
 
 
-VL53L8CX_VALID_STATUSES: tuple[int, ...] = (5, 6, 9)
+VL53L8CX_VALID_STATUSES: tuple[int, ...] = (5, 9)
 
 
 def _display_to_camera_sensor_rotation(rot_deg: int | float | str | None) -> np.ndarray:
@@ -417,34 +422,25 @@ def interpolate_vio_poses(vio_timestamps_ns: np.ndarray, translations: np.ndarra
     q_interp = normalize_quaternions_vectorized(q_interp)
     return x_interp, q_interp
 
-def project_lidar_rays() -> list[list[float]]:
-    """Compute 64 normalized unit ray direction vectors.
+def project_lidar_rays(pinhole: bool = False, fov_deg: float = 45.0) -> np.ndarray:
+    """Compute 64 ray direction vectors for the 8x8 VL53L8CX ToF sensor.
     
     Adheres strictly to OpenCV conventions (X-right, Y-down, Z-forward) and utilizes
-    physically accurate equiangular (spherical) spacing for the VL53L8CX ToF sensor.
-    All rays are normalized to unit length to correctly project raw radial ToF range distances.
+    physically accurate equiangular spacing for the VL53L8CX ToF sensor.
+    When pinhole=True, rays are normalized to the pinhole image plane r_z = 1.0
+    to match perpendicular Z-depth reported by the VL53L8CX sensor.
     """
-    fov_deg = 45.0
-    grid_size = 8
-    angular_step = np.radians(fov_deg / grid_size)  # 5.625 degrees
-    half_grid = (grid_size - 1) / 2.0  # 3.5
-    
-    rays = []
-    for r in range(grid_size):
-        # elevation: r=0 (top) -> -3.5 * step -> negative Y (up)
-        #            r=7 (bottom) -> +3.5 * step -> positive Y (down)
-        elevation = (r - half_grid) * angular_step
-        for c in range(grid_size):
-            # azimuth: c=0 (left) -> -3.5 * step -> negative X (left)
-            #          c=7 (right) -> +3.5 * step -> positive X (right)
-            azimuth = (c - half_grid) * angular_step
-            
-            # Compute spherical unit coordinates
-            x = np.cos(elevation) * np.sin(azimuth)
-            y = np.sin(elevation)
-            z = np.cos(elevation) * np.cos(azimuth)
-            rays.append([float(x), float(y), float(z)])
-    return rays
+    step_rad = np.deg2rad(fov_deg / 8.0)
+    cols = np.arange(8, dtype=np.float64)
+    rows = np.arange(8, dtype=np.float64)
+    rx = np.tan((cols - 3.5) * step_rad)
+    ry = np.tan((rows - 3.5) * step_rad)
+    CC, RR = np.meshgrid(rx, ry)
+    ZZ = np.ones_like(CC)
+    rays = np.stack([CC, RR, ZZ], axis=-1).reshape(-1, 3)
+    if pinhole:
+        return rays
+    return rays / np.linalg.norm(rays, axis=-1, keepdims=True)
 
 
 def load_session_extrinsics(session_dir: str) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -456,20 +452,20 @@ def load_session_extrinsics(session_dir: str) -> tuple[np.ndarray, np.ndarray, d
             data = json.load(f)
         rays = _rays_from_schema2(data)
         if rays is None:
-            rays = project_lidar_rays()
+            rays = project_lidar_rays(pinhole=True)
             ray_frame, source = "opencv_camera", "analytic_vl53l8cx"
         else:
             ray_frame, source = "lidar_optical", "tof_rays_lidar"
         meaning = "phone_imu_android_device_screen_to_arcore_sensor_image"
     elif os.path.isfile(calib):
         T_imu, T_lidar = load_extrinsics(calib)
-        rays = project_lidar_rays()
+        rays = project_lidar_rays(pinhole=True)
         ray_frame, source = "opencv_camera", "analytic_vl53l8cx"
         meaning = "calibration_json_T_imu_camera"
         data = {}
     else:
         T_imu, T_lidar = load_extrinsics(None)
-        rays = project_lidar_rays()
+        rays = project_lidar_rays(pinhole=True)
         ray_frame, source = "opencv_camera", "analytic_vl53l8cx"
         meaning = "default_T_imu_camera"
         data = {}
@@ -723,35 +719,73 @@ def compute_lidar_rgb_deskew_rotation(
         if dt_ns == 0.0 or dt_ns > float(max_dt_ns):
             return np.eye(3, dtype=np.float64)
 
-        if pose_df is not None and not pose_df.empty:
+        if isinstance(pose_df, pd.DataFrame) and not pose_df.empty:
             ts_col = (
                 "device_timestamp_ns"
                 if "device_timestamp_ns" in pose_df.columns
                 else ("timestamp" if "timestamp" in pose_df.columns else None)
             )
             if ts_col is not None and all(c in pose_df.columns for c in ("qx", "qy", "qz", "qw")):
-                ts = pd.to_numeric(pose_df[ts_col], errors="coerce").to_numpy(dtype=np.float64)
-                quats = (
-                    pose_df[["qx", "qy", "qz", "qw"]]
-                    .apply(pd.to_numeric, errors="coerce")
-                    .to_numpy(dtype=np.float64)
+                pose_key = (
+                    id(pose_df),
+                    len(pose_df),
+                    ts_col,
+                    tuple(pose_df.columns),
+                    _safe_cache_num(pose_df[ts_col].iloc[0]),
+                    _safe_cache_num(pose_df[ts_col].iloc[-1]),
+                    _safe_cache_num(pose_df["qx"].iloc[0]),
+                    _safe_cache_num(pose_df["qw"].iloc[-1]),
+                    _safe_cache_num(pose_df[ts_col].iloc[len(pose_df) // 2]),
                 )
-                valid = np.isfinite(ts) & np.all(np.isfinite(quats), axis=1)
-                if int(np.count_nonzero(valid)) >= 2:
-                    ts_v = ts[valid]
-                    dt_v = float(np.median(np.abs(np.diff(ts_v)))) if len(ts_v) >= 2 else 0.0
-                    if dt_v < 1e4 and float(np.median(np.abs(ts_v))) < 1e11 and max(abs(tl), abs(tr)) >= 1e8:
-                        ts_v = ts_v * 1e9
-                    q_v = quats[valid]
-                    order = np.argsort(ts_v)
-                    ts_v = ts_v[order]
-                    q_v = q_v[order]
-                    norms = np.linalg.norm(q_v, axis=1, keepdims=True)
-                    ok_n = norms.reshape(-1) > 1e-8
-                    if int(np.count_nonzero(ok_n)) >= 2:
-                        ts_v = ts_v[ok_n]
-                        q_v = q_v[ok_n] / norms[ok_n]
+                with _MULTIFRAME_CACHE_LOCK:
+                    pose_hit = pose_key in _DESKEW_POSE_CACHE
+                    cached_pose = _DESKEW_POSE_CACHE.get(pose_key)
+                if not pose_hit:
+                    ts = pd.to_numeric(pose_df[ts_col], errors="coerce").to_numpy(dtype=np.float64)
+                    quats = (
+                        pose_df[["qx", "qy", "qz", "qw"]]
+                        .apply(pd.to_numeric, errors="coerce")
+                        .to_numpy(dtype=np.float64)
+                    )
+                    valid = np.isfinite(ts) & np.all(np.isfinite(quats), axis=1)
+                    cached_pose = None
+                    if int(np.count_nonzero(valid)) >= 2:
+                        ts_v_raw = ts[valid]
+                        dt_v = float(np.median(np.abs(np.diff(ts_v_raw)))) if len(ts_v_raw) >= 2 else 0.0
+                        med_abs_ts = float(np.median(np.abs(ts_v_raw)))
+                        q_v = quats[valid]
+                        order = np.argsort(ts_v_raw)
+                        ts_v_raw = ts_v_raw[order]
+                        q_v = q_v[order]
+                        norms = np.linalg.norm(q_v, axis=1, keepdims=True)
+                        ok_n = norms.reshape(-1) > 1e-8
+                        if int(np.count_nonzero(ok_n)) >= 2:
+                            ts_v_raw = ts_v_raw[ok_n]
+                            q_v = q_v[ok_n] / norms[ok_n]
+                            cached_pose = (ts_v_raw, q_v, dt_v, med_abs_ts)
+                    with _MULTIFRAME_CACHE_LOCK:
+                        if len(_DESKEW_POSE_CACHE) >= 8:
+                            _DESKEW_POSE_CACHE.clear()
+                        _DESKEW_POSE_CACHE[pose_key] = cached_pose
 
+                if cached_pose is not None:
+                    ts_v_raw, q_v, dt_v, med_abs_ts = cached_pose
+                    ts_v = (
+                        ts_v_raw * 1e9
+                        if (dt_v < 1e4 and med_abs_ts < 1e11 and max(abs(tl), abs(tr)) >= 1e8)
+                        else ts_v_raw
+                    )
+
+                    t_min, t_max = min(tl, tr), max(tl, tr)
+                    pose_covers = (ts_v[0] - float(max_dt_ns) <= t_min) and (t_max <= ts_v[-1] + float(max_dt_ns))
+                    if pose_covers:
+                        for idx in (int(np.searchsorted(ts_v, t_min)), int(np.searchsorted(ts_v, t_max))):
+                            if 0 < idx < len(ts_v):
+                                if (ts_v[idx] - ts_v[idx - 1]) > float(max_dt_ns) * 2.0:
+                                    pose_covers = False
+                                    break
+
+                    if pose_covers:
                         def _interp_R_wd(t_query: float) -> np.ndarray:
                             if t_query <= ts_v[0]:
                                 return Rotation.from_quat(q_v[0]).as_matrix()
@@ -778,32 +812,82 @@ def compute_lidar_rgb_deskew_rotation(
                         R_wc_lidar = R_wd_lidar @ R_dc
                         return (R_wc_rgb.T @ R_wc_lidar).astype(np.float64)
 
-        if imu_df is not None and not imu_df.empty and all(c in imu_df.columns for c in ("gx", "gy", "gz")):
+        if isinstance(imu_df, pd.DataFrame) and not imu_df.empty and all(c in imu_df.columns for c in ("gx", "gy", "gz")):
             imu_ts_col = next(
                 (c for c in ("device_timestamp_ns", "timestamp_nanos", "timestamp") if c in imu_df.columns),
                 None,
             )
             if imu_ts_col is not None:
-                its = pd.to_numeric(imu_df[imu_ts_col], errors="coerce").to_numpy(dtype=np.float64)
-                gyr = imu_df[["gx", "gy", "gz"]].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
-                ok = np.isfinite(its) & np.all(np.isfinite(gyr), axis=1)
-                if int(np.count_nonzero(ok)) >= 1:
-                    its_v = its[ok]
-                    dt_imu = float(np.median(np.abs(np.diff(its_v)))) if len(its_v) >= 2 else 0.0
-                    if dt_imu < 1e4 and float(np.median(np.abs(its_v))) < 1e11 and max(abs(tl), abs(tr)) >= 1e8:
-                        its_v = its_v * 1e9
-                    gyr_v = gyr[ok]
-                    t_min, t_max = min(tl, tr), max(tl, tr)
-                    in_win = (its_v >= t_min - 10_000_000) & (its_v <= t_max + 10_000_000)
-                    w_body = np.mean(gyr_v[in_win], axis=0) if np.any(in_win) else gyr_v[int(np.argmin(np.abs(its_v - 0.5 * (tl + tr))))]
+                imu_key = (
+                    id(imu_df),
+                    len(imu_df),
+                    imu_ts_col,
+                    tuple(imu_df.columns),
+                    _safe_cache_num(imu_df[imu_ts_col].iloc[0]),
+                    _safe_cache_num(imu_df[imu_ts_col].iloc[-1]),
+                    _safe_cache_num(imu_df["gx"].iloc[0]),
+                    _safe_cache_num(imu_df["gz"].iloc[-1]),
+                )
+                with _MULTIFRAME_CACHE_LOCK:
+                    imu_hit = imu_key in _DESKEW_IMU_CACHE
+                    cached_imu = _DESKEW_IMU_CACHE.get(imu_key)
+                if not imu_hit:
+                    its = pd.to_numeric(imu_df[imu_ts_col], errors="coerce").to_numpy(dtype=np.float64)
+                    gyr = imu_df[["gx", "gy", "gz"]].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+                    ok = np.isfinite(its) & np.all(np.isfinite(gyr), axis=1)
+                    cached_imu = None
+                    if int(np.count_nonzero(ok)) >= 1:
+                        its_v_raw = its[ok]
+                        dt_imu = float(np.median(np.abs(np.diff(its_v_raw)))) if len(its_v_raw) >= 2 else 0.0
+                        med_abs_its = float(np.median(np.abs(its_v_raw)))
+                        gyr_v = gyr[ok]
+                        order_imu = np.argsort(its_v_raw)
+                        its_v_raw = its_v_raw[order_imu]
+                        gyr_v = gyr_v[order_imu]
+                        cached_imu = (its_v_raw, gyr_v, dt_imu, med_abs_its)
+                    with _MULTIFRAME_CACHE_LOCK:
+                        if len(_DESKEW_IMU_CACHE) >= 8:
+                            _DESKEW_IMU_CACHE.clear()
+                        _DESKEW_IMU_CACHE[imu_key] = cached_imu
+
+                if cached_imu is not None:
+                    its_v_raw, gyr_v, dt_imu, med_abs_its = cached_imu
+                    its_v = (
+                        its_v_raw * 1e9
+                        if (dt_imu < 1e4 and med_abs_its < 1e11 and max(abs(tl), abs(tr)) >= 1e8)
+                        else its_v_raw
+                    )
+
                     R_b2c = (
                         np.asarray(R_bc, dtype=np.float64).T
                         if R_bc is not None and np.asarray(R_bc).shape == (3, 3)
                         else np.eye(3, dtype=np.float64)
                     )
-                    w_cam = R_b2c @ w_body
-                    dt_s = (tl - tr) * 1e-9
-                    return Rotation.from_rotvec(w_cam * dt_s).as_matrix().astype(np.float64)
+
+                    t_min, t_max = min(tl, tr), max(tl, tr)
+                    dt_total_s = (tl - tr) * 1e-9
+
+                    in_nodes = its_v[(its_v > t_min) & (its_v < t_max)]
+                    nodes = np.unique(np.concatenate([[t_min], in_nodes, [t_max]]))
+
+                    if len(nodes) >= 2 and len(its_v) >= 2 and its_v[0] <= t_max and its_v[-1] >= t_min:
+                        gyr_nodes = np.column_stack([np.interp(nodes, its_v, gyr_v[:, d]) for d in range(3)])
+                        R_forward = np.eye(3, dtype=np.float64)
+                        for k in range(len(nodes) - 1):
+                            dt_step_s = (nodes[k + 1] - nodes[k]) * 1e-9
+                            w_mid = 0.5 * (gyr_nodes[k] + gyr_nodes[k + 1])
+                            w_cam = R_b2c @ w_mid
+                            R_step = Rotation.from_rotvec(w_cam * dt_step_s).as_matrix()
+                            R_forward = R_forward @ R_step
+                        if tl >= tr:
+                            return R_forward.astype(np.float64)
+                        else:
+                            return R_forward.T.astype(np.float64)
+                    else:
+                        in_win = (its_v >= t_min - 10_000_000) & (its_v <= t_max + 10_000_000)
+                        w_body = np.mean(gyr_v[in_win], axis=0) if np.any(in_win) else gyr_v[int(np.argmin(np.abs(its_v - 0.5 * (tl + tr))))]
+                        w_cam = R_b2c @ w_body
+                        return Rotation.from_rotvec(w_cam * dt_total_s).as_matrix().astype(np.float64)
 
         return np.eye(3, dtype=np.float64)
     except Exception:
@@ -930,30 +1014,29 @@ def project_lidar_frame_to_sparse_tof_with_status(
     cx, cy = float(Kin[0, 2]), float(Kin[1, 2])
     s_int = np.where(np.isfinite(s[:n]), np.rint(s[:n]).astype(np.int32), 0)
     valid = np.isfinite(d[:n]) & (d[:n] > 0.0) & np.isin(s_int, VL53L8CX_VALID_STATUSES)
-    if not np.any(valid):
-        return np.zeros((h, w), dtype=np.float32), np.zeros((h, w), dtype=np.int32)
-    pts = (d[:n, None] * r[:n]) @ R.T + t
     R_corr = _resolve_deskew_rotation(R_deskew=R_deskew, omega_cam=omega_cam, dt_s=dt_s)
-    if R_corr is not None:
-        pts = pts @ R_corr.T
-    z = pts[:, 2]
-    keep = valid & (z > TOF_Z_MIN_M) & (z < TOF_Z_MAX_M)
-    if not np.any(keep):
-        return np.zeros((h, w), dtype=np.float32), np.zeros((h, w), dtype=np.int32)
-    u = fx * pts[keep, 0] / z[keep] + cx
-    v = fy * pts[keep, 1] / z[keep] + cy
-    u_px = np.rint(u).astype(int)
-    v_px = np.rint(v).astype(int)
-    z_keep = z[keep]
-    s_keep = s_int[keep]
-    inb = (u_px >= 0) & (u_px < w) & (v_px >= 0) & (v_px < h)
     out = np.zeros((h, w), dtype=np.float32)
     out_status = np.zeros((h, w), dtype=np.int32)
-    for ui, vi, zi, si in zip(u_px[inb], v_px[inb], z_keep[inb], s_keep[inb]):
-        prev = out[vi, ui]
-        if prev == 0.0 or zi < prev:
-            out[vi, ui] = np.float32(zi)
-            out_status[vi, ui] = int(si)
+    keep = np.zeros(n, dtype=bool)
+    if np.any(valid):
+        pts = (d[:n, None] * r[:n]) @ R.T + t
+        if R_corr is not None:
+            pts = pts @ R_corr.T
+        z = pts[:, 2]
+        keep = valid & (z > TOF_Z_MIN_M) & (z < TOF_Z_MAX_M)
+        if np.any(keep):
+            u = fx * pts[keep, 0] / z[keep] + cx
+            v = fy * pts[keep, 1] / z[keep] + cy
+            u_px = np.rint(u).astype(int)
+            v_px = np.rint(v).astype(int)
+            z_keep = z[keep]
+            s_keep = s_int[keep]
+            inb = (u_px >= 0) & (u_px < w) & (v_px >= 0) & (v_px < h)
+            for ui, vi, zi, si in zip(u_px[inb], v_px[inb], z_keep[inb], s_keep[inb]):
+                prev = out[vi, ui]
+                if prev == 0.0 or zi < prev:
+                    out[vi, ui] = np.float32(zi)
+                    out_status[vi, ui] = int(si)
 
     # Project anomalous / dropout zones (status not in {5, 9} or masked distance) into out_status
     # using reference depth along their ray directions without modifying out (sparse_tof).
@@ -982,6 +1065,644 @@ def project_lidar_frame_to_sparse_tof_with_status(
 
 
 LIDAR_RGB_MATCH_NS = 50_000_000
+VL53L8CX_ACCUMULATED_STATUS = 15
+MULTIFRAME_LIDAR_WINDOW_NS = 2_500_000_000
+MULTIFRAME_LIDAR_MAX_BASELINE_M = 0.35
+MULTIFRAME_LIDAR_MAX_ANGLE_DEG = 35.0
+MULTIFRAME_LIDAR_MAX_PARALLAX_RATIO = 0.18
+MULTIFRAME_LIDAR_GRID_CELL_PX = 36
+MULTIFRAME_LIDAR_MIN_SPACING_PX = 28.0
+MULTIFRAME_MAX_POSE_GAP_NS = 500_000_000
+
+_MULTIFRAME_CACHE: dict[tuple, dict] = {}
+_DESKEW_POSE_CACHE: dict[tuple, tuple | None] = {}
+_DESKEW_IMU_CACHE: dict[tuple, tuple | None] = {}
+_LIDAR_SYNC_CACHE: dict[tuple, dict] = {}
+_MULTIFRAME_CACHE_LOCK = threading.Lock()
+
+
+def _safe_cache_num(val: object) -> float | str:
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else "nan"
+    except (ValueError, TypeError):
+        return "nan"
+
+
+def _get_multiframe_lidar_cache(
+    lidar_df: pd.DataFrame,
+    pose_df: pd.DataFrame,
+    flip_h: bool,
+    flip_v: bool,
+    rot_deg: int | float | str,
+    session_R_dc: np.ndarray | None,
+) -> dict | None:
+    """Build or retrieve cached 6-DoF interpolated poses and remapped zones for all LiDAR rows."""
+    r_dc_arr = (
+        np.asarray(session_R_dc, dtype=np.float64)
+        if session_R_dc is not None and np.asarray(session_R_dc).shape == (3, 3)
+        else np.eye(3, dtype=np.float64)
+    )
+    pose_ts_col = (
+        "device_timestamp_ns"
+        if "device_timestamp_ns" in pose_df.columns
+        else ("timestamp" if "timestamp" in pose_df.columns else None)
+    )
+    lidar_ts_col = (
+        "device_timestamp_ns"
+        if "device_timestamp_ns" in lidar_df.columns
+        else ("timestamp" if "timestamp" in lidar_df.columns else None)
+    )
+    if pose_ts_col is None or lidar_ts_col is None:
+        return None
+    req_pose_cols = ("x", "y", "z", "qx", "qy", "qz", "qw")
+    if not all(c in pose_df.columns for c in req_pose_cols):
+        return None
+    dist_cols = [f"distance_{i}" for i in range(64)]
+    if not all(c in lidar_df.columns for c in dist_cols):
+        return None
+
+    cache_key = (
+        id(lidar_df),
+        len(lidar_df),
+        _safe_cache_num(lidar_df[lidar_ts_col].iloc[0]) if len(lidar_df) > 0 else 0.0,
+        _safe_cache_num(lidar_df[lidar_ts_col].iloc[-1]) if len(lidar_df) > 0 else 0.0,
+        _safe_cache_num(lidar_df["distance_0"].iloc[0]) if len(lidar_df) > 0 else 0.0,
+        _safe_cache_num(lidar_df["distance_0"].iloc[-1]) if len(lidar_df) > 0 else 0.0,
+        id(pose_df),
+        len(pose_df),
+        _safe_cache_num(pose_df[pose_ts_col].iloc[0]) if len(pose_df) > 0 else 0.0,
+        _safe_cache_num(pose_df[pose_ts_col].iloc[-1]) if len(pose_df) > 0 else 0.0,
+        _safe_cache_num(pose_df["x"].iloc[-1]) if len(pose_df) > 0 else 0.0,
+        _safe_cache_num(pose_df["qw"].iloc[0]) if len(pose_df) > 0 else 0.0,
+        bool(flip_h),
+        bool(flip_v),
+        str(rot_deg),
+        r_dc_arr.tobytes(),
+    )
+    with _MULTIFRAME_CACHE_LOCK:
+        cached = _MULTIFRAME_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    p_ts = pd.to_numeric(pose_df[pose_ts_col], errors="coerce").to_numpy(dtype=np.float64)
+    p_pos = (
+        pose_df[["x", "y", "z"]]
+        .apply(pd.to_numeric, errors="coerce")
+        .to_numpy(dtype=np.float64)
+    )
+    p_quat = (
+        pose_df[["qx", "qy", "qz", "qw"]]
+        .apply(pd.to_numeric, errors="coerce")
+        .to_numpy(dtype=np.float64)
+    )
+    valid_p = np.isfinite(p_ts) & np.all(np.isfinite(p_pos), axis=1) & np.all(np.isfinite(p_quat), axis=1)
+    if int(np.count_nonzero(valid_p)) < 2:
+        return None
+
+    p_ts = p_ts[valid_p]
+    p_pos = p_pos[valid_p]
+    p_quat = p_quat[valid_p]
+    q_norms = np.linalg.norm(p_quat, axis=1, keepdims=True)
+    ok_q = q_norms.reshape(-1) > 1e-8
+    if int(np.count_nonzero(ok_q)) < 2:
+        return None
+    p_ts = p_ts[ok_q]
+    p_pos = p_pos[ok_q]
+    p_quat = p_quat[ok_q] / q_norms[ok_q]
+
+    l_ts_raw = pd.to_numeric(lidar_df[lidar_ts_col], errors="coerce").to_numpy(dtype=np.float64)
+    finite_l = np.isfinite(l_ts_raw) & (l_ts_raw > 0.0)
+    if not np.any(finite_l):
+        return None
+
+    # Normalize seconds to nanoseconds if needed
+    if float(np.median(np.abs(p_ts))) < 1e11 and float(np.median(np.abs(l_ts_raw[finite_l]))) >= 1e11:
+        p_ts = p_ts * 1e9
+    elif float(np.median(np.abs(l_ts_raw[finite_l]))) < 1e11 and float(np.median(np.abs(p_ts))) >= 1e11:
+        l_ts_raw = l_ts_raw * 1e9
+
+    order_p = np.argsort(p_ts)
+    p_ts = p_ts[order_p]
+    p_pos = p_pos[order_p]
+    p_quat = p_quat[order_p]
+    if not np.all(np.diff(p_ts) > 0):
+        p_ts, uniq_idx = np.unique(p_ts, return_index=True)
+        p_pos = p_pos[uniq_idx]
+        p_quat = p_quat[uniq_idx]
+        if len(p_ts) < 2:
+            return None
+
+    p_seg = np.concatenate([[0], np.cumsum(np.diff(p_ts) > float(MULTIFRAME_MAX_POSE_GAP_NS))]).astype(np.int32)
+    p_quat = normalize_quaternions_vectorized(p_quat)
+    t0 = float(p_ts[0])
+    slerp = Slerp(p_ts - t0, Rotation.from_quat(p_quat))
+
+    in_range = np.flatnonzero(finite_l & (l_ts_raw >= p_ts[0]) & (l_ts_raw <= p_ts[-1]))
+    if len(in_range) == 0:
+        return None
+
+    l_ts_cand = l_ts_raw[in_range]
+    idx_hi = np.clip(np.searchsorted(p_ts, l_ts_cand), 1, len(p_ts) - 1)
+    idx_lo = idx_hi - 1
+    dt_bracket = p_ts[idx_hi] - p_ts[idx_lo]
+    dt_nearest = np.minimum( np.abs(l_ts_cand - p_ts[idx_lo]), np.abs( p_ts[idx_hi] - l_ts_cand ) )
+    valid_interp = (dt_bracket <= float(MULTIFRAME_MAX_POSE_GAP_NS)) | (dt_nearest <= 60_000_000.0)
+    if not np.any(valid_interp):
+        return None
+
+    in_range = in_range[valid_interp]
+    l_ts_v = l_ts_cand[valid_interp]
+    idx_lo_v = idx_lo[valid_interp]
+    idx_hi_v = idx_hi[valid_interp]
+    nearest_p_idx = np.where(
+        np.abs(l_ts_v - p_ts[idx_lo_v]) <= np.abs(p_ts[idx_hi_v] - l_ts_v),
+        idx_lo_v,
+        idx_hi_v,
+    )
+    l_seg_v = p_seg[nearest_p_idx]
+
+    l_pos_v = np.column_stack([np.interp(l_ts_v, p_ts, p_pos[:, j]) for j in range(3)])
+    l_rot_v = slerp(l_ts_v - t0).as_matrix()
+    if not np.allclose(r_dc_arr, np.eye(3)):
+        l_rot_v = np.einsum("nij,jk->nik", l_rot_v, r_dc_arr)
+
+    perm = remap_lidar_zones_to_camera_frame(
+        np.arange(64), flip_h=flip_h, flip_v=flip_v, rot_deg=rot_deg
+    ).astype(int)
+    d_mat = (
+        lidar_df.iloc[in_range][dist_cols]
+        .apply(pd.to_numeric, errors="coerce")
+        .to_numpy(dtype=np.float64)[:, perm]
+    )
+    stat_cols = [f"status_{i}" for i in range(64)]
+    has_status_cols = all(c in lidar_df.columns for c in stat_cols)
+    if has_status_cols:
+        s_raw = (
+            lidar_df.iloc[in_range][stat_cols]
+            .apply(pd.to_numeric, errors="coerce")
+            .to_numpy(dtype=np.float64)[:, perm]
+        )
+        s_mat = np.where(np.isfinite(s_raw), np.rint(s_raw).astype(np.int32), 0)
+    else:
+        s_mat = np.full(d_mat.shape, 5, dtype=np.int32)
+
+    result = {
+        "p_ts": p_ts,
+        "p_pos": p_pos,
+        "p_seg": p_seg,
+        "slerp": slerp,
+        "t0": t0,
+        "r_dc": r_dc_arr,
+        "l_ts": l_ts_v,
+        "l_pos": l_pos_v,
+        "l_rot": l_rot_v,
+        "l_seg": l_seg_v,
+        "d_mat": d_mat,
+        "s_mat": s_mat,
+        "has_status_cols": has_status_cols,
+    }
+    with _MULTIFRAME_CACHE_LOCK:
+        if len(_MULTIFRAME_CACHE) >= 8:
+            _MULTIFRAME_CACHE.clear()
+        _MULTIFRAME_CACHE[cache_key] = result
+    return result
+
+
+def accumulate_multiframe_lidar_to_sparse_tof(
+    lidar_df: pd.DataFrame | None,
+    rays: np.ndarray | None,
+    T_lidar_camera: np.ndarray | None,
+    K: np.ndarray | None,
+    height: int,
+    width: int,
+    *,
+    frame: int | None = None,
+    timestamp_ns: int | float | None = None,
+    pose_df: pd.DataFrame | None = None,
+    keyframe_pose: dict | None = None,
+    frame_index: dict[int, int] | None = None,
+    flip_h: bool = False,
+    flip_v: bool = False,
+    rot_deg: int | float | str = 0,
+    session_R_dc: np.ndarray | None = None,
+    window_ns: int = MULTIFRAME_LIDAR_WINDOW_NS,
+    max_baseline_m: float = MULTIFRAME_LIDAR_MAX_BASELINE_M,
+    max_angle_deg: float = MULTIFRAME_LIDAR_MAX_ANGLE_DEG,
+    max_parallax_ratio: float = MULTIFRAME_LIDAR_MAX_PARALLAX_RATIO,
+    grid_cell_px: int = MULTIFRAME_LIDAR_GRID_CELL_PX,
+    min_spacing_px: float = MULTIFRAME_LIDAR_MIN_SPACING_PX,
+    accumulated_status_code: int = VL53L8CX_ACCUMULATED_STATUS,
+    imu_df: pd.DataFrame | None = None,
+    R_bc: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Accumulate multiple nearby LiDAR packets across top, bottom, left, right, and center
+    viewing angles onto a target RGB keyframe using full 6-DoF SE(3) reprojection, parallax
+    and front-surface occlusion filtering, and anchor-preserving stratified grid sampling."""
+    try:
+        h = int(height)
+        w = int(width)
+        if h <= 0 or w <= 0:
+            return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=np.int32)
+    except (ValueError, TypeError):
+        return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=np.int32)
+
+    sparse_tof = np.zeros((h, w), dtype=np.float32)
+    sparse_status: np.ndarray | None = None
+
+    if (
+        lidar_df is None
+        or not isinstance(lidar_df, pd.DataFrame)
+        or lidar_df.empty
+        or rays is None
+        or T_lidar_camera is None
+        or K is None
+    ):
+        return sparse_tof, sparse_status
+
+    try:
+        r_arr = np.asarray(rays, dtype=np.float64).reshape(-1, 3)
+        T_lc = np.asarray(T_lidar_camera, dtype=np.float64)
+        Kin = np.asarray(K, dtype=np.float64)
+        if T_lc.shape != (4, 4) or Kin.shape != (3, 3) or r_arr.shape[0] < 64 or r_arr.shape[1] != 3:
+            return sparse_tof, sparse_status
+    except (ValueError, TypeError):
+        return sparse_tof, sparse_status
+
+    sync_cache = _get_lidar_sync_cache(lidar_df)
+    has_dist_cols = bool(sync_cache["has_dist_cols"]) if sync_cache is not None else False
+    has_status_cols = bool(sync_cache["has_stat_cols"]) if sync_cache is not None else False
+
+    # Step 1: Project synchronous LiDAR packet (zero-parallax anchor in central FoV)
+    row_pos = _lookup_lidar_row_pos(
+        lidar_df,
+        frame,
+        timestamp_ns,
+        frame_index=frame_index,
+        sync_cache=sync_cache,
+    )
+    if row_pos is None and frame_index is not None and len(frame_index) > 0:
+        return sparse_tof, sparse_status
+    if (
+        row_pos is not None
+        and has_dist_cols
+        and sync_cache is not None
+        and sync_cache["dist_mat"] is not None
+    ):
+        dists = sync_cache["dist_mat"][row_pos]
+        dev_ts_arr = sync_cache["dev_ts_arr"]
+        row_dev_ts = float(dev_ts_arr[row_pos]) if dev_ts_arr is not None else None
+        if row_dev_ts is not None and not np.isfinite(row_dev_ts):
+            row_dev_ts = None
+        R_deskew = compute_lidar_rgb_deskew_rotation(
+            row_dev_ts,
+            timestamp_ns,
+            pose_df=pose_df,
+            session_R_dc=session_R_dc,
+            imu_df=imu_df,
+            R_bc=R_bc,
+        )
+        if has_status_cols and sync_cache["stat_mat"] is not None:
+            stats = sync_cache["stat_mat"][row_pos]
+            sparse_tof, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
+                dists,
+                stats,
+                r_arr,
+                T_lc,
+                Kin,
+                h,
+                w,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                rot_deg=rot_deg,
+                R_deskew=R_deskew,
+            )
+        else:
+            sparse_tof = project_lidar_frame_to_sparse_tof(
+                dists,
+                r_arr,
+                T_lc,
+                Kin,
+                h,
+                w,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                rot_deg=rot_deg,
+                R_deskew=R_deskew,
+            )
+
+    # Step 2: Accumulate nearby multi-angle LiDAR packets (top, bottom, left, right, center)
+    if pose_df is None or not isinstance(pose_df, pd.DataFrame) or pose_df.empty or int(window_ns) <= 0:
+        return sparse_tof, sparse_status
+
+    try:
+        cache = _get_multiframe_lidar_cache(
+            lidar_df=lidar_df,
+            pose_df=pose_df,
+            flip_h=flip_h,
+            flip_v=flip_v,
+            rot_deg=rot_deg,
+            session_R_dc=session_R_dc,
+        )
+        if cache is None:
+            return sparse_tof, sparse_status
+
+        t_rgb = None
+        if timestamp_ns is not None and np.isfinite(float(timestamp_ns)):
+            t_rgb = float(timestamp_ns)
+        elif keyframe_pose is not None and keyframe_pose.get("device_timestamp_ns") is not None:
+            t_rgb = float(keyframe_pose["device_timestamp_ns"])
+        elif frame is not None and "frame" in pose_df.columns:
+            fr_s = pd.to_numeric(pose_df["frame"], errors="coerce").to_numpy(dtype=np.float64)
+            hit_f = np.flatnonzero(np.isfinite(fr_s) & (np.rint(fr_s).astype(int) == int(frame)))
+            if len(hit_f) > 0:
+                ts_col = "device_timestamp_ns" if "device_timestamp_ns" in pose_df.columns else "timestamp"
+                t_rgb = float(pd.to_numeric(pose_df[ts_col].iloc[hit_f[0]], errors="coerce"))
+        if t_rgb is None or not np.isfinite(t_rgb):
+            return sparse_tof, sparse_status
+
+        p_ts = cache["p_ts"]
+        p_seg = cache["p_seg"]
+        if t_rgb < 1e11 and float(np.median(np.abs(p_ts))) >= 1e11:
+            t_rgb *= 1e9
+
+        nearest_kf_p_idx = int(np.argmin(np.abs(p_ts - t_rgb)))
+        if abs(float(p_ts[nearest_kf_p_idx]) - t_rgb) > float(MULTIFRAME_MAX_POSE_GAP_NS):
+            return sparse_tof, sparse_status
+        kf_seg = int(p_seg[nearest_kf_p_idx])
+
+        r_dc_arr = cache["r_dc"]
+        if (
+            keyframe_pose is not None
+            and all(k_c in keyframe_pose for k_c in ("x", "y", "z", "qx", "qy", "qz", "qw"))
+        ):
+            p_kf = np.array(
+                [float(keyframe_pose["x"]), float(keyframe_pose["y"]), float(keyframe_pose["z"])],
+                dtype=np.float64,
+            )
+            q_kf = normalize_quaternion(
+                np.array(
+                    [
+                        float(keyframe_pose["qx"]),
+                        float(keyframe_pose["qy"]),
+                        float(keyframe_pose["qz"]),
+                        float(keyframe_pose["qw"]),
+                    ],
+                    dtype=np.float64,
+                )
+            )
+            R_kf = Rotation.from_quat(q_kf).as_matrix() @ r_dc_arr
+        else:
+            if t_rgb < p_ts[0] or t_rgb > p_ts[-1]:
+                return sparse_tof, sparse_status
+            p_kf = np.array([float(np.interp(t_rgb, p_ts, cache["p_pos"][:, j])) for j in range(3)], dtype=np.float64)
+            R_kf = cache["slerp"]([t_rgb - cache["t0"]])[0].as_matrix() @ r_dc_arr
+
+        l_ts = cache["l_ts"]
+        l_pos = cache["l_pos"]
+        l_rot = cache["l_rot"]
+        l_seg = cache["l_seg"]
+        d_mat = cache["d_mat"]
+        s_mat = cache["s_mat"]
+
+        ys_sync, xs_sync = np.where(sparse_tof > 0.0)
+        had_sync_points = len(ys_sync) > 0
+        sync_row_ts = None
+        if (
+            had_sync_points
+            and row_pos is not None
+            and sync_cache is not None
+            and sync_cache["dev_ts_arr"] is not None
+        ):
+            cand_sync_ts = float(sync_cache["dev_ts_arr"][row_pos])
+            if np.isfinite(cand_sync_ts):
+                sync_row_ts = cand_sync_ts
+                if sync_row_ts < 1e11 and float(np.median(np.abs(p_ts))) >= 1e11:
+                    sync_row_ts *= 1e9
+
+        dt_ns_arr = np.abs(l_ts - t_rgb)
+        dp_vec = l_pos - p_kf[None, :]
+        dp_norm = np.linalg.norm(dp_vec, axis=1)
+        not_sync = (np.abs(l_ts - sync_row_ts) > 1.0) if sync_row_ts is not None else np.ones(len(l_ts), dtype=bool)
+        cand_mask = (
+            (dt_ns_arr <= float(window_ns))
+            & not_sync
+            & (l_seg == kf_seg)
+            & (dp_norm <= float(max_baseline_m))
+        )
+        cands = np.flatnonzero(cand_mask)
+        if len(cands) == 0:
+            return sparse_tof, sparse_status
+
+        # Classify candidate packets into directional viewing sectors (center, top, bottom, left, right)
+        # and interleave by proximity score so all four peripheral directions are balanced
+        sector_lists: dict[str, list[tuple[float, int, np.ndarray, np.ndarray, float, float]]] = {
+            "top": [],
+            "bottom": [],
+            "left": [],
+            "right": [],
+            "center": [],
+        }
+        cos_max_angle = float(np.cos(np.radians(float(max_angle_deg))))
+        sin_center_cone = float(np.sin(np.radians(4.0)))
+
+        if len(cands) > 0:
+            cands_idx = np.asarray(cands, dtype=np.intp)
+            R_rel_all = R_kf.T @ l_rot[cands_idx]
+            traces = R_rel_all[:, 0, 0] + R_rel_all[:, 1, 1] + R_rel_all[:, 2, 2]
+            cos_angs = np.clip((traces - 1.0) * 0.5, -1.0, 1.0)
+            keep_mask = cos_angs >= cos_max_angle
+            if np.any(keep_mask):
+                c_kept = cands_idx[keep_mask]
+                R_kept = R_rel_all[keep_mask]
+                t_kept = dp_vec[c_kept] @ R_kf
+                dt_s_arr = dt_ns_arr[c_kept].astype(np.float64) * 1e-9
+                b_m_arr = dp_norm[c_kept].astype(np.float64)
+                scores_arr = dt_s_arr + 2.0 * b_m_arr
+                vx_arr = R_kept[:, 0, 2]
+                vy_arr = R_kept[:, 1, 2]
+                hypot_arr = np.hypot(vx_arr, vy_arr)
+                c_list = c_kept.tolist()
+                dt_list = dt_s_arr.tolist()
+                bm_list = b_m_arr.tolist()
+                sc_list = scores_arr.tolist()
+                vx_list = vx_arr.tolist()
+                vy_list = vy_arr.tolist()
+                hyp_list = hypot_arr.tolist()
+                for idx_k in range(len(c_list)):
+                    vx = vx_list[idx_k]
+                    vy = vy_list[idx_k]
+                    if hyp_list[idx_k] < sin_center_cone:
+                        sec = "center"
+                    elif abs(vy) >= abs(vx):
+                        sec = "top" if vy < 0.0 else "bottom"
+                    else:
+                        sec = "left" if vx < 0.0 else "right"
+                    sector_lists[sec].append(
+                        (
+                            sc_list[idx_k],
+                            c_list[idx_k],
+                            R_kept[idx_k],
+                            t_kept[idx_k],
+                            dt_list[idx_k],
+                            bm_list[idx_k],
+                        )
+                    )
+
+        for sec_items in sector_lists.values():
+            sec_items.sort(key=lambda item: item[0])
+
+        ordered_cands: list[tuple[float, int, np.ndarray, np.ndarray, float, float]] = []
+        max_sec_len = max((len(v) for v in sector_lists.values()), default=0)
+        for round_i in range(max_sec_len):
+            for sec_name in ("top", "bottom", "left", "right", "center"):
+                if round_i < len(sector_lists[sec_name]):
+                    ordered_cands.append(sector_lists[sec_name][round_i])
+
+        if not ordered_cands:
+            return sparse_tof, sparse_status
+
+        R_cl = T_lc[:3, :3]
+        t_cl = T_lc[:3, 3]
+        fx, fy = float(Kin[0, 0]), float(Kin[1, 1])
+        cx, cy = float(Kin[0, 2]), float(Kin[1, 2])
+        r64 = r_arr[:64]
+
+        existing_pts = (
+            np.column_stack([xs_sync, ys_sync]).astype(np.float64)
+            if had_sync_points
+            else np.empty((0, 2), dtype=np.float64)
+        )
+        sync_zs = (
+            sparse_tof[ys_sync, xs_sync].astype(np.float64)
+            if had_sync_points
+            else np.empty(0, dtype=np.float64)
+        )
+        min_sp = float(max(1.0, min_spacing_px))
+        min_sp_sq = min_sp * min_sp
+        sync_consist_sq = float(max(min_sp + 24.0, 55.0)) ** 2
+        cell_px = max(8, int(grid_cell_px))
+        cell_buckets: dict[tuple[int, int], list[tuple[float, int, int, float]]] = {}
+
+        for score, ci, R_rel, t_rel, dt_s, b_m in ordered_cands:
+            d_c = d_mat[ci]
+            s_c = s_mat[ci]
+            valid_z = np.isfinite(d_c) & (d_c > 0.0) & (s_c == 5)
+            if not np.any(valid_z):
+                continue
+            pts_ci = (d_c[valid_z, None] * r64[valid_z]) @ R_cl.T + t_cl
+            pts_kf = pts_ci @ R_rel.T + t_rel
+            z_kf = pts_kf[:, 2]
+            ok_z = (
+                (z_kf > TOF_Z_MIN_M)
+                & (z_kf < TOF_Z_MAX_M)
+                & (b_m / np.maximum(z_kf, 0.10) <= float(max_parallax_ratio))
+            )
+            if not np.any(ok_z):
+                continue
+            pts_kf = pts_kf[ok_z]
+            z_kf = z_kf[ok_z]
+            u_px = np.rint(fx * pts_kf[:, 0] / z_kf + cx).astype(int)
+            v_px = np.rint(fy * pts_kf[:, 1] / z_kf + cy).astype(int)
+            inb = (u_px >= 0) & (u_px < w) & (v_px >= 0) & (v_px < h)
+            if not np.any(inb):
+                continue
+            u_sel = u_px[inb]
+            v_sel = v_px[inb]
+            z_sel = z_kf[inb]
+            if len(u_sel) > 0:
+                z_f = z_sel.astype(np.float64, copy=False)
+                if had_sync_points and existing_pts.shape[0] > 0:
+                    u_f = u_sel.astype(np.float64, copy=False)
+                    v_f = v_sel.astype(np.float64, copy=False)
+                    dx = existing_pts[:, 0:1] - u_f[None, :]
+                    dy = existing_pts[:, 1:2] - v_f[None, :]
+                    d2_all = dx * dx + dy * dy
+                    nn_idx = np.argmin(d2_all, axis=0)
+                    d2_min = d2_all[nn_idx, np.arange(u_f.shape[0])]
+                    keep_pt = d2_min >= min_sp_sq
+                    consist_mask = keep_pt & (d2_min <= sync_consist_sq)
+                    if np.any(consist_mask):
+                        z_nn = sync_zs[nn_idx[consist_mask]].astype(np.float64, copy=False)
+                        tol_z = np.maximum(0.08, 0.08 * z_nn)
+                        keep_pt[consist_mask] = np.abs(z_f[consist_mask] - z_nn) <= tol_z
+                    if np.any(keep_pt):
+                        u_sel = u_sel[keep_pt]
+                        v_sel = v_sel[keep_pt]
+                        z_f = z_f[keep_pt]
+                    else:
+                        u_sel = u_sel[:0]
+                if len(u_sel) > 0:
+                    sc_f = float(score)
+                    u_i_list = u_sel.astype(np.int64, copy=False).tolist()
+                    v_i_list = v_sel.astype(np.int64, copy=False).tolist()
+                    z_f_list = z_f.tolist()
+                    for ui, vi, zi in zip(u_i_list, v_i_list, z_f_list):
+                        key = (vi // cell_px, ui // cell_px)
+                        bucket = cell_buckets.get(key)
+                        if bucket is None:
+                            cell_buckets[key] = [(zi, ui, vi, sc_f)]
+                        else:
+                            bucket.append((zi, ui, vi, sc_f))
+
+        if not cell_buckets:
+            return sparse_tof, sparse_status
+
+        if sparse_status is None:
+            sparse_status = np.zeros((h, w), dtype=np.int32)
+            if had_sync_points:
+                sparse_status[ys_sync, xs_sync] = 5
+
+        accepted_list: list[tuple[float, float]] = [
+            (float(x_p), float(y_p)) for x_p, y_p in existing_pts
+        ]
+        fill_status = int(accumulated_status_code)
+
+        # Prioritize peripheral cells (top, bottom, left, right) and earliest/closest measurements
+        sorted_cells = sorted(
+            cell_buckets.items(),
+            key=lambda kv: min(item[3] for item in kv[1]),
+        )
+        n_acc = len(accepted_list)
+        max_acc = n_acc + len(sorted_cells)
+        acc_x = np.empty(max_acc, dtype=np.float64)
+        acc_y = np.empty(max_acc, dtype=np.float64)
+        if n_acc > 0:
+            acc_init = np.asarray(accepted_list, dtype=np.float64)
+            acc_x[:n_acc] = acc_init[:, 0]
+            acc_y[:n_acc] = acc_init[:, 1]
+
+        for _, items in sorted_cells:
+            if len(items) == 1:
+                z_med, ui, vi, _ = items[0]
+            else:
+                z_min = min(item[0] for item in items)
+                tol_occ = 0.06 if 0.05 * z_min < 0.06 else 0.05 * z_min
+                front_items = [item for item in items if abs(item[0] - z_min) <= tol_occ]
+                best_item = min(front_items, key=lambda item: item[3])
+                front_zs = sorted(item[0] for item in front_items)
+                nf = len(front_zs)
+                mid = nf >> 1
+                z_med = front_zs[mid] if (nf & 1) else 0.5 * (front_zs[mid - 1] + front_zs[mid])
+                ui, vi = best_item[1], best_item[2]
+            if sparse_tof[vi, ui] != 0.0:
+                continue
+            if n_acc > 0:
+                dx = acc_x[:n_acc] - float(ui)
+                dy = acc_y[:n_acc] - float(vi)
+                if float(np.min(dx * dx + dy * dy)) < min_sp_sq:
+                    continue
+            sparse_tof[vi, ui] = np.float32(z_med)
+            if sparse_status is not None:
+                sparse_status[vi, ui] = fill_status
+            acc_x[n_acc] = float(ui)
+            acc_y[n_acc] = float(vi)
+            n_acc += 1
+            accepted_list.append((float(ui), float(vi)))
+    except Exception:
+        return sparse_tof, sparse_status
+
+    return sparse_tof, sparse_status
 
 
 def rematch_lidar_rgb_frames(
@@ -993,7 +1714,10 @@ def rematch_lidar_rgb_frames(
     """Re-match LiDAR rows to RGB frames (frame >= 0) using shifted device_timestamp_ns."""
     if lidar_df is None or not isinstance(lidar_df, pd.DataFrame) or lidar_df.empty:
         return lidar_df
-    if "device_timestamp_ns" not in lidar_df.columns:
+    lid_ts_col = "device_timestamp_ns" if "device_timestamp_ns" in lidar_df.columns else (
+        "timestamp" if "timestamp" in lidar_df.columns else None
+    )
+    if lid_ts_col is None:
         return lidar_df
 
     rgb_frames_list: list[int] = []
@@ -1068,7 +1792,7 @@ def rematch_lidar_rgb_frames(
                 pass
 
     out = lidar_df.copy()
-    lts = pd.to_numeric(out["device_timestamp_ns"], errors="coerce").to_numpy(dtype=np.float64)
+    lts = pd.to_numeric(out[lid_ts_col], errors="coerce").to_numpy(dtype=np.float64)
     finite_lts = lts[np.isfinite(lts) & (lts > 0.0)]
     if len(finite_lts) > 0 and len(rgb_ts_arr) > 0:
         if float(np.median(rgb_ts_arr)) < 1e11 and float(np.median(finite_lts)) >= 1e11:
@@ -1108,41 +1832,143 @@ def should_skip_tof_keyframe(has_lidar: bool, sparse_tof: np.ndarray) -> bool:
     return not bool(np.any(np.asarray(sparse_tof) > 0.0))
 
 
-def lookup_lidar_row(
+def _get_lidar_sync_cache(lidar_df: pd.DataFrame) -> dict | None:
+    if lidar_df is None or not isinstance(lidar_df, pd.DataFrame) or lidar_df.empty:
+        return None
+    ts_k = "device_timestamp_ns" if "device_timestamp_ns" in lidar_df.columns else None
+    cache_key = (
+        id(lidar_df),
+        len(lidar_df),
+        tuple(lidar_df.columns),
+        _safe_cache_num(lidar_df[ts_k].iloc[0]) if ts_k else "none",
+        _safe_cache_num(lidar_df[ts_k].iloc[-1]) if ts_k else "none",
+        _safe_cache_num(lidar_df["matched_frame"].iloc[0]) if "matched_frame" in lidar_df.columns else "none",
+        _safe_cache_num(lidar_df["distance_0"].iloc[0]) if "distance_0" in lidar_df.columns else "none",
+        _safe_cache_num(lidar_df["distance_63"].iloc[-1]) if "distance_63" in lidar_df.columns else "none",
+    )
+    with _MULTIFRAME_CACHE_LOCK:
+        cached = _LIDAR_SYNC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    has_ts_col = ts_k is not None
+    if has_ts_col:
+        dev_ts_arr = np.ascontiguousarray(
+            pd.to_numeric(lidar_df["device_timestamp_ns"], errors="coerce").to_numpy(dtype=np.float64)
+        )
+        finite = np.isfinite(dev_ts_arr) & (dev_ts_arr >= 0.0)
+        if np.any(finite):
+            has_finite_ts = bool(np.any(dev_ts_arr[finite] > 0.0))
+            order = np.argsort(dev_ts_arr[finite])
+            sorted_ts = np.ascontiguousarray(dev_ts_arr[finite][order])
+            sorted_pos = np.ascontiguousarray(np.flatnonzero(finite)[order])
+        else:
+            has_finite_ts = False
+            sorted_ts = np.zeros(0, dtype=np.float64)
+            sorted_pos = np.zeros(0, dtype=np.intp)
+    else:
+        dev_ts_arr = None
+        has_finite_ts = False
+        sorted_ts = np.zeros(0, dtype=np.float64)
+        sorted_pos = np.zeros(0, dtype=np.intp)
+
+    col_set = set(lidar_df.columns)
+    dist_cols = [f"distance_{i}" for i in range(64)]
+    stat_cols = [f"status_{i}" for i in range(64)]
+    has_dist_cols = all(c in col_set for c in dist_cols)
+    has_stat_cols = all(c in col_set for c in stat_cols)
+
+    dist_mat = None
+    if has_dist_cols:
+        try:
+            dist_mat = np.ascontiguousarray(lidar_df[dist_cols].to_numpy(dtype=np.float64))
+        except (TypeError, ValueError):
+            dist_mat = np.ascontiguousarray(
+                lidar_df[dist_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+            )
+
+    stat_mat = None
+    if has_stat_cols:
+        try:
+            stat_mat = np.ascontiguousarray(lidar_df[stat_cols].to_numpy(dtype=np.float64))
+        except (TypeError, ValueError):
+            stat_mat = np.ascontiguousarray(
+                lidar_df[stat_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+            )
+
+    if "matched_frame" in col_set:
+        mf_raw = pd.to_numeric(lidar_df["matched_frame"], errors="coerce").to_numpy(dtype=np.float64)
+        mf_ok = np.isfinite(mf_raw) & (mf_raw >= 0.0)
+        mf_arr = np.full(len(lidar_df), -1, dtype=np.int64)
+        if np.any(mf_ok):
+            mf_arr[mf_ok] = np.rint(mf_raw[mf_ok]).astype(np.int64)
+    else:
+        mf_arr = None
+
+    if "match_delta_nanos" in col_set:
+        md_arr = np.ascontiguousarray(
+            np.abs(pd.to_numeric(lidar_df["match_delta_nanos"], errors="coerce").to_numpy(dtype=np.float64))
+        )
+    else:
+        md_arr = None
+
+    result = {
+        "has_ts_col": has_ts_col,
+        "has_finite_ts": has_finite_ts,
+        "sorted_ts": sorted_ts,
+        "sorted_pos": sorted_pos,
+        "dev_ts_arr": dev_ts_arr,
+        "has_dist_cols": has_dist_cols,
+        "dist_mat": dist_mat,
+        "has_stat_cols": has_stat_cols,
+        "stat_mat": stat_mat,
+        "mf_arr": mf_arr,
+        "md_arr": md_arr,
+    }
+    with _MULTIFRAME_CACHE_LOCK:
+        if len(_LIDAR_SYNC_CACHE) >= 8:
+            _LIDAR_SYNC_CACHE.clear()
+        _LIDAR_SYNC_CACHE[cache_key] = result
+    return result
+
+
+def _lookup_lidar_row_pos(
     lidar_df: pd.DataFrame | None,
     frame: int | None,
     timestamp_ns: int | None,
     frame_index: dict[int, int] | None = None,
     match_ns: int = LIDAR_RGB_MATCH_NS,
-) -> pd.Series | None:
+    sync_cache: dict | None = None,
+) -> int | None:
     if lidar_df is None or not isinstance(lidar_df, pd.DataFrame) or lidar_df.empty:
         return None
-    has_finite_ts = False
-    if timestamp_ns is not None and "device_timestamp_ns" in lidar_df.columns:
-        ts = pd.to_numeric(lidar_df["device_timestamp_ns"], errors="coerce").to_numpy(dtype=np.float64)
-        finite = np.isfinite(ts) & (ts >= 0.0)
-        if np.any(finite):
-            has_finite_ts = bool(np.any(ts[finite] > 0.0))
-            order = np.argsort(ts[finite])
-            sorted_ts = ts[finite][order]
-            sorted_pos = np.flatnonzero(finite)[order]
-            j = int(np.searchsorted(sorted_ts, float(timestamp_ns)))
-            candidates = []
-            if j < len(sorted_ts):
-                candidates.append(j)
-            if j > 0:
-                candidates.append(j - 1)
-            best = None
-            best_dt = None
-            for ci in candidates:
-                dt = abs(float(sorted_ts[ci]) - float(timestamp_ns))
-                if dt <= float(match_ns) and (best_dt is None or dt < best_dt):
-                    best_dt = dt
-                    best = int(sorted_pos[ci])
-            if best is not None:
-                return lidar_df.iloc[best]
-            if frame is None:
-                return None
+    if sync_cache is None:
+        sync_cache = _get_lidar_sync_cache(lidar_df)
+    if sync_cache is None:
+        return None
+
+    has_finite_ts = bool(sync_cache["has_finite_ts"])
+    sorted_ts = sync_cache["sorted_ts"]
+    if timestamp_ns is not None and sync_cache["has_ts_col"] and len(sorted_ts) > 0:
+        sorted_pos = sync_cache["sorted_pos"]
+        ts_q = float(timestamp_ns)
+        j = int(np.searchsorted(sorted_ts, ts_q))
+        candidates = []
+        if j < len(sorted_ts):
+            candidates.append(j)
+        if j > 0:
+            candidates.append(j - 1)
+        best = None
+        best_dt = None
+        for ci in candidates:
+            dt = abs(float(sorted_ts[ci]) - ts_q)
+            if dt <= float(match_ns) and (best_dt is None or dt < best_dt):
+                best_dt = dt
+                best = int(sorted_pos[ci])
+        if best is not None:
+            return best
+        if frame is None:
+            return None
 
     if has_finite_ts and timestamp_ns is not None:
         return None
@@ -1150,19 +1976,54 @@ def lookup_lidar_row(
     if frame is not None and int(frame) >= 0 and frame_index is not None:
         idx = frame_index.get(int(frame))
         if idx is not None:
-            return lidar_df.iloc[int(idx)]
-    if frame is not None and int(frame) >= 0 and "matched_frame" in lidar_df.columns:
-        mf = pd.to_numeric(lidar_df["matched_frame"], errors="coerce")
-        ok = np.isfinite(mf.to_numpy(dtype=np.float64)) & (mf.to_numpy(dtype=np.float64) >= 0.0)
-        keyed = mf[ok].round().astype(int)
-        hits = keyed[keyed == int(frame)].index
-        if len(hits):
-            sub = lidar_df.loc[hits]
-            if "match_delta_nanos" in sub.columns:
-                delta = pd.to_numeric(sub["match_delta_nanos"], errors="coerce").abs()
-                return sub.loc[delta.idxmin()]
-            return sub.iloc[0]
+            return int(idx)
+
+    mf_arr = sync_cache["mf_arr"]
+    if frame is not None and int(frame) >= 0 and mf_arr is not None:
+        hits = np.flatnonzero(mf_arr == int(frame))
+        if len(hits) > 0:
+            md_arr = sync_cache["md_arr"]
+            if md_arr is not None:
+                d_sub = md_arr[hits]
+                if np.any(np.isfinite(d_sub)):
+                    return int(hits[int(np.nanargmin(d_sub))])
+            return int(hits[0])
     return None
+
+
+def lookup_lidar_row(
+    lidar_df: pd.DataFrame | None,
+    frame: int | None,
+    timestamp_ns: int | None,
+    frame_index: dict[int, int] | None = None,
+    match_ns: int = LIDAR_RGB_MATCH_NS,
+) -> pd.Series | None:
+    pos = _lookup_lidar_row_pos(
+        lidar_df,
+        frame,
+        timestamp_ns,
+        frame_index=frame_index,
+        match_ns=match_ns,
+    )
+    return lidar_df.iloc[pos] if pos is not None else None
+
+
+_PROCESSED_LIDAR_CACHE: dict[tuple, dict] = {}
+_PROCESSED_LIDAR_CACHE_LOCK = threading.Lock()
+_MAX_PROCESSED_LIDAR_CACHE = 8
+
+
+def _copy_lidar_pack(pack: dict) -> dict:
+    return {
+        "df": pack["df"],
+        "T_lidar_camera": pack["T_lidar_camera"].copy() if pack["T_lidar_camera"] is not None else None,
+        "rays": pack["rays"].copy() if pack["rays"] is not None else None,
+        "frame_index": dict(pack["frame_index"]) if pack["frame_index"] is not None else None,
+        "flip_h": bool(pack["flip_h"]),
+        "flip_v": bool(pack["flip_v"]),
+        "camera_sensor_to_display_rotation_deg": int(pack["camera_sensor_to_display_rotation_deg"]),
+        "imu_df": pack["imu_df"],
+    }
 
 
 def load_processed_lidar_for_tof(session_dir: str) -> dict:
@@ -1174,11 +2035,29 @@ def load_processed_lidar_for_tof(session_dir: str) -> dict:
         "flip_h": False,
         "flip_v": False,
         "camera_sensor_to_display_rotation_deg": 90,
+        "imu_df": None,
     }
     csv_path = os.path.join(session_dir, "processed_lidar.csv")
     ext_path = os.path.join(session_dir, "processed_extrinsics.json")
     ray_path = os.path.join(session_dir, "processed_lidar_intrinsics.json")
     manifest_path = os.path.join(session_dir, "manifest.json")
+    imu_cands = ("processed_phone.csv", "phone_imu.csv", "imu.csv")
+    stat_paths = [csv_path, ext_path, ray_path, manifest_path] + [
+        os.path.join(session_dir, c) for c in imu_cands
+    ]
+    sigs = []
+    for sp in stat_paths:
+        try:
+            st = os.stat(sp)
+            sigs.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sigs.append(None)
+    cache_key = (os.path.abspath(session_dir), tuple(sigs))
+    with _PROCESSED_LIDAR_CACHE_LOCK:
+        cached = _PROCESSED_LIDAR_CACHE.pop(cache_key, None)
+        if cached is not None:
+            _PROCESSED_LIDAR_CACHE[cache_key] = cached
+            return _copy_lidar_pack(cached)
     try:
         if not (os.path.isfile(csv_path) and os.path.isfile(ext_path) and os.path.isfile(ray_path)):
             return empty
@@ -1195,6 +2074,8 @@ def load_processed_lidar_for_tof(session_dir: str) -> dict:
         rays = np.asarray(intra.get("rays"), dtype=np.float64)
         if rays.shape != (64, 3) or not np.all(np.isfinite(rays)):
             return empty
+        z_abs = np.abs(rays[:, 2:3])
+        rays = np.where(z_abs > 1e-6, rays / np.maximum(z_abs, 1e-6), rays)
         frame_index: dict[int, int] = {}
         if "matched_frame" in df.columns:
             mf = pd.to_numeric(df["matched_frame"], errors="coerce")
@@ -1245,7 +2126,19 @@ def load_processed_lidar_for_tof(session_dir: str) -> dict:
             except (ValueError, TypeError):
                 rot_deg = 90
 
-        return {
+        imu_df = None
+        for cand_imu in imu_cands:
+            imu_p = os.path.join(session_dir, cand_imu)
+            if os.path.isfile(imu_p):
+                try:
+                    idf = pd.read_csv(imu_p)
+                    if not idf.empty:
+                        imu_df = idf
+                        break
+                except Exception:
+                    pass
+
+        result = {
             "df": df,
             "T_lidar_camera": T,
             "rays": rays,
@@ -1253,7 +2146,14 @@ def load_processed_lidar_for_tof(session_dir: str) -> dict:
             "flip_h": bool(flip_h),
             "flip_v": bool(flip_v),
             "camera_sensor_to_display_rotation_deg": int(rot_deg),
+            "imu_df": imu_df,
         }
+        with _PROCESSED_LIDAR_CACHE_LOCK:
+            if len(_PROCESSED_LIDAR_CACHE) >= _MAX_PROCESSED_LIDAR_CACHE and cache_key not in _PROCESSED_LIDAR_CACHE:
+                oldest = next(iter(_PROCESSED_LIDAR_CACHE))
+                _PROCESSED_LIDAR_CACHE.pop(oldest, None)
+            _PROCESSED_LIDAR_CACHE[cache_key] = _copy_lidar_pack(result)
+        return result
     except Exception:
         return empty
 
@@ -1264,7 +2164,7 @@ EM_DWELL_MAX_DURATION_S = 2.0
 EM_DWELL_MIN_POINTS = 60
 EM_TOF_STATUS_OK = frozenset({5, 9})
 EM_TOF_RANGE_MIN_M = 0.20
-EM_TOF_RANGE_MAX_M = 3.50
+EM_TOF_RANGE_MAX_M = 10.0
 EM_MIN_PLANES = 3
 EM_MAX_PLANES = 3
 EM_MIN_INLIERS_PER_PLANE = 30
@@ -1362,13 +2262,16 @@ def find_stationary_dwell(
 
     matched_pose = []
     lidar_iloc = []
+    has_frame_col = "frame" in pose_df.columns
+    pose_frames = pose_df["frame"].to_numpy() if has_frame_col else None
+    lidar_loc_map = {idx_val: pos for pos, idx_val in enumerate(lidar_df.index)}
     for i in range(n_rows):
         if not np.isfinite(ts[i]):
             continue
         frame = None
-        if "frame" in pose_df.columns:
+        if pose_frames is not None:
             try:
-                frame = int(pose_df.iloc[i]["frame"])
+                frame = int(pose_frames[i])
             except (TypeError, ValueError):
                 frame = None
         row = lookup_lidar_row(
@@ -1376,14 +2279,23 @@ def find_stationary_dwell(
         )
         if row is None:
             continue
-        loc = lidar_df.index.get_loc(row.name)
-        if not isinstance(loc, (int, np.integer)):
-            loc = int(np.min(np.atleast_1d(loc)))
+        loc = lidar_loc_map.get(row.name)
+        if loc is None:
+            loc = lidar_df.index.get_loc(row.name)
+            if not isinstance(loc, (int, np.integer)):
+                loc = int(np.min(np.atleast_1d(loc)))
         matched_pose.append(i)
         lidar_iloc.append(int(loc))
     n = len(matched_pose)
     if n < EM_DWELL_FRAMES:
         return None
+    status_cols = [f"status_{z}" for z in range(64) if f"status_{z}" in lidar_df.columns]
+    if status_cols:
+        status_mat = lidar_df[status_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+        valid_counts_by_iloc = np.sum(np.isin(status_mat, list(EM_TOF_STATUS_OK)), axis=1).astype(np.int64)
+    else:
+        valid_counts_by_iloc = np.zeros(len(lidar_df), dtype=np.int64)
+    lidar_iloc_arr = np.asarray(lidar_iloc, dtype=np.int64)
     best = None
     for start in range(0, n - EM_DWELL_FRAMES + 1):
         sl = slice(start, start + EM_DWELL_FRAMES)
@@ -1398,13 +2310,7 @@ def find_stationary_dwell(
         span = float(np.max(np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)))
         if span >= EM_DWELL_MAX_SPAN_M:
             continue
-        n_valid = 0
-        for li in lidar_iloc[sl]:
-            row = lidar_df.iloc[int(li)]
-            for z in range(64):
-                col = f"status_{z}"
-                if col in row.index and int(row[col]) in EM_TOF_STATUS_OK:
-                    n_valid += 1
+        n_valid = int(np.sum(valid_counts_by_iloc[lidar_iloc_arr[sl]]))
         if n_valid < EM_DWELL_MIN_POINTS:
             continue
         cand = {
@@ -1458,7 +2364,9 @@ def gather_dwell_tof_points(
                 continue
             if not np.isfinite(dj) or dj < EM_TOF_RANGE_MIN_M or dj > EM_TOF_RANGE_MAX_M:
                 continue
-            xs.append(dj * rays[j])
+            rz_abs = abs(float(rays[j, 2]))
+            ray_pinhole = rays[j] / rz_abs if rz_abs > 1e-6 else rays[j]
+            xs.append(dj * ray_pinhole)
             ds.append(dj)
             rs.append(rays[j])
     if not xs:
@@ -1641,7 +2549,7 @@ def extract_camera_planes_from_dense_depth(
     stride = EM_DEPTH_SAMPLE_STRIDE
     vs, us = np.mgrid[0:h:stride, 0:w:stride]
     zz = z[vs, us]
-    keep = np.isfinite(zz) & (zz > 0.2) & (zz < 5.0)
+    keep = np.isfinite(zz) & (zz > 0.2) & (zz < 10.0)
     if not np.any(keep):
         return []
     us, vs, zz = us[keep].astype(float), vs[keep].astype(float), zz[keep]
@@ -1696,7 +2604,8 @@ def _geodesic_deg(R_a: np.ndarray, R_b: np.ndarray) -> float:
 
 def _assign(X, ray_dirs, distances, planes, R, t):
     p = X @ R.T + t
-    r_cam = ray_dirs @ R.T
+    r_unit = ray_dirs / np.maximum(np.linalg.norm(ray_dirs, axis=1, keepdims=True), 1e-12)
+    r_cam = r_unit @ R.T
     ns = np.stack([pl["n"] for pl in planes])
     ds = np.array([pl["d"] for pl in planes])
     res = p @ ns.T - ds
@@ -1710,7 +2619,41 @@ def _assign(X, ray_dirs, distances, planes, R, t):
     return idx, r, w, keep, n_asg
 
 
-def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
+def _compute_reprojection_error_px(
+    X: np.ndarray,
+    n_arr: np.ndarray,
+    d_arr: np.ndarray,
+    w_arr: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+    K: np.ndarray | None,
+) -> float | None:
+    if K is None or len(X) == 0:
+        return None
+    try:
+        K_arr = np.asarray(K, dtype=np.float64)
+        if K_arr.shape != (3, 3):
+            return None
+        fx, fy = float(K_arr[0, 0]), float(K_arr[1, 1])
+        cx, cy = float(K_arr[0, 2]), float(K_arr[1, 2])
+        p = X @ R.T + t
+        r = np.sum(n_arr * p, axis=1) - d_arr
+        p_perp = p - r[:, None] * n_arr
+        valid = (p[:, 2] > 0.05) & (p_perp[:, 2] > 0.05) & np.isfinite(w_arr) & (w_arr > 0)
+        if not np.any(valid):
+            return None
+        pv = p[valid]
+        qv = p_perp[valid]
+        wv = w_arr[valid]
+        du = fx * (pv[:, 0] / pv[:, 2] - qv[:, 0] / qv[:, 2])
+        dv = fy * (pv[:, 1] / pv[:, 2] - qv[:, 1] / qv[:, 2])
+        err_sq = du ** 2 + dv ** 2
+        return float(round(np.sqrt(np.average(err_sq, weights=wv)), 4))
+    except Exception:
+        return None
+
+
+def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None = None) -> dict:
     T0 = np.asarray(T0, dtype=np.float64)
     R = _svd_so3(T0[:3, :3].copy())
     t = T0[:3, 3].copy()
@@ -1754,6 +2697,8 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
         Xk, wk, nk = X[keep], w[keep], n_asg[keep]
         RX = Xk @ R.T
         d_asg = ds[idx[keep]]
+        t0_init = T0[:3, 3]
+        reg_t_em = 1.0
 
         def fun(x):
             tau, omega = x[:3], x[3:]
@@ -1767,7 +2712,9 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
                 r,
                 np.sign(r) * np.sqrt(np.maximum(0.0, 2.0 * EM_HUBER_DELTA_M * abs_r - EM_HUBER_DELTA_M**2)),
             )
-            return e_r * np.sqrt(wk)
+            res_data = e_r * np.sqrt(wk)
+            res_reg = (td - t0_init) * np.sqrt(reg_t_em)
+            return np.concatenate([res_data, res_reg])
 
         def jac(x):
             tau, omega = x[:3], x[3:]
@@ -1786,14 +2733,14 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
                 1.0,
                 EM_HUBER_DELTA_M / np.maximum(np.abs(e_r), 1e-12),
             )
-            J = np.zeros((len(Xk), 6))
-            J[:, :3] = nk
-            J[:, 3:] = np.cross(RX, nk)
-            J *= (np.sqrt(wk) * scale)[:, None]
+            J = np.zeros((len(Xk) + 3, 6))
+            J[:len(Xk), :3] = nk * (np.sqrt(wk) * scale)[:, None]
+            J[:len(Xk), 3:] = np.cross(RX, nk) * (np.sqrt(wk) * scale)[:, None]
+            J[len(Xk):, :3] = np.eye(3) * np.sqrt(reg_t_em)
             return J
 
-        J0 = jac(np.zeros(6))
-        M = J0.T @ J0
+        J0_geom = jac(np.zeros(6))[:len(Xk)]
+        M = J0_geom.T @ J0_geom
         d = np.sqrt(np.maximum(np.diag(M), 1e-12))
         D = np.diag(1.0 / d)
         M_scaled = D @ M @ D
@@ -1810,12 +2757,9 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
         sol = least_squares(
             fun, np.zeros(6), jac=jac, loss="linear", max_nfev=40
         )
+        tau = sol.x[:3]
         omega = sol.x[3:]
         Rd = Rotation.from_rotvec(omega).as_matrix() @ R
-        # Linear translation solve with truncated SVD damping
-        p_rot = Xk @ Rd.T + t
-        b_vec = d_asg - np.sum(nk * p_rot, axis=1)
-        tau = _solve_weighted_extrinsics_step(nk, b_vec, wk)
         R = Rd
         t = t + tau
         base["iterations"] = it + 1
@@ -1823,7 +2767,7 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
             break
 
     T_star = pack(R, t)
-    idx, r, w, keep, _ = _assign(X, ray_dirs, distances, planes, T_star[:3, :3], T_star[:3, 3])
+    idx, r, w, keep, n_asg_star = _assign(X, ray_dirs, distances, planes, T_star[:3, :3], T_star[:3, 3])
     common_keep = keep & keep0
     eval_keep = common_keep if np.count_nonzero(common_keep) >= EM_MIN_TOF_HITS else (keep if np.any(keep) else keep0)
     rms_T0 = float(np.sqrt(np.average(r0[eval_keep] ** 2, weights=w0[eval_keep])))
@@ -1831,9 +2775,18 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0) -> dict:
     dt = float(np.linalg.norm(T_star[:3, 3] - T0[:3, 3]))
     dr = _geodesic_deg(T_star[:3, :3], T0[:3, :3])
     counts = [int(np.sum((idx == i) & keep)) for i in range(len(planes))]
+    reproj_T0 = _compute_reprojection_error_px(
+        X[eval_keep], n_asg_star[eval_keep], ds[idx[eval_keep]], w0[eval_keep], _svd_so3(T0[:3, :3]), T0[:3, 3], K
+    )
+    reproj_Tstar = _compute_reprojection_error_px(
+        X[eval_keep], n_asg_star[eval_keep], ds[idx[eval_keep]], w[eval_keep], T_star[:3, :3], T_star[:3, 3], K
+    )
     base.update({
         "residual_rms": rms,
         "residual_rms_T0": rms_T0,
+        "reprojection_error_px_T0": reproj_T0,
+        "reprojection_error_px_Tstar": reproj_Tstar,
+        "reprojection_residual_px": reproj_Tstar,
         "cond_M": last_cond,
         "inliers_per_plane": counts,
         "delta_t_m": dt,
@@ -1949,7 +2902,9 @@ def _persist_accepted_extrinsics(
         },
         "metrics": {
             "residual_rms_meters": result["residual_rms_Tstar"],
+            "reprojection_residual_px": result.get("reprojection_residual_px"),
             "inliers_per_plane": result["inliers_per_plane"],
+            "total_points": int(result.get("total_points", sum(result.get("inliers_per_plane", [])))),
             "iterations": result["iterations"],
             "converged": True,
         },
@@ -1969,6 +2924,10 @@ def _persist_accepted_extrinsics(
     if not isinstance(proc_data, dict):
         proc_data = {}
 
+    if "T_lidar_camera_initial" not in proc_data and "T_lidar_camera" in proc_data:
+        proc_data["T_lidar_camera_initial"] = proc_data["T_lidar_camera"]
+    if "extrinsics_calibrated_initial" not in proc_data and "extrinsics_calibrated" in proc_data:
+        proc_data["extrinsics_calibrated_initial"] = proc_data["extrinsics_calibrated"]
     proc_data["T_lidar_camera"] = result["T_lidar_camera"].tolist()
     proc_data["extrinsics_calibrated"] = True
     proc_data["extrinsics_source"] = source_tag
@@ -2007,6 +2966,37 @@ def extract_camera_planes_from_trihedral_depth(
     return selected
 
 
+def clamp_extrinsics_translation_ball(
+    t_est: np.ndarray,
+    t_nominal: np.ndarray,
+    inlier_ratio: float = 1.0,
+    max_radius_m: float = 0.005,
+    min_inlier_ratio: float = 0.35,
+) -> np.ndarray:
+    """Clamp refined extrinsics translation to an L2 ball of radius max_radius_m around t_nominal,
+    or reject completely (returning t_nominal) when inlier_ratio < min_inlier_ratio."""
+    est_arr = np.asarray(t_est, dtype=np.float64)
+    nom_arr = np.asarray(t_nominal, dtype=np.float64)
+    is_mat = est_arr.shape == (4, 4) and nom_arr.shape == (4, 4)
+    t_nom = (nom_arr[:3, 3] if is_mat else nom_arr.reshape(3)).copy()
+    t_cur = (est_arr[:3, 3] if is_mat else est_arr.reshape(3)).copy()
+    if not np.all(np.isfinite(est_arr)) or float(inlier_ratio) < float(min_inlier_ratio):
+        return nom_arr.copy() if is_mat else t_nom
+    diff = t_cur - t_nom
+    dist = float(np.linalg.norm(diff))
+    r_max = max(0.0, float(max_radius_m))
+    if dist <= 1e-12:
+        t_out = t_nom
+    else:
+        scale = min(1.0, r_max / dist)
+        t_out = t_nom + scale * diff
+    if is_mat:
+        T_out = est_arr.copy()
+        T_out[:3, 3] = t_out
+        return T_out
+    return t_out
+
+
 class MultiKeyframePlaneCalibration:
     """Multi-keyframe Point-to-Plane + Wahba-prior extrinsic calibration for handheld scans."""
 
@@ -2032,6 +3022,7 @@ class MultiKeyframePlaneCalibration:
             rot_deg=rot_deg,
             extrinsics_calibrated=extrinsics_calibrated,
         )
+        self.t_init = self.T_prior[:3, 3]
 
     @staticmethod
     def _pose_matrix_from_dict(row: dict | pd.Series) -> np.ndarray | None:
@@ -2065,11 +3056,14 @@ class MultiKeyframePlaneCalibration:
         pose_df: pd.DataFrame | None = None,
         g_world: np.ndarray | None = None,
         z_max_ghost: float | None = None,
+        session_R_dc: np.ndarray | None = None,
     ) -> dict | None:
         if len(keyframes) < 5 or lidar_df is None or len(lidar_df) < 10:
             return None
 
         rays_arr = np.asarray(rays, dtype=np.float64).reshape(-1, 3)
+        z_abs_mkf = np.abs(rays_arr[:, 2:3])
+        rays_arr = np.where(z_abs_mkf > 1e-6, rays_arr / np.maximum(z_abs_mkf, 1e-6), rays_arr)
         step = max(1, len(keyframes) // 12)
         sampled_kfs = keyframes[::step][:12]
 
@@ -2100,9 +3094,12 @@ class MultiKeyframePlaneCalibration:
             None,
         )
         w_est, h_est = probe_session_image_size(rgb_path=first_rgb_p, K=K)
-        session_R_dc = resolve_sensor_to_vio_rotation(
-            self.rot_deg, img_w=w_est, img_h=h_est, R_wc_all=R_wc_all_mkf, g_world=g_world
-        )
+        if session_R_dc is not None:
+            session_R_dc = np.asarray(session_R_dc, dtype=np.float64)
+        else:
+            session_R_dc = resolve_sensor_to_vio_rotation(
+                self.rot_deg, img_w=w_est, img_h=h_est, R_wc_all=R_wc_all_mkf, g_world=g_world
+            )
         if not np.allclose(session_R_dc, np.eye(3)):
             for idx_rec in range(len(pose_records)):
                 ts_r, T_r, frm_r = pose_records[idx_rec]
@@ -2115,6 +3112,8 @@ class MultiKeyframePlaneCalibration:
         all_d = []
         all_w = []
         all_planes = []
+        total_candidates = 0
+        total_inliers = 0
 
         R_prior = _svd_so3(self.T_prior[:3, :3].copy())
         t_prior = self.T_prior[:3, 3].copy()
@@ -2122,6 +3121,8 @@ class MultiKeyframePlaneCalibration:
         for kf in sampled_kfs:
             rgb_path = kf.get("_rgb_path") or kf.get("rgb_path")
             rgb_img = cv2.imread(rgb_path) if (rgb_path and cv2 is not None) else None
+            if rgb_img is not None:
+                rgb_img = cv2.cvtColor(rgb_img, cv2.COLOR_BGR2RGB)
 
             row = lookup_lidar_row(
                 lidar_df, kf.get("frame"), kf.get("device_timestamp_ns"), frame_index=frame_index
@@ -2182,10 +3183,18 @@ class MultiKeyframePlaneCalibration:
                 try:
                     h, w = rgb_img.shape[:2]
                     dists_raw = np.array([float(row.get(f"distance_{i}", np.nan)) for i in range(64)], dtype=np.float64)
-                    sparse_tof = project_lidar_frame_to_sparse_tof(
-                        dists_raw, rays_arr, self.T_prior, K, h, w,
-                        flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
-                    )
+                    sparse_status = None
+                    if all(f"status_{i}" in row.index for i in range(64)):
+                        stats_raw = np.array([float(row.get(f"status_{i}", 0.0)) for i in range(64)], dtype=np.float64)
+                        sparse_tof, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
+                            dists_raw, stats_raw, rays_arr, self.T_prior, K, h, w,
+                            flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                        )
+                    else:
+                        sparse_tof = project_lidar_frame_to_sparse_tof(
+                            dists_raw, rays_arr, self.T_prior, K, h, w,
+                            flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                        )
                     g_cam = None
                     if g_world is not None and all(k in kf for k in ("qx", "qy", "qz", "qw")):
                         R_wc = Rotation.from_quat([kf["qx"], kf["qy"], kf["qz"], kf["qw"]]).as_matrix() @ session_R_dc
@@ -2196,14 +3205,25 @@ class MultiKeyframePlaneCalibration:
                         or kf.get("image_path")
                         or kf.get("filename")
                     )
-                    dense = depth_service.run_depthor_plus(
-                        rgb_img,
-                        sparse_tof,
-                        K,
-                        g_cam=g_cam,
-                        z_max_ghost=z_max_ghost,
-                        rgb_path=kf_rgb_path,
-                    )
+                    try:
+                        dense = depth_service.run_depthor_plus(
+                            rgb_img,
+                            sparse_tof,
+                            K,
+                            g_cam=g_cam,
+                            z_max_ghost=z_max_ghost,
+                            sparse_status=sparse_status,
+                            rgb_path=kf_rgb_path,
+                        )
+                    except TypeError:
+                        dense = depth_service.run_depthor_plus(
+                            rgb_img,
+                            sparse_tof,
+                            K,
+                            g_cam=g_cam,
+                            z_max_ghost=z_max_ghost,
+                            rgb_path=kf_rgb_path,
+                        )
                     if dense is not None:
                         planes_k = extract_camera_planes_from_trihedral_depth(dense, K)
                 except Exception:
@@ -2243,6 +3263,8 @@ class MultiKeyframePlaneCalibration:
                 idx_m, r_m, w_m, keep_m, n_asg_m = _assign(
                     X_m, rdir_m, dist_m, planes_m, R_prior, t_prior
                 )
+                total_candidates += int(len(X_m))
+                total_inliers += int(np.count_nonzero(keep_m))
                 if np.count_nonzero(keep_m) < 8:
                     continue
                 ds_m = np.array([p["d"] for p in planes_m], dtype=np.float64)
@@ -2286,18 +3308,54 @@ class MultiKeyframePlaneCalibration:
             res_prior = np.concatenate([tau * np.sqrt(reg_t), omega * np.sqrt(reg_r)])
             return np.concatenate([res_data, res_prior])
 
+        inlier_ratio = float(total_inliers) / float(max(total_candidates, 1))
         sol = least_squares(fun_reg, np.zeros(6), loss="linear", max_nfev=35)
+        tau = sol.x[:3]
         omega = sol.x[3:]
-        Rd = Rotation.from_rotvec(omega).as_matrix() @ R_prior
-        p_rot = X_pool @ Rd.T + t_prior
-        b_vec = d_pool - np.sum(n_pool * p_rot, axis=1)
-        tau = _solve_weighted_extrinsics_step(n_pool, b_vec, w_pool)
-        dt = float(np.linalg.norm(tau))
+        R_cand = _svd_so3(Rotation.from_rotvec(omega).as_matrix() @ R_prior)
+        t_cand_raw = t_prior + tau
+        dt_raw = float(np.linalg.norm(tau))
         dr = float(np.degrees(np.linalg.norm(omega)))
-        trust_ok = (dt <= EM_TRUST_T_M) and (dr <= EM_TRUST_R_DEG)
-        if trust_ok:
-            R_cand = _svd_so3(Rotation.from_rotvec(omega).as_matrix() @ R_prior)
-            t_cand = t_prior + tau
+
+        # Reference baseline for total drift relative to T0 (accounting for inverted 180-deg bootstrap if uncalibrated)
+        R0_raw = self.T0[:3, :3]
+        is_inv_boot = (not bool(self.extrinsics_calibrated)) and (R0_raw[0, 0] < -0.5) and (R0_raw[1, 1] < -0.5)
+        if is_inv_boot:
+            R_dc_ref = _display_to_camera_sensor_rotation(self.rot_deg)
+            R_ref_t0 = R_prior
+            t_ref_t0 = R_dc_ref.T @ self.T0[:3, 3]
+        else:
+            R_ref_t0 = _svd_so3(self.T0[:3, :3])
+            t_ref_t0 = self.T0[:3, 3]
+
+        dt_total_raw = float(np.linalg.norm(t_cand_raw - t_ref_t0))
+        dr_total_cand = _geodesic_deg(R_cand, R_ref_t0)
+
+        trust_ok = (
+            (dt_raw <= EM_TRUST_T_M)
+            and (dr <= EM_TRUST_R_DEG)
+            and (dt_total_raw <= EM_TRUST_T_M)
+            and (dr_total_cand <= EM_TRUST_R_DEG)
+        )
+        T_cand = np.eye(4, dtype=np.float64)
+        T_cand[:3, :3] = R_cand
+        T_cand[:3, 3] = t_cand_raw
+        T_clamped = clamp_extrinsics_translation_ball(
+            T_cand,
+            self.T_prior,
+            inlier_ratio=inlier_ratio,
+            max_radius_m=0.005,
+            min_inlier_ratio=0.35,
+        )
+        R_cand = T_clamped[:3, :3]
+        t_cand = T_clamped[:3, 3]
+        translation_clamped = bool(
+            inlier_ratio >= 0.35 and float(np.linalg.norm(t_cand_raw - t_prior)) > 0.005 + 1e-12
+        )
+        dt = float(np.linalg.norm(t_cand - t_prior))
+        dt_total_cand = float(np.linalg.norm(t_cand - t_ref_t0))
+
+        if trust_ok and inlier_ratio >= 0.35:
             p_cand = X_pool @ R_cand.T + t_cand
             r_cand = np.sum(n_pool * p_cand, axis=1) - d_pool
             rms_cand = float(np.sqrt(np.average(r_cand ** 2, weights=w_pool)))
@@ -2305,10 +3363,12 @@ class MultiKeyframePlaneCalibration:
         else:
             improved = False
 
-        if trust_ok and improved:
+        if trust_ok and inlier_ratio >= 0.35 and improved:
             R_star = R_cand
             t_star = t_cand
             rms_star = rms_cand
+            dt_total = dt_total_cand
+            dr_total = dr_total_cand
             accepted = True
             reason = None
         else:
@@ -2317,23 +3377,31 @@ class MultiKeyframePlaneCalibration:
             rms_star = rms_prior
             dt = 0.0
             dr = 0.0
+            dt_total = 0.0
+            dr_total = 0.0
             accepted = False
-            reason = "trust_region_exceeded" if not trust_ok else "no_improvement"
+            if not trust_ok:
+                reason = "trust_region_exceeded"
+            elif inlier_ratio < 0.35:
+                reason = "low_inlier_ratio"
+            else:
+                reason = "no_improvement"
 
         T_star = np.eye(4, dtype=np.float64)
         T_star[:3, :3] = R_star
         T_star[:3, 3] = t_star
 
         # Report total delta and RMS improvement relative to the input T0 as well as T_prior
-        p_t0 = X_pool @ _svd_so3(self.T0[:3, :3]).T + self.T0[:3, 3]
+        p_t0 = X_pool @ R_ref_t0.T + t_ref_t0
         r_t0 = np.sum(n_pool * p_t0, axis=1) - d_pool
         rms_t0_raw = float(np.sqrt(np.average(r_t0 ** 2, weights=w_pool)))
         rms_T0_report = rms_t0_raw
-        dt_total = float(np.linalg.norm(T_star[:3, 3] - self.T0[:3, 3]))
-        dr_total = _geodesic_deg(T_star[:3, :3], self.T0[:3, :3])
-        if dt_total > EM_TRUST_T_M or dr_total > EM_TRUST_R_DEG:
-            dt_total = dt
-            dr_total = dr
+        reproj_px_t0 = _compute_reprojection_error_px(
+            X_pool, n_pool, d_pool, w_pool, R_ref_t0, t_ref_t0, K
+        )
+        reproj_px_star = _compute_reprojection_error_px(
+            X_pool, n_pool, d_pool, w_pool, R_star, t_star, K
+        )
 
         J_geom = np.hstack([n_pool, np.cross(RX, n_pool)]) * np.sqrt(w_pool)[:, None]
         M = J_geom.T @ J_geom + np.diag([reg_t, reg_t, reg_t, reg_r, reg_r, reg_r])
@@ -2344,6 +3412,7 @@ class MultiKeyframePlaneCalibration:
 
         return {
             "T_lidar_camera": T_star,
+            "T_refined": T_star.copy(),
             "accepted": accepted,
             "reason": reason,
             "plane_source": "multi_keyframe_em",
@@ -2353,14 +3422,22 @@ class MultiKeyframePlaneCalibration:
                 "t1_ns": int(sampled_kfs[-1].get("device_timestamp_ns", 0)),
                 "n_lidar_rows": len(sampled_kfs),
                 "span_m": 0.0,
+                "total_candidates": int(total_candidates),
+                "total_inliers": int(total_inliers),
+                "inlier_ratio": float(inlier_ratio),
+                "translation_clamped": bool(translation_clamped and accepted),
             },
             "planes": all_planes[:6],
             "inliers_per_plane": [int(p.get("inlier_count", 0)) for p in all_planes[:6]],
+            "total_points": int(max(len(X_pool), sum(int(p.get("inlier_count", 0)) for p in all_planes[:6]))),
             "iterations": int(getattr(sol, "nfev", 1)),
             "cond_M": cond_M,
             "residual_rms_T0": rms_T0_report,
             "residual_rms_Tstar": rms_star,
             "residual_rms": rms_star,
+            "reprojection_error_px_T0": reproj_px_t0,
+            "reprojection_error_px_Tstar": reproj_px_star,
+            "reprojection_residual_px": reproj_px_star,
             "delta_t_m": dt_total if dt_total > 0 else dt,
             "delta_r_deg": dr_total if dr_total > 0 else dr,
         }
@@ -2382,6 +3459,7 @@ def _refine_multi_keyframe_extrinsics(
     g_world: np.ndarray | None = None,
     z_max_ghost: float | None = None,
     pose_df: pd.DataFrame | None = None,
+    session_R_dc: np.ndarray | None = None,
 ) -> dict | None:
     """Multi-keyframe Point-to-Plane + Wahba-prior extrinsic calibration for handheld scans."""
     if len(keyframes) < 5 or lidar_df is None or len(lidar_df) < 10:
@@ -2396,7 +3474,7 @@ def _refine_multi_keyframe_extrinsics(
                 pdata = json.load(f)
             if pdata.get("R_phone_hub") is not None:
                 R_phone_hub = np.asarray(pdata["R_phone_hub"], dtype=np.float64)
-            ext_cal = pdata.get("extrinsics_calibrated")
+            ext_cal = pdata.get("extrinsics_calibrated_initial", pdata.get("extrinsics_calibrated"))
         except Exception:
             pass
 
@@ -2418,28 +3496,55 @@ def _refine_multi_keyframe_extrinsics(
         pose_df=pose_df,
         g_world=g_world,
         z_max_ghost=z_max_ghost,
+        session_R_dc=session_R_dc,
     )
-
 
 
 def refine_lidar_camera_extrinsics_em(
     *,
-    T0: np.ndarray | None,
-    pose_df: pd.DataFrame,
-    keyframes: list[dict],
-    lidar_pack: dict,
-    K: np.ndarray,
-    depth_service: object,
-    flip_h: bool,
-    flip_v: bool,
-    rot_deg: int | float,
-    session_dir: str,
+    T0: np.ndarray | None = None,
+    T_init: np.ndarray | None = None,
+    pose_df: pd.DataFrame | None = None,
+    keyframes: list[dict] | None = None,
+    lidar_pack: dict | None = None,
+    lidar_df: pd.DataFrame | None = None,
+    K: np.ndarray | None = None,
+    depth_service: object | None = None,
+    flip_h: bool = False,
+    flip_v: bool = False,
+    rot_deg: int | float = 0,
+    session_dir: str = "",
     g_world: np.ndarray | None = None,
     z_max_ghost: float | None = None,
+    session_R_dc: np.ndarray | None = None,
 ) -> dict:
+    if T0 is None and T_init is not None:
+        T0 = T_init
+    if lidar_pack is None and lidar_df is not None:
+        lidar_pack = {"df": lidar_df}
+    if keyframes is None:
+        keyframes = []
+    if pose_df is None:
+        pose_df = pd.DataFrame()
+    if K is None:
+        K = np.eye(3, dtype=np.float64)
+
+    if _valid_T(T0) and session_dir and os.path.isdir(session_dir):
+        proc_ext_p = os.path.join(session_dir, "processed_extrinsics.json")
+        if os.path.isfile(proc_ext_p):
+            try:
+                with open(proc_ext_p, "r", encoding="utf-8") as f:
+                    pe_data = json.load(f)
+                t_init = pe_data.get("T_lidar_camera_initial")
+                t_cur = pe_data.get("T_lidar_camera")
+                if _valid_T(t_init) and _valid_T(t_cur) and np.allclose(T0, t_cur, atol=1e-6):
+                    T0 = np.asarray(t_init, dtype=np.float64)
+            except Exception:
+                pass
     T_fallback = T0 if _valid_T(T0) else _identity_T()
     result = {
         "T_lidar_camera": np.asarray(T_fallback, dtype=np.float64).copy(),
+        "T_refined": np.asarray(T_fallback, dtype=np.float64).copy(),
         "accepted": False,
         "reason": "no_dwell",
         "plane_source": None,
@@ -2466,7 +3571,11 @@ def refine_lidar_camera_extrinsics_em(
         frame_index = lidar_pack.get("frame_index") if isinstance(lidar_pack, dict) else None
         rays = lidar_pack.get("rays") if isinstance(lidar_pack, dict) else None
         if rays is None:
-            rays = project_lidar_rays()
+            rays = np.asarray(project_lidar_rays(pinhole=True), dtype=np.float64)
+        else:
+            rays = np.asarray(rays, dtype=np.float64).reshape(-1, 3)
+            z_abs = np.abs(rays[:, 2:3])
+            rays = np.where(z_abs > 1e-6, rays / np.maximum(z_abs, 1e-6), rays)
 
         dwell = find_stationary_dwell(pose_df, lidar_df, frame_index=frame_index)
         if dwell is None:
@@ -2485,10 +3594,18 @@ def refine_lidar_camera_extrinsics_em(
                 g_world=g_world,
                 z_max_ghost=z_max_ghost,
                 pose_df=pose_df,
+                session_R_dc=session_R_dc,
             )
             if mkf is not None and mkf.get("accepted"):
                 result.update(mkf)
-                _persist_accepted_extrinsics(session_dir, result, flip_h, flip_v, rot_deg)
+                _persist_accepted_extrinsics(
+                    session_dir,
+                    result,
+                    flip_h,
+                    flip_v,
+                    rot_deg,
+                    source_tag=str(result.get("plane_source") or "multi_keyframe_em"),
+                )
                 _write_em_json(session_dir, result)
                 return result
             result["reason"] = "no_dwell"
@@ -2548,9 +3665,11 @@ def refine_lidar_camera_extrinsics_em(
             result["reason"] = "no_dwell_rgb"
             _write_em_json(session_dir, result)
             return result
+        rgb_img = cv2.cvtColor(rgb_img, cv2.COLOR_BGR2RGB)
 
         h, w = rgb_img.shape[:2]
         sparse_tof = np.zeros((h, w), dtype=np.float32)
+        sparse_status = None
         row = lookup_lidar_row(
             lidar_df,
             best_kf.get("frame"),
@@ -2559,17 +3678,32 @@ def refine_lidar_camera_extrinsics_em(
         )
         if row is not None and rays is not None:
             dists = np.array([float(row.get(f"distance_{i}", np.nan)) for i in range(64)], dtype=np.float64)
-            sparse_tof = project_lidar_frame_to_sparse_tof(
-                dists,
-                rays,
-                T0,
-                K,
-                h,
-                w,
-                flip_h=flip_h,
-                flip_v=flip_v,
-                rot_deg=rot_deg,
-            )
+            if all(f"status_{i}" in row.index for i in range(64)):
+                stats = np.array([float(row.get(f"status_{i}", 0.0)) for i in range(64)], dtype=np.float64)
+                sparse_tof, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
+                    dists,
+                    stats,
+                    rays,
+                    T0,
+                    K,
+                    h,
+                    w,
+                    flip_h=flip_h,
+                    flip_v=flip_v,
+                    rot_deg=rot_deg,
+                )
+            else:
+                sparse_tof = project_lidar_frame_to_sparse_tof(
+                    dists,
+                    rays,
+                    T0,
+                    K,
+                    h,
+                    w,
+                    flip_h=flip_h,
+                    flip_v=flip_v,
+                    rot_deg=rot_deg,
+                )
 
         planes = []
         plane_source = None
@@ -2585,9 +3719,12 @@ def refine_lidar_camera_extrinsics_em(
                             ).as_matrix()
                         except Exception:
                             R_wc_all_em = None
-                    R_dc_em = resolve_sensor_to_vio_rotation(
-                        rot_deg, img_w=w, img_h=h, R_wc_all=R_wc_all_em, g_world=g_world
-                    )
+                    if session_R_dc is not None:
+                        R_dc_em = np.asarray(session_R_dc, dtype=np.float64)
+                    else:
+                        R_dc_em = resolve_sensor_to_vio_rotation(
+                            rot_deg, img_w=w, img_h=h, R_wc_all=R_wc_all_em, g_world=g_world
+                        )
                     R_dw = (
                         Rotation.from_quat(
                             [best_kf["qx"], best_kf["qy"], best_kf["qz"], best_kf["qw"]]
@@ -2601,14 +3738,25 @@ def refine_lidar_camera_extrinsics_em(
                     or best_kf.get("image_path")
                     or best_kf.get("filename")
                 )
-                dense = depth_service.run_depthor_plus(
-                    rgb_img,
-                    sparse_tof,
-                    K,
-                    g_cam=g_cam,
-                    z_max_ghost=z_max_ghost,
-                    rgb_path=best_kf_rgb_path,
-                )
+                try:
+                    dense = depth_service.run_depthor_plus(
+                        rgb_img,
+                        sparse_tof,
+                        K,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        sparse_status=sparse_status,
+                        rgb_path=best_kf_rgb_path,
+                    )
+                except TypeError:
+                    dense = depth_service.run_depthor_plus(
+                        rgb_img,
+                        sparse_tof,
+                        K,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        rgb_path=best_kf_rgb_path,
+                    )
                 if dense is not None:
                     dense_planes = extract_camera_planes_from_dense_depth(dense, K)
                     if planes_are_observable(dense_planes):
@@ -2616,15 +3764,6 @@ def refine_lidar_camera_extrinsics_em(
                         plane_source = "dense_dwell"
             except Exception:
                 pass
-
-        if not planes_are_observable(planes):
-            R0 = T0[:3, :3]
-            t0 = T0[:3, 3]
-            p_cam = X @ R0.T + t0
-            sparse_planes = extract_planes_from_sparse_tof_points(p_cam)
-            if planes_are_observable(sparse_planes):
-                planes = sparse_planes
-                plane_source = "sparse_tof_fallback"
 
         if not planes_are_observable(planes):
             mkf = _refine_multi_keyframe_extrinsics(
@@ -2642,39 +3781,75 @@ def refine_lidar_camera_extrinsics_em(
                 g_world=g_world,
                 z_max_ghost=z_max_ghost,
                 pose_df=pose_df,
+                session_R_dc=session_R_dc,
             )
             if mkf is not None and mkf.get("accepted"):
                 result.update(mkf)
-                _persist_accepted_extrinsics(session_dir, result, flip_h, flip_v, rot_deg)
+                result["T_refined"] = result["T_lidar_camera"]
+                _persist_accepted_extrinsics(
+                    session_dir,
+                    result,
+                    flip_h,
+                    flip_v,
+                    rot_deg,
+                    source_tag=str(result.get("plane_source") or "multi_keyframe_em"),
+                )
                 _write_em_json(session_dir, result)
                 return result
             result["reason"] = "unobservable"
+            result["T_refined"] = result["T_lidar_camera"]
             _write_em_json(session_dir, result)
             return result
 
         result["planes"] = planes
-        em_out = em_point_to_plane(X, ray_dirs, distances, planes, T0)
+        em_out = em_point_to_plane(X, ray_dirs, distances, planes, T0, K=K)
 
-        if em_out.get("accepted") and plane_source == "sparse_tof_fallback":
-            rms = em_out.get("residual_rms")
-            rms0 = em_out.get("residual_rms_T0")
-            if rms is None or rms0 is None or rms >= 0.85 * rms0:
-                em_out["accepted"] = False
-                em_out["reason"] = "trust_or_residual"
-                em_out["T"] = T0.copy()
+        inliers_list = list(em_out.get("inliers_per_plane") or [])
+        n_total_dwell = max(len(distances), 1)
+        dwell_inlier_ratio = min(1.0, float(sum(inliers_list)) / float(n_total_dwell))
+        result["dwell_inlier_ratio"] = round(dwell_inlier_ratio, 4)
 
-        result["accepted"] = bool(em_out.get("accepted", False))
-        result["reason"] = em_out.get("reason")
+        em_accepted = bool(em_out.get("accepted", False))
+        T_em_out = np.asarray(em_out.get("T", T_fallback), dtype=np.float64).copy()
+        if em_accepted:
+            if dwell_inlier_ratio < 0.35:
+                em_accepted = False
+                em_reason = "low_inlier_ratio"
+                T_em_out = T_fallback.copy()
+            else:
+                em_reason = em_out.get("reason")
+                t_prior_vec = np.asarray(T0, dtype=np.float64)[:3, 3]
+                T_em_out[:3, 3] = clamp_extrinsics_translation_ball(
+                    T_em_out[:3, 3],
+                    t_prior_vec,
+                    inlier_ratio=dwell_inlier_ratio,
+                    max_radius_m=0.005,
+                    min_inlier_ratio=0.35,
+                )
+        else:
+            em_reason = em_out.get("reason")
+            T_em_out = T_fallback.copy()
+
+        result["accepted"] = em_accepted
+        result["reason"] = em_reason
         result["plane_source"] = plane_source
-        result["inliers_per_plane"] = em_out.get("inliers_per_plane", [])
+        result["inliers_per_plane"] = inliers_list
         result["iterations"] = int(em_out.get("iterations", 0))
         result["cond_M"] = em_out.get("cond_M")
         result["residual_rms_T0"] = em_out.get("residual_rms_T0")
         result["residual_rms_Tstar"] = em_out.get("residual_rms")
         result["residual_rms"] = em_out.get("residual_rms")
-        result["delta_t_m"] = em_out.get("delta_t_m")
+        result["reprojection_error_px_T0"] = em_out.get("reprojection_error_px_T0")
+        result["reprojection_error_px_Tstar"] = em_out.get("reprojection_error_px_Tstar")
+        result["reprojection_residual_px"] = em_out.get("reprojection_residual_px")
+        result["delta_t_m"] = (
+            float(np.linalg.norm(T_em_out[:3, 3] - np.asarray(T0, dtype=np.float64)[:3, 3]))
+            if em_accepted
+            else em_out.get("delta_t_m")
+        )
         result["delta_r_deg"] = em_out.get("delta_r_deg")
-        result["T_lidar_camera"] = em_out.get("T", T_fallback).copy()
+        result["T_lidar_camera"] = T_em_out
+        result["T_refined"] = result["T_lidar_camera"]
 
         if not result["accepted"]:
             mkf = _refine_multi_keyframe_extrinsics(
@@ -2692,22 +3867,58 @@ def refine_lidar_camera_extrinsics_em(
                 g_world=g_world,
                 z_max_ghost=z_max_ghost,
                 pose_df=pose_df,
+                session_R_dc=session_R_dc,
             )
             if mkf is not None and mkf.get("accepted"):
                 result.update(mkf)
+                result["T_refined"] = result["T_lidar_camera"]
 
         if result["accepted"]:
-            _persist_accepted_extrinsics(session_dir, result, flip_h, flip_v, rot_deg)
+            src_tag = (
+                "multi_keyframe_em"
+                if result.get("plane_source") == "multi_keyframe_em"
+                else "server_em_dwell"
+            )
+            _persist_accepted_extrinsics(
+                session_dir,
+                result,
+                flip_h,
+                flip_v,
+                rot_deg,
+                source_tag=src_tag,
+            )
+        elif session_dir and os.path.isdir(session_dir):
+            stale_ref = os.path.join(session_dir, "refined_lidar_camera_extrinsics.json")
+            if os.path.isfile(stale_ref):
+                try:
+                    os.remove(stale_ref)
+                except OSError:
+                    pass
+            proc_p = os.path.join(session_dir, "processed_extrinsics.json")
+            if os.path.isfile(proc_p):
+                try:
+                    with open(proc_p, "r", encoding="utf-8") as f:
+                        p_doc = json.load(f)
+                    if isinstance(p_doc, dict) and "T_lidar_camera_initial" in p_doc:
+                        p_doc["T_lidar_camera"] = p_doc["T_lidar_camera_initial"]
+                        if "extrinsics_calibrated_initial" in p_doc:
+                            p_doc["extrinsics_calibrated"] = p_doc["extrinsics_calibrated_initial"]
+                        with open(proc_p, "w", encoding="utf-8") as f:
+                            json.dump(_json_sanitize(p_doc), f, indent=2)
+                except Exception:
+                    pass
 
     except Exception:
         result["reason"] = "exception"
         result["accepted"] = False
         result["T_lidar_camera"] = np.asarray(T_fallback, dtype=np.float64).copy()
+        result["T_refined"] = result["T_lidar_camera"]
 
     try:
         _write_em_json(session_dir, result)
     except Exception:
         pass
+    result["T_refined"] = result["T_lidar_camera"]
     return result
 
 
@@ -2813,6 +4024,509 @@ def refine_extrinsics_from_session(
         session_dir=session_dir,
         g_world=g_world,
     )
+
+
+def _detect_mirror_specular_outliers(
+    pred_depth_or_pts: np.ndarray,
+    ref_tof_or_pts: np.ndarray,
+    statuses: np.ndarray | None = None,
+    *,
+    ratio_thresh: float = 1.45,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Detect mirror/specular reflection outliers where neural depth/points see a virtual image
+    at ~2x distance while dToF reports specular scatter (status in {9, 255} or invalid) or glass range.
+
+    Returns (outlier_mask, confidence_weights) with shape matching the flattened input samples.
+    """
+    pred_arr = np.asarray(pred_depth_or_pts, dtype=np.float64)
+    ref_arr = np.asarray(ref_tof_or_pts, dtype=np.float64)
+    is_3d_points = (
+        pred_arr.ndim == 2
+        and pred_arr.shape[1] == 3
+        and ref_arr.ndim == 2
+        and ref_arr.shape[1] == 3
+    )
+    if is_3d_points:
+        n = min(len(pred_arr), len(ref_arr))
+        if n == 0:
+            return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64)
+        # Translation- and rotation-invariant per-point pairwise distance scale:
+        # For each point i, compute its median distance to the other points in pred and ref.
+        p_sub = pred_arr[:n]
+        r_sub = ref_arr[:n]
+        if n >= 4:
+            diff_p = np.linalg.norm(p_sub[:, None, :] - p_sub[None, :, :], axis=-1)
+            diff_r = np.linalg.norm(r_sub[:, None, :] - r_sub[None, :, :], axis=-1)
+            d_pred = np.median(diff_p, axis=1)
+            d_ref = np.median(diff_r, axis=1)
+        else:
+            d_pred = np.linalg.norm(p_sub - np.mean(p_sub, axis=0), axis=1)
+            d_ref = np.linalg.norm(r_sub - np.mean(r_sub, axis=0), axis=1)
+    else:
+        d_pred = pred_arr.reshape(-1)
+        d_ref = ref_arr.reshape(-1)
+        n = min(len(d_pred), len(d_ref))
+        d_pred = d_pred[:n]
+        d_ref = d_ref[:n]
+
+    if n == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64)
+
+    weights = np.ones(n, dtype=np.float64)
+    specular_status = np.zeros(n, dtype=bool)
+    if statuses is not None:
+        st = np.asarray(statuses).reshape(-1)[:n]
+        specular_status = (st == 9) | (st == 255) | (st < 0)
+        if np.any(st != 0):
+            weights = np.where(
+                st == 5,
+                1.0,
+                np.where(
+                    st == 15,
+                    0.60,
+                    np.where(st == 9, 0.12, 0.0),
+                ),
+            )
+
+    valid = np.isfinite(d_pred) & np.isfinite(d_ref) & (d_pred > 1e-3) & (d_ref > 1e-3)
+    if not np.any(valid):
+        return specular_status, weights
+
+    trusted = valid & (weights >= 0.50)
+    if np.count_nonzero(trusted) >= 3:
+        med_scale = float(np.median(d_ref[trusted] / d_pred[trusted]))
+    else:
+        med_scale = float(np.median(d_ref[valid] / d_pred[valid]))
+    med_scale = max(med_scale, 1e-6)
+
+    scaled_pred = d_pred * med_scale
+    depth_ratio = scaled_pred / np.maximum(d_ref, 0.05)
+
+    # Virtual mirror reflection: neural depth predicts virtual object behind mirror (~1.45x..2.5x dToF)
+    # or dToF reports specular scatter (status 9/255) with strong geometric disagreement.
+    is_virtual_cavity = valid & (
+        (depth_ratio >= ratio_thresh)
+        | (specular_status & ((depth_ratio >= 1.22) | (depth_ratio <= 0.72)))
+    )
+    weights = np.where(
+        is_virtual_cavity,
+        np.where(specular_status | (depth_ratio >= 1.65), 0.0, 0.05),
+        weights,
+    )
+    return is_virtual_cavity, weights
+
+
+def _robust_sim3_umeyama(
+    src: np.ndarray,
+    dst: np.ndarray,
+    weights: np.ndarray | None = None,
+    statuses: np.ndarray | None = None,
+    *,
+    max_iters: int = 8,
+    huber_delta: float = 0.08,
+    scale_bounds: tuple[float, float] = (0.25, 4.0),
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Weighted Sim(3) Umeyama alignment with IRLS Huber reweighting and mirror/specular outlier rejection.
+
+    Returns (s, R, t, final_weights) or None if degenerate.
+    """
+    src_arr = np.asarray(src, dtype=np.float64)
+    dst_arr = np.asarray(dst, dtype=np.float64)
+    if src_arr.ndim != 2 or dst_arr.ndim != 2 or src_arr.shape[1] != 3 or dst_arr.shape[1] != 3:
+        return None
+    n = min(len(src_arr), len(dst_arr))
+    if n < 3:
+        return None
+    src_arr = src_arr[:n]
+    dst_arr = dst_arr[:n]
+    if not (np.all(np.isfinite(src_arr)) and np.all(np.isfinite(dst_arr))):
+        return None
+
+    _, w_mirror = _detect_mirror_specular_outliers(src_arr, dst_arr, statuses=statuses)
+    if weights is not None:
+        w_init = np.asarray(weights, dtype=np.float64).reshape(-1)[:n]
+        w = np.clip(w_init, 0.0, 1e6) * w_mirror
+    else:
+        w = w_mirror.copy()
+
+    if np.count_nonzero(w > 1e-3) < 3:
+        w = np.ones(n, dtype=np.float64)
+
+    s_cur = 1.0
+    R_cur = np.eye(3, dtype=np.float64)
+    t_cur = np.zeros(3, dtype=np.float64)
+
+    for _ in range(max(1, int(max_iters))):
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-12:
+            return None
+        w_norm = w / w_sum
+        mu_src = np.sum(w_norm[:, None] * src_arr, axis=0)
+        mu_dst = np.sum(w_norm[:, None] * dst_arr, axis=0)
+        src_c = src_arr - mu_src
+        dst_c = dst_arr - mu_dst
+        var_src = float(np.sum(w_norm * np.sum(src_c ** 2, axis=1)))
+        if var_src < 1e-18:
+            return None
+        cov = (dst_c * w_norm[:, None]).T @ src_c
+        U, sing, Vt = np.linalg.svd(cov)
+        D = np.eye(3, dtype=np.float64)
+        if float(np.linalg.det(U) * np.linalg.det(Vt)) < 0.0:
+            D[2, 2] = -1.0
+        R_cur = U @ D @ Vt
+        s_raw = float(np.trace(np.diag(sing) @ D) / var_src)
+        s_cur = float(np.clip(s_raw, scale_bounds[0], scale_bounds[1]))
+        t_cur = mu_dst - s_cur * (R_cur @ mu_src)
+
+        aligned = (s_cur * (src_arr @ R_cur.T)) + t_cur
+        res = np.linalg.norm(dst_arr - aligned, axis=1)
+        med_r = float(np.median(res))
+        mad_r = max(float(np.median(np.abs(res - med_r))) * 1.4826, huber_delta)
+        w_huber = np.where(res <= mad_r, 1.0, mad_r / np.maximum(res, 1e-9))
+        # Strongly suppress virtual mirror outliers (> 2.5x robust scale)
+        w_huber = np.where(res > 2.8 * mad_r, 0.02 * w_huber, w_huber)
+        w_next = w_mirror * w_huber
+        if weights is not None:
+            w_next = w_next * np.clip(np.asarray(weights, dtype=np.float64).reshape(-1)[:n], 0.0, 1e6)
+        if np.count_nonzero(w_next > 1e-3) < 3:
+            break
+        w = w_next
+
+    return s_cur, R_cur, t_cur, w
+
+
+def _irls_huber_1d_gauge(vals: np.ndarray, init_val: float, delta: float = 0.02, n_iter: int = 6) -> float:
+    if len(vals) == 0:
+        return float(init_val)
+    loc = float(init_val)
+    for _ in range(n_iter):
+        abs_r = np.abs(vals - loc)
+        w = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-9:
+            break
+        loc = float(np.sum(w * vals) / w_sum)
+    return loc
+
+
+def compute_gravity_aligned_dtof_gauge(
+    session_dir: str | None,
+    gravity: np.ndarray | None = None,
+    level_frame: dict | None = None,
+) -> dict:
+    """Compute direct physical vertical clearance H and horizontal axial wall spans from
+    gravity-aligned VL53L8CX dToF status == 5 rays.
+    """
+    out = {
+        "valid": False,
+        "height_m": None,
+        "z_floor_m": None,
+        "z_ceiling_m": None,
+        "floor_hit_count": 0,
+        "ceiling_hit_count": 0,
+        "axial_bounds": {},
+        "axial_spans": {},
+    }
+    if not session_dir or not os.path.isdir(session_dir):
+        return out
+
+    proc_lidar_path = os.path.join(session_dir, "processed_lidar.csv")
+    raw_lidar_path = os.path.join(session_dir, "lidar.csv")
+    lidar_path = proc_lidar_path if os.path.isfile(proc_lidar_path) else raw_lidar_path
+    if not os.path.isfile(lidar_path):
+        return out
+
+    vio_path = os.path.join(session_dir, "processed_vio.csv")
+    use_vio = os.path.isfile(vio_path)
+    if not use_vio:
+        vio_path = os.path.join(session_dir, "odometry.csv")
+    if not os.path.isfile(vio_path):
+        return out
+
+    try:
+        tof_pack = load_processed_lidar_for_tof(session_dir)
+    except Exception:
+        tof_pack = {}
+
+    try:
+        from app.services.plane_segmentation import align_rotation, is_usable_gravity
+
+        lidar_df = (
+            tof_pack.get("df")
+            if isinstance(tof_pack, dict) and tof_pack.get("df") is not None
+            else pd.read_csv(lidar_path)
+        )
+        vio_df = pd.read_csv(vio_path)
+        if lidar_df.empty or vio_df.empty:
+            return out
+
+        raw_df = None
+        if (
+            "distance_0" not in lidar_df.columns
+            and "d0" not in lidar_df.columns
+            and os.path.isfile(raw_lidar_path)
+            and lidar_path != raw_lidar_path
+        ):
+            try:
+                cand_raw = pd.read_csv(raw_lidar_path)
+                if len(cand_raw) == len(lidar_df):
+                    raw_df = cand_raw
+            except Exception:
+                raw_df = None
+
+        ext_data = None
+        ext_grav = None
+        for ename in (
+            "refined_lidar_camera_extrinsics.json",
+            "processed_extrinsics.json",
+            "lidar_camera_extrinsics.json",
+        ):
+            ep = os.path.join(session_dir, ename)
+            if os.path.isfile(ep):
+                with open(ep, encoding="utf-8") as f:
+                    cand_ext = json.load(f)
+                if ext_grav is None and "gravity_vector" in cand_ext:
+                    ext_grav = cand_ext["gravity_vector"]
+                if ext_data is None and ("T_lidar_camera" in cand_ext or "lidar_to_camera" in cand_ext):
+                    ext_data = cand_ext
+
+        flip_h = bool(tof_pack.get("flip_h", False)) if isinstance(tof_pack, dict) else False
+        flip_v = bool(tof_pack.get("flip_v", False)) if isinstance(tof_pack, dict) else False
+
+        if (
+            isinstance(tof_pack, dict)
+            and tof_pack.get("T_lidar_camera") is not None
+            and tof_pack.get("rays") is not None
+        ):
+            T_lc = np.asarray(tof_pack["T_lidar_camera"], dtype=float)
+            R_cl = T_lc[:3, :3]
+            t_cl = T_lc[:3, 3]
+            rays = np.asarray(tof_pack["rays"], dtype=float)
+        else:
+            if ext_data is None:
+                return out
+            if "T_lidar_camera" in ext_data:
+                T_lc = np.asarray(ext_data["T_lidar_camera"], dtype=float)
+                R_cl = T_lc[:3, :3]
+                t_cl = T_lc[:3, 3]
+            elif "lidar_to_camera" in ext_data:
+                R_cl = np.array(ext_data["lidar_to_camera"]["rotation_row_major_3x3"], dtype=float).reshape(3, 3)
+                t_cl = np.array(ext_data["lidar_to_camera"]["translation_meters"], dtype=float)
+                if ext_data.get("source") == "bootstrap" and R_cl[0, 0] < -0.5 and R_cl[1, 1] < -0.5:
+                    R_cl = np.eye(3, dtype=float)
+            else:
+                return out
+
+            ray_path = os.path.join(session_dir, "processed_lidar_intrinsics.json")
+            if os.path.isfile(ray_path):
+                with open(ray_path, encoding="utf-8") as f:
+                    ray_data = json.load(f)
+                    rays = np.asarray(ray_data.get("rays", []), dtype=float)
+            elif "tof_rays_lidar" in ext_data:
+                rays = np.zeros((64, 3))
+                for r in ext_data["tof_rays_lidar"]:
+                    rays[int(r["zone"])] = [float(r["x"]), float(r["y"]), float(r["z"])]
+            else:
+                from app.services.vio_core.spad_depth_fusion import compute_vl53l8cx_rays
+
+                rays = compute_vl53l8cx_rays(grid_size=8, fov_deg=45.0)
+
+        if rays is None or rays.shape != (64, 3):
+            from app.services.vio_core.spad_depth_fusion import compute_vl53l8cx_rays
+
+            rays = compute_vl53l8cx_rays(grid_size=8, fov_deg=45.0)
+
+        rot_deg = int(tof_pack.get("camera_sensor_to_display_rotation_deg", 90)) if isinstance(tof_pack, dict) else 90
+        manifest_path = os.path.join(session_dir, "manifest.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, encoding="utf-8") as f:
+                    m_rot = json.load(f).get("display_rotation_degrees")
+                if m_rot is not None:
+                    rot_deg = int(m_rot)
+            except Exception:
+                rot_deg = 90
+
+        grav = None
+        if gravity is not None and is_usable_gravity(gravity):
+            grav = np.asarray(gravity, dtype=float).reshape(3)
+        elif ext_grav is not None:
+            grav = np.asarray(ext_grav, dtype=float).reshape(3)
+        elif ext_data is not None and "gravity_vector" in ext_data:
+            grav = np.asarray(ext_data["gravity_vector"], dtype=float).reshape(3)
+        if grav is None:
+            grav = np.array([0.0, 0.0, -9.80665], dtype=float)
+
+        r_align = align_rotation(grav / np.linalg.norm(grav))
+        R_level = np.eye(3, dtype=float)
+        t_level = np.zeros(3, dtype=float)
+        if isinstance(level_frame, dict):
+            if "rotation_3x3" in level_frame:
+                R_level = np.asarray(level_frame["rotation_3x3"], dtype=float).reshape(3, 3)
+            if "translation" in level_frame:
+                t_level = np.asarray(level_frame["translation"], dtype=float).reshape(3)
+
+        if use_vio:
+            vio_ts = vio_df["device_timestamp_ns"].to_numpy(dtype=np.float64)
+            if "device_timestamp_ns" in lidar_df:
+                lidar_ts = lidar_df["device_timestamp_ns"].to_numpy(dtype=np.float64)
+            elif "mobile_receive_timestamp_nanos" in lidar_df:
+                lidar_ts = lidar_df["mobile_receive_timestamp_nanos"].to_numpy(dtype=np.float64)
+            else:
+                return out
+        else:
+            vio_ts = vio_df["timestamp"].to_numpy(dtype=np.float64)
+            if len(vio_ts) and float(np.nanmedian(np.abs(vio_ts))) > 1e11:
+                vio_ts = vio_ts / 1e9
+            if "mobile_receive_timestamp_nanos" in lidar_df:
+                lidar_ts = lidar_df["mobile_receive_timestamp_nanos"].to_numpy(dtype=np.float64) / 1e9
+            elif "device_timestamp_ns" in lidar_df:
+                lidar_ts = lidar_df["device_timestamp_ns"].to_numpy(dtype=np.float64) / 1e9
+            else:
+                return out
+
+        src_df = raw_df if raw_df is not None else lidar_df
+        if "distance_0" in src_df.columns:
+            d_cols = [f"distance_{i}" for i in range(64)]
+            s_cols = [f"status_{i}" for i in range(64)]
+            scale_d = 1.0
+        else:
+            d_cols = [f"d{i}" for i in range(64)]
+            s_cols = [f"s{i}" for i in range(64)]
+            scale_d = 0.001
+
+        d_arr = src_df[d_cols].to_numpy(dtype=float) * scale_d
+        s_arr = src_df[s_cols].to_numpy(dtype=int)
+        vio_pos = vio_df[["x", "y", "z"]].to_numpy(dtype=float)
+        vio_quat = vio_df[["qx", "qy", "qz", "qw"]].to_numpy(dtype=float)
+        R_wc_all = Rotation.from_quat(vio_quat).as_matrix()
+        img_w, img_h = probe_session_image_size(session_dir=session_dir, default_size=(640, 480))
+        pose_src = "server_vio" if use_vio else None
+        session_R_dc = resolve_sensor_to_vio_rotation(
+            rot_deg, img_w, img_h, R_wc_all, grav, pose_source=pose_src
+        )
+
+        floor_s5: list[np.ndarray] = []
+        ceil_s5: list[np.ndarray] = []
+        floor_all: list[np.ndarray] = []
+        ceil_all: list[np.ndarray] = []
+        ax_hits: dict[str, list[np.ndarray]] = {"x_lo": [], "x_hi": [], "y_lo": [], "y_hi": []}
+
+        rays_pinhole = rays / np.maximum(np.abs(rays[:, 2:3]), 1e-6)
+        rays_unit = rays / np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-6)
+        step = max(1, len(lidar_df) // 1500)
+        for i in range(0, len(lidar_df), step):
+            t = lidar_ts[i]
+            if t < vio_ts[0] or t > vio_ts[-1]:
+                continue
+            idx = int(np.searchsorted(vio_ts, t))
+            if idx >= len(vio_ts):
+                idx = len(vio_ts) - 1
+            p_wc = vio_pos[idx]
+            R_wc = R_wc_all[idx] @ session_R_dc
+            d = remap_lidar_zones_to_camera_frame(d_arr[i], rot_deg=rot_deg, flip_h=flip_h, flip_v=flip_v)
+            s = remap_lidar_zones_to_camera_frame(s_arr[i], rot_deg=rot_deg, flip_h=flip_h, flip_v=flip_v)
+
+            valid = np.isin(s, [5, 9]) & (d > 0.15) & (d < 8.0)
+            if not np.any(valid):
+                continue
+
+            pts_lidar = rays_pinhole[valid] * d[valid, None]
+            pts_cam = (R_cl @ pts_lidar.T).T + t_cl
+            pts_world = (R_wc @ pts_cam.T).T + p_wc
+            pts_grav = (r_align @ pts_world.T).T
+            cam_grav = r_align @ p_wc
+            rel_grav = pts_grav - cam_grav
+
+            ray_cam = (R_cl @ rays_unit[valid].T).T
+            ray_world = (R_wc @ ray_cam.T).T
+            ray_grav = (r_align @ ray_world.T).T
+            st_valid = s[valid]
+            is_s5 = st_valid == 5
+
+            down_strict = is_s5 & (ray_grav[:, 2] <= -0.70) & (rel_grav[:, 2] <= -0.35)
+            up_strict = is_s5 & (ray_grav[:, 2] >= 0.70) & (rel_grav[:, 2] >= 0.25)
+            if np.any(down_strict):
+                floor_s5.append(pts_grav[down_strict, 2])
+            if np.any(up_strict):
+                ceil_s5.append(pts_grav[up_strict, 2])
+
+            down_fallback = (ray_grav[:, 2] <= -0.70) & (rel_grav[:, 2] <= -0.35)
+            up_fallback = (ray_grav[:, 2] >= 0.65) & (rel_grav[:, 2] >= 0.25)
+            if np.any(down_fallback):
+                floor_all.append(pts_grav[down_fallback, 2])
+            if np.any(up_fallback):
+                ceil_all.append(pts_grav[up_fallback, 2])
+
+            # Horizontal axial gauge from near-level views (|opt_z| <= 0.40) using status == 5 rays
+            R_lvl = R_level @ r_align @ R_wc
+            if abs(float(R_lvl[2, 2])) <= 0.40 and np.any(is_s5):
+                pts_lvl = (R_level @ pts_grav[is_s5].T).T + t_level
+                ray_lvl = (R_level @ ray_grav[is_s5].T).T
+                if np.any(ray_lvl[:, 0] <= -0.80):
+                    ax_hits["x_lo"].append(pts_lvl[ray_lvl[:, 0] <= -0.80, 0])
+                if np.any(ray_lvl[:, 0] >= 0.80):
+                    ax_hits["x_hi"].append(pts_lvl[ray_lvl[:, 0] >= 0.80, 0])
+                if np.any(ray_lvl[:, 1] <= -0.80):
+                    ax_hits["y_lo"].append(pts_lvl[ray_lvl[:, 1] <= -0.80, 1])
+                if np.any(ray_lvl[:, 1] >= 0.80):
+                    ax_hits["y_hi"].append(pts_lvl[ray_lvl[:, 1] >= 0.80, 1])
+
+        f_s5 = np.concatenate(floor_s5) if floor_s5 else np.zeros(0, dtype=float)
+        c_s5 = np.concatenate(ceil_s5) if ceil_s5 else np.zeros(0, dtype=float)
+        f_fb = np.concatenate(floor_all) if floor_all else np.zeros(0, dtype=float)
+        c_fb = np.concatenate(ceil_all) if ceil_all else np.zeros(0, dtype=float)
+
+        if len(f_s5) >= 30 and len(c_s5) >= 30:
+            z_fl_init = float(np.percentile(f_s5, 15.0))
+            fl_win = f_s5[np.abs(f_s5 - z_fl_init) <= 0.08]
+            z_fl = _irls_huber_1d_gauge(fl_win, z_fl_init, delta=0.02) if len(fl_win) >= 10 else z_fl_init
+
+            z_c_init = float(np.percentile(c_s5, 85.0))
+            c_win = c_s5[np.abs(c_s5 - z_c_init) <= 0.08]
+            z_c = _irls_huber_1d_gauge(c_win, z_c_init, delta=0.02) if len(c_win) >= 10 else z_c_init
+            out["floor_hit_count"] = int(len(f_s5))
+            out["ceiling_hit_count"] = int(len(c_s5))
+        elif len(f_fb) >= 50 and len(c_fb) >= 50:
+            z_fl_init = float(np.percentile(f_fb, 15.0))
+            fl_win = f_fb[np.abs(f_fb - z_fl_init) <= 0.08]
+            z_fl = _irls_huber_1d_gauge(fl_win, z_fl_init, delta=0.02) if len(fl_win) >= 10 else z_fl_init
+
+            z_c_init = float(np.percentile(c_fb, 85.0))
+            c_win = c_fb[np.abs(c_fb - z_c_init) <= 0.08]
+            z_c = _irls_huber_1d_gauge(c_win, z_c_init, delta=0.02) if len(c_win) >= 10 else z_c_init
+            out["floor_hit_count"] = int(len(f_fb))
+            out["ceiling_hit_count"] = int(len(c_fb))
+        else:
+            z_fl, z_c = None, None
+
+        if z_fl is not None and z_c is not None:
+            h_val = float(z_c - z_fl)
+            if 1.80 < h_val <= 6.0:
+                out["valid"] = True
+                out["height_m"] = float(round(h_val, 4))
+                out["z_floor_m"] = float(round(z_fl, 4))
+                out["z_ceiling_m"] = float(round(z_c, 4))
+
+        for ax_name, lo_key, hi_key in (("x", "x_lo", "x_hi"), ("y", "y_lo", "y_hi")):
+            lo_arr = np.concatenate(ax_hits[lo_key]) if ax_hits[lo_key] else np.zeros(0, dtype=float)
+            hi_arr = np.concatenate(ax_hits[hi_key]) if ax_hits[hi_key] else np.zeros(0, dtype=float)
+            if len(lo_arr) >= 20 and len(hi_arr) >= 20:
+                v_lo_init = float(np.percentile(lo_arr, 15.0))
+                w_lo = lo_arr[np.abs(lo_arr - v_lo_init) <= 0.08]
+                v_lo = _irls_huber_1d_gauge(w_lo, v_lo_init, delta=0.02) if len(w_lo) >= 8 else v_lo_init
+
+                v_hi_init = float(np.percentile(hi_arr, 85.0))
+                w_hi = hi_arr[np.abs(hi_arr - v_hi_init) <= 0.08]
+                v_hi = _irls_huber_1d_gauge(w_hi, v_hi_init, delta=0.02) if len(w_hi) >= 8 else v_hi_init
+                if v_hi > v_lo + 0.50:
+                    out["axial_bounds"][ax_name] = (float(round(v_lo, 4)), float(round(v_hi, 4)))
+                    out["axial_spans"][ax_name] = float(round(v_hi - v_lo, 4))
+
+        return out
+    except Exception as exc:
+        logger.warning("Failed to compute gravity-aligned dToF gauge: %s", exc)
+        return out
 
 
 

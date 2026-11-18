@@ -436,10 +436,11 @@ def parse_odometry_csv(file_stream: io.BytesIO) -> pd.DataFrame:
     }
     df = parse_telemetry_csv(file_stream, mappings, imu_scale="identity")
     ts = df["timestamp"].to_numpy(dtype=np.float64)
-    if np.nanmedian(ts) < 1e15:
-        device = np.rint(ts * 1e9).astype(np.int64)
-    else:
+    dt_odo = float(np.nanmedian(np.abs(np.diff(ts)))) if len(ts) >= 2 else 0.0
+    if dt_odo >= 1e5 or float(np.nanmedian(np.abs(ts))) >= 1e11:
         device = np.rint(ts).astype(np.int64)
+    else:
+        device = np.rint(ts * 1e9).astype(np.int64)
     out = pd.DataFrame({
         "device_timestamp_ns": device,
         "frame": df["frame"].to_numpy(),
@@ -452,6 +453,19 @@ def parse_odometry_csv(file_stream: io.BytesIO) -> pd.DataFrame:
         "qw": df["qw"].to_numpy(dtype=np.float64),
     })
     return out
+
+
+def select_best_tracking_island(
+    pose_df: pd.DataFrame,
+    imu_df: pd.DataFrame | None = None,
+    pose_convention: str = "opengl",
+) -> pd.DataFrame:
+    """Delegate multi-island SE(3) velocity-bridged trajectory stitching to runner implementation."""
+    from app.pipeline.runner import select_best_tracking_island as _runner_select_best_tracking_island
+
+    return _runner_select_best_tracking_island(
+        pose_df, imu_df=imu_df, pose_convention=pose_convention
+    )
 
 
 def assign_seq_num(df: pd.DataFrame) -> pd.DataFrame:
@@ -533,13 +547,17 @@ def hub_gap_stats(mcu_ns: np.ndarray, max_hold_ns: int) -> dict:
     }
 
 
-def mask_lidar_zones(lidar_df: pd.DataFrame) -> pd.DataFrame:
+def mask_lidar_zones(
+    lidar_df: pd.DataFrame, *, strict_primary_statuses: bool = False
+) -> pd.DataFrame:
     out = lidar_df.copy()
+    valid_statuses = [5, 9] if strict_primary_statuses else [5, 6, 9, 15]
+    max_dist_m = 10.0 if strict_primary_statuses else 25.0
     for i in range(64):
         dist_col = f"distance_{i}"
         status_col = f"status_{i}"
         out[dist_col] = out[dist_col].astype(float) / 1000.0
-        invalid = ~out[status_col].isin([5, 6, 9]) | (out[dist_col] < 0.020) | (out[dist_col] > 4.0)
+        invalid = ~out[status_col].isin(valid_statuses) | (out[dist_col] < 0.020) | (out[dist_col] > max_dist_m)
         out.loc[invalid, dist_col] = np.nan
     return out
 
@@ -599,11 +617,54 @@ def reorder_bounded_dejitter_buffer(
     out = out.sort_values(by=[ts_col, "_orig_idx"], kind="mergesort").reset_index(drop=True)
     out = out.drop(columns=["_orig_idx"])
 
-    # 3. Strictly monotonic guarantee
+    # 3. Drop exact duplicates (identical timestamp and measurement values)
+    meas_cols = [
+        c for c in out.columns
+        if c not in (ts_col, "seq_num", "imu_seq_num", "lidar_seq_num")
+    ]
+    if meas_cols:
+        out = out.drop_duplicates(subset=[ts_col] + meas_cols, keep="first").reset_index(drop=True)
+    else:
+        out = out.drop_duplicates(subset=[ts_col], keep="first").reset_index(drop=True)
+
+    n = len(out)
+    if n < 2:
+        return out
+
+    # 4. Distribute FIFO burst duplicate timestamps evenly across nominal sampling period (dt_nom / m)
     ts_sorted = out[ts_col].to_numpy(dtype=np.int64).copy()
+    diffs_sorted = np.diff(ts_sorted)
+    pos_sorted = diffs_sorted[diffs_sorted > 0]
+    dt_nom = int(np.median(pos_sorted)) if len(pos_sorted) > 0 else nominal_dt
+    if dt_nom <= 0:
+        dt_nom = 1000
+
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and ts_sorted[j] == ts_sorted[i]:
+            j += 1
+        m = j - i
+        if m > 1:
+            t_burst = ts_sorted[i]
+            prev_ts = ts_sorted[i - 1] if i > 0 else (t_burst - m * dt_nom)
+            max_span = max(m, int(round((m - 1) * dt_nom / m)))
+            if t_burst - prev_ts > max_span:
+                t_start = max(prev_ts + 1, t_burst - max_span)
+                for k in range(m):
+                    ts_sorted[i + k] = t_start + int(round(k * (t_burst - t_start) / max(m - 1, 1)))
+            else:
+                next_ts = ts_sorted[j] if j < n else (t_burst + m * dt_nom)
+                avail_fwd = max(m, min(dt_nom, next_ts - t_burst))
+                step = max(1, avail_fwd // m)
+                for k in range(1, m):
+                    ts_sorted[i + k] = t_burst + k * step
+        i = j
+
+    # Final strictly monotonic guard
     for i in range(1, n):
         if ts_sorted[i] <= ts_sorted[i - 1]:
-            ts_sorted[i] = ts_sorted[i - 1] + 1000
+            ts_sorted[i] = ts_sorted[i - 1] + max(1, dt_nom // max(n, 2))
     out[ts_col] = ts_sorted
 
     return out

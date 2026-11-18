@@ -22,6 +22,7 @@ try:
 except ImportError:  # pragma: no cover - CPU images always ship OpenCV
     cv2 = None
 
+from app.services.vio_core import numba_accelerated as _nba
 from app.services.vio_core.math_utils import so3_exp
 
 logger = logging.getLogger(__name__)
@@ -47,14 +48,23 @@ def gyro_relative_camera_rotation(
         return np.eye(3)
     i0 = int(np.searchsorted(gyro_t, t_prev, side="right"))   # first index with t_i > t_prev
     i1 = int(np.searchsorted(gyro_t, t_now, side="right"))    # first index with t_i > t_now
+    if i1 <= max(i0, 1):
+        return np.eye(3)
+    if _nba.JIT_ENABLED:
+        dR = _nba.nb_gyro_rot_window(
+            np.ascontiguousarray(gyro_t, dtype=np.float64),
+            np.ascontiguousarray(gyro_w, dtype=np.float64),
+            i0,
+            i1,
+            np.ascontiguousarray(bg0, dtype=np.float64),
+        )
+        return R_bc.T @ dR.T @ R_bc
     dR = np.eye(3)
     for i in range(max(i0, 1), i1):
         dt_i = float(gyro_t[i] - gyro_t[i - 1])
         if dt_i <= 0.0:
             continue
         dR = dR @ so3_exp((gyro_w[i] - bg0) * dt_i)
-    if i1 <= max(i0, 1):
-        return np.eye(3)
     return R_bc.T @ dR.T @ R_bc
 
 
@@ -126,6 +136,23 @@ def _process_worker(
     out_q,
     stop_evt,
 ) -> None:
+    with _nba.single_thread_openblas():
+        _process_worker_impl(
+            frames, gyro_t, gyro_w, bg0, R_bc, frontend_cls, frontend_kwargs, out_q, stop_evt
+        )
+
+
+def _process_worker_impl(
+    frames: list[FrontendFrame],
+    gyro_t: np.ndarray,
+    gyro_w: np.ndarray,
+    bg0: np.ndarray,
+    R_bc: np.ndarray,
+    frontend_cls,
+    frontend_kwargs: dict,
+    out_q,
+    stop_evt,
+) -> None:
     if cv2 is not None:
         raw_threads = os.environ.get("VIO_CV_THREADS", "4").strip()
         try:
@@ -133,6 +160,8 @@ def _process_worker(
         except ValueError:
             cv_threads = 4
         cv2.setNumThreads(cv_threads)
+        cv2.setRNGSeed(42)
+    np.random.seed(42)
     frontend = frontend_cls(**frontend_kwargs)
     t_last = None
     compute_time_s = 0.0

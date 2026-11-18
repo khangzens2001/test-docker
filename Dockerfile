@@ -52,7 +52,8 @@ RUN pip uninstall -y onnxruntime opencv-python opencv-python-headless && \
 
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/opt/conda/lib/python3.11/site-packages/torch/lib \
     OMP_NUM_THREADS=4 \
-    VIO_CV_THREADS=4
+    VIO_CV_THREADS=4 \
+    ENABLE_VGGT=true
 
 # 6. Copy core modules, app, weights, floorplan generator, icons, scripts, file API Server chính và handler vào thư mục space
 COPY app /app/vggt-space/app

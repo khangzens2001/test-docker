@@ -24,7 +24,7 @@ def is_vggt_enabled() -> bool:
     env_val = os.getenv("ENABLE_VGGT")
     if env_val is not None:
         return env_val.strip().lower() not in ("0", "false", "no", "off")
-    return getattr(settings, "ENABLE_VGGT", True)
+    return getattr(settings, "ENABLE_VGGT", False)
 
 
 def is_parallel_reconstruction_enabled() -> bool:

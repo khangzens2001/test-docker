@@ -84,13 +84,40 @@ def fit_clock_alignment_model(t_device_rel: np.ndarray, t_mcu_rel: np.ndarray, r
         )
         s_est, _ = res_clean.x
 
-    # Pass 2: Estimate offset c using the 10th percentile of the residuals
-    # This captures the minimum-latency envelope without introducing symmetric truncation bias
+    # Pass 2: Jointly refine (s, c) using asymmetric pinball (quantile) IRLS (tau = 0.10)
+    # to handle one-sided queueing delay noise (eps_queue >= 0) without pulling slope s.
+    tau = 0.10
     residuals_raw = y_sec - s_est * x_sec
-    c_envelope_sec = np.percentile(residuals_raw, 10)
+    c_est_sec = float(np.percentile(residuals_raw, 10))
+    if np.sum(clean) >= 2:
+        x_in = x_sec[clean]
+        y_in = y_sec[clean]
+        A_mat = np.column_stack([x_in, np.ones_like(x_in)])
+        eps_irls = max(1e-6, 0.05 * f_scale)
+        for _ in range(15):
+            u = y_in - (s_est * x_in + c_est_sec)
+            # Pinball loss L_tau(u) = u * (tau - I(u < 0)); IRLS weight w_i = L_tau(u_i) / u_i^2
+            pinball_factor = np.where(u >= 0.0, tau, 1.0 - tau)
+            w_q = pinball_factor / np.maximum(np.abs(u), eps_irls)
+            # Downweight extreme positive queue spikes beyond 4 * f_scale
+            w_q = np.where(u > 4.0 * f_scale, w_q * (4.0 * f_scale / np.maximum(u, 1e-6)), w_q)
+            Aw = A_mat * w_q[:, None]
+            lhs = A_mat.T @ Aw
+            if abs(float(np.linalg.det(lhs))) < 1e-18:
+                break
+            rhs = A_mat.T @ (w_q * y_in)
+            params_new = np.linalg.solve(lhs, rhs)
+            if np.max(np.abs(params_new - np.array([s_est, c_est_sec]))) < 1e-9:
+                s_est, c_est_sec = float(params_new[0]), float(params_new[1])
+                break
+            s_est, c_est_sec = float(params_new[0]), float(params_new[1])
+        residuals_raw = y_sec - s_est * x_sec
+        c_envelope_sec = float(np.percentile(residuals_raw[clean], 10))
+    else:
+        c_envelope_sec = c_est_sec
 
-    # Plausibility check: drift slope within 1000 ppm
-    if abs(s_est - 1.0) < 0.001:
+    # Plausibility check: drift slope within 5000 ppm (0.005)
+    if abs(s_est - 1.0) < 0.005:
         return float(s_est), float(c_envelope_sec * 1e9)
     else:
         # Fallback to nominal slope and 10th percentile offset to capture minimum latency
@@ -431,10 +458,14 @@ def _solve_wahba_svd(
     u_p = w_p / np.maximum(norm_p, 1e-12)
     u_h = w_h / np.maximum(norm_h, 1e-12)
 
-    weights = np.ones(w_p.shape[0], dtype=np.float64)
+    # Optimal BLUE inverse directional variance weights: w_i = (||w_p,i||^-2 + ||w_h,i||^-2)^-1
+    inv_var_weights = 1.0 / (
+        1.0 / np.maximum(norm_p[:, 0] ** 2, 1e-12)
+        + 1.0 / np.maximum(norm_h[:, 0] ** 2, 1e-12)
+    )
+    weights = inv_var_weights.copy()
     if use_irls:
-        mag_weights = np.sqrt(norm_p[:, 0] * norm_h[:, 0])
-        weights = mag_weights.copy()
+        mag_weights = inv_var_weights.copy()
 
     R = None
     S = None
@@ -456,8 +487,8 @@ def _solve_wahba_svd(
             ang_deg = np.degrees(np.arctan2(sin_th, cos_th))
             mad = float(np.median(ang_deg)) * 1.4826 + 0.1
             huber = np.where(ang_deg <= 1.5 * mad, 1.0, (1.5 * mad) / np.maximum(ang_deg, 1e-6))
-            # Soft trim extreme transition outliers (> 2.5 * mad)
-            huber = np.where(ang_deg <= 2.5 * mad, huber, 0.0)
+            # Soft trim extreme transition outliers (> 2.0 * mad)
+            huber = np.where(ang_deg <= 2.0 * mad, huber, 0.0)
             if np.count_nonzero(huber > 0) < WAHBA_MIN_PAIRS:
                 break
             weights = mag_weights * huber
@@ -473,20 +504,24 @@ def _solve_wahba_svd(
     sin_th = np.linalg.norm(np.cross(a, b), axis=1)
     cos_th = np.sum(a * b, axis=1)
     theta_deg = np.degrees(np.arctan2(sin_th, cos_th))
-    if use_irls and float(np.percentile(theta_deg, 85)) < 6.0 and float(np.percentile(theta_deg, 95)) < 12.0:
-        mad = float(np.median(theta_deg)) * 1.4826 + 0.1
-        inliers = theta_deg <= max(2.0 * mad, 1.8)
-        if np.count_nonzero(inliers) >= WAHBA_MIN_PAIRS:
-            w_mag = (norm_p[inliers, 0] * norm_h[inliers, 0])
-            w_sum = float(np.sum(w_mag))
-            if w_sum > 1e-12:
-                residual_rms_deg = float(np.sqrt(np.sum(w_mag * (theta_deg[inliers] ** 2)) / w_sum))
-            else:
-                residual_rms_deg = float(np.sqrt(np.mean(theta_deg[inliers] ** 2)))
+    if use_irls:
+        # Smooth continuous transition between IRLS inlier weight (weights = inv_var_weights * huber)
+        # and full-stream inverse-variance weight as p85 grows across [7.0 .. 12.0] deg,
+        # eliminating the hard discontinuity at p85 = 6.0 deg while catching non-rigid streams.
+        p85_deg = float(np.percentile(theta_deg, 85))
+        alpha_nonrigid = float(np.clip((p85_deg - 7.0) / 5.0, 0.0, 1.0))
+        w_rms = (1.0 - alpha_nonrigid) * weights + alpha_nonrigid * inv_var_weights
+        w_sum = float(np.sum(w_rms))
+        if w_sum > 1e-12:
+            residual_rms_deg = float(np.sqrt(np.sum(w_rms * (theta_deg ** 2)) / w_sum))
         else:
             residual_rms_deg = float(np.sqrt(np.mean(theta_deg ** 2)))
     else:
-        residual_rms_deg = float(np.sqrt(np.mean(theta_deg ** 2)))
+        w_sum = float(np.sum(inv_var_weights))
+        if w_sum > 1e-12:
+            residual_rms_deg = float(np.sqrt(np.sum(inv_var_weights * (theta_deg ** 2)) / w_sum))
+        else:
+            residual_rms_deg = float(np.sqrt(np.mean(theta_deg ** 2)))
     return R, residual_rms_deg, sv_ratio
 
 
@@ -587,6 +622,20 @@ def estimate_R_phone_hub(
     if phone_ts.size < 2:
         return _wahba_result(False, None, "missing_stream", 0, None, None)
 
+    order_h = np.argsort(hub_ts, kind="mergesort")
+    hub_ts = hub_ts[order_h]
+    hub_g = hub_g[order_h]
+    uniq_h, inv_h = np.unique(hub_ts, return_inverse=True)
+    if uniq_h.size != hub_ts.size:
+        sums_h = np.zeros((uniq_h.size, 3), dtype=np.float64)
+        counts_h = np.zeros((uniq_h.size, 1), dtype=np.float64)
+        np.add.at(sums_h, inv_h, hub_g)
+        np.add.at(counts_h, inv_h, 1.0)
+        hub_ts = uniq_h
+        hub_g = sums_h / counts_h
+    if hub_ts.size < 2:
+        return _wahba_result(False, None, "missing_stream", 0, None, None)
+
     # Baseline candidate (zero lag, raw gyro)
     w_p_raw, w_h_raw = _match_gyro_pairs(phone_ts, phone_g, hub_ts, hub_g)
     n_pairs = int(w_p_raw.shape[0])
@@ -597,26 +646,81 @@ def estimate_R_phone_hub(
     try:
         p_norm = np.linalg.norm(phone_g, axis=1)
         h_norm = np.linalg.norm(hub_g, axis=1)
-        p_bias = np.median(phone_g[p_norm < 0.08], axis=0) if np.count_nonzero(p_norm < 0.08) >= 20 else np.zeros(3)
-        h_bias = np.median(hub_g[h_norm < 0.08], axis=0) if np.count_nonzero(h_norm < 0.08) >= 20 else np.zeros(3)
+        p_quiet = p_norm < 0.08
+        p_bias = np.median(phone_g[p_quiet], axis=0) if np.count_nonzero(p_quiet) >= 20 else np.zeros(3)
+
+        # Map stationary timestamps from calibrated Phone IMU onto Hub IMU timeline
+        idx_p = np.clip(np.searchsorted(phone_ts, hub_ts, side="left"), 0, phone_ts.size - 1)
+        idx_p_prev = np.maximum(0, idx_p - 1)
+        choose_prev = np.abs(hub_ts - phone_ts[idx_p_prev]) <= np.abs(phone_ts[idx_p] - hub_ts)
+        nearest_p_idx = np.where(choose_prev, idx_p_prev, idx_p)
+        dt_nearest = np.abs(hub_ts - phone_ts[nearest_p_idx])
+        h_quiet_mapped = p_quiet[nearest_p_idx] & (dt_nearest <= 20_000_000)
+        if np.count_nonzero(h_quiet_mapped) >= 10:
+            h_bias = np.median(hub_g[h_quiet_mapped], axis=0)
+        elif np.count_nonzero(h_norm < 0.08) >= 10:
+            h_bias = np.median(hub_g[h_norm < 0.08], axis=0)
+        else:
+            h_bias = np.zeros(3)
+
         p_g_bc = phone_g - p_bias
         h_g_bc = hub_g - h_bias
 
-        fs_p = 1e9 / max(1.0, float(np.median(np.diff(phone_ts))))
-        fs_h = 1e9 / max(1.0, float(np.median(np.diff(hub_ts))))
+        dt_p_med = float(np.median(np.diff(phone_ts)))
+        dt_h_med = float(np.median(np.diff(hub_ts)))
+        fs_p = 1e9 / max(1.0, dt_p_med)
+        fs_h = 1e9 / max(1.0, dt_h_med)
+
         if phone_g.shape[0] >= 30 and fs_p > 30.0:
-            p_g_filt = apply_butterworth_lowpass(p_g_bc, fs_p, (phone_ts - phone_ts[0]) / 1e9, cutoff_ratio=min(0.25, 12.0 / fs_p))
+            dt_p_u = int(np.clip(round(dt_p_med), 1_000_000, 33_333_333))
+            p_ts_u = np.arange(phone_ts[0], phone_ts[-1] + 1, dt_p_u, dtype=np.int64)
+            if p_ts_u.size >= 30:
+                p_g_u = pchip_resample(
+                    (phone_ts - phone_ts[0]).astype(np.float64),
+                    p_g_bc,
+                    (p_ts_u - phone_ts[0]).astype(np.float64),
+                )
+                fs_p_u = 1e9 / float(dt_p_u)
+                p_g_filt = apply_butterworth_lowpass(
+                    p_g_u, fs_p_u, (p_ts_u - p_ts_u[0]) / 1e9, cutoff_ratio=min(0.25, 10.0 / fs_p_u)
+                )
+                p_ts_eval = p_ts_u
+            else:
+                p_g_filt = apply_butterworth_lowpass(
+                    p_g_bc, fs_p, (phone_ts - phone_ts[0]) / 1e9, cutoff_ratio=min(0.25, 10.0 / fs_p)
+                )
+                p_ts_eval = phone_ts
         else:
             p_g_filt = p_g_bc
+            p_ts_eval = phone_ts
+
         if hub_g.shape[0] >= 30 and fs_h > 30.0:
-            h_g_filt = apply_butterworth_lowpass(h_g_bc, fs_h, (hub_ts - hub_ts[0]) / 1e9, cutoff_ratio=min(0.25, 12.0 / fs_h))
+            dt_h_u = int(np.clip(round(dt_h_med), 1_000_000, 33_333_333))
+            h_ts_u = np.arange(hub_ts[0], hub_ts[-1] + 1, dt_h_u, dtype=np.int64)
+            if h_ts_u.size >= 30:
+                h_g_u = pchip_resample(
+                    (hub_ts - hub_ts[0]).astype(np.float64),
+                    h_g_bc,
+                    (h_ts_u - hub_ts[0]).astype(np.float64),
+                )
+                fs_h_u = 1e9 / float(dt_h_u)
+                h_g_filt = apply_butterworth_lowpass(
+                    h_g_u, fs_h_u, (h_ts_u - h_ts_u[0]) / 1e9, cutoff_ratio=min(0.25, 10.0 / fs_h_u)
+                )
+                h_ts_eval = h_ts_u
+            else:
+                h_g_filt = apply_butterworth_lowpass(
+                    h_g_bc, fs_h, (hub_ts - hub_ts[0]) / 1e9, cutoff_ratio=min(0.25, 10.0 / fs_h)
+                )
+                h_ts_eval = hub_ts
         else:
             h_g_filt = h_g_bc
+            h_ts_eval = hub_ts
 
-        lag_ns = find_temporal_offset_subms(phone_ts, p_g_filt, hub_ts, h_g_filt)
+        lag_ns = find_temporal_offset_subms(p_ts_eval, p_g_filt, h_ts_eval, h_g_filt)
         best_lag_ns = int(lag_ns)
-        hub_ts_shifted = hub_ts - lag_ns
-        w_p_opt, w_h_opt = _match_gyro_pairs(phone_ts, p_g_filt, hub_ts_shifted, h_g_filt)
+        hub_ts_shifted = h_ts_eval - lag_ns
+        w_p_opt, w_h_opt = _match_gyro_pairs(p_ts_eval, p_g_filt, hub_ts_shifted, h_g_filt)
         if w_p_opt.shape[0] >= WAHBA_MIN_PAIRS:
             R_opt, rms_opt, sv_opt = _solve_wahba_svd(w_p_opt, w_h_opt, use_irls=True)
             if (

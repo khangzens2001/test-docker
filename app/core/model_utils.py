@@ -1,17 +1,28 @@
-import onnxruntime as ort
-
 from app.core.config import settings
-from app.core.cuda_guard import assert_cuda_ready
+from app.core.cuda_guard import assert_cuda_ready, preload_cuda_runtime
 
 
-def _cuda_provider_tuple():
+def _preload_torch_cuda_libs() -> None:
+    import torch
+
+    if torch.cuda.is_available() and hasattr(torch, "zeros"):
+        _ = torch.zeros(1, device="cuda")
+
+
+try:
+    import onnxruntime as ort
+except ImportError as _ort_exc:  # pragma: no cover
+    raise ImportError("onnxruntime is required by app.core.model_utils") from _ort_exc
+
+
+def _cuda_provider_tuple() -> tuple[str, dict[str, int | str]]:
     return (
         "CUDAExecutionProvider",
         {
-            "device_id": str(getattr(settings, "CUDA_DEVICE_ID", 0)),
-            "gpu_mem_limit": str(
-                getattr(settings, "ONNX_VRAM_LIMIT_BYTES", 2 * 1024 * 1024 * 1024)
-            ),
+            "device_id": int(getattr(settings, "CUDA_DEVICE_ID", 0)),
+            "gpu_mem_limit": int(settings.ONNX_VRAM_LIMIT_BYTES),
+            "arena_extend_strategy": "kSameAsRequested",
+            "cudnn_conv_algo_search": "HEURISTIC",
         },
     )
 
@@ -24,6 +35,7 @@ def create_onnx_session_from_bytes(model_bytes: bytes) -> ort.InferenceSession:
     session_options.graph_optimization_level = (
         ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     )
+    session_options.use_deterministic_compute = True
 
     if settings.REQUIRE_CUDA:
         assert_cuda_ready()
@@ -43,6 +55,11 @@ def create_onnx_session_from_bytes(model_bytes: bytes) -> ort.InferenceSession:
     if "CoreMLExecutionProvider" in available_providers:
         providers.append("CoreMLExecutionProvider")
     if "CUDAExecutionProvider" in available_providers:
+        preload_cuda_runtime()
+        try:
+            _preload_torch_cuda_libs()
+        except Exception:
+            pass
         providers.append(_cuda_provider_tuple())
     providers.append("CPUExecutionProvider")
     return ort.InferenceSession(model_bytes, session_options, providers=providers)

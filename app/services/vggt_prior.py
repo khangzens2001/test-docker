@@ -1,13 +1,38 @@
 """VGGT topology prior: Sim(3) camera-centre alignment, T2 LiDAR snap, artifact load."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
+import threading
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+
+import tempfile
+
+os.environ.setdefault(
+    "NUMBA_CACHE_DIR",
+    os.path.join(tempfile.gettempdir(), f"numba_cache_{os.getuid()}"),
+)
+os.makedirs(os.environ["NUMBA_CACHE_DIR"], exist_ok=True)
+try:
+    from numba import njit as _numba_njit
+
+    _HAVE_NUMBA = True
+except ImportError:
+    _HAVE_NUMBA = False
+
+    def _numba_njit(*args, **kwargs):
+        def _dec(fn):
+            return fn
+
+        return _dec
+
+_JIT_ENABLED = _HAVE_NUMBA and os.environ.get("NUMBA_DISABLE_JIT", "0").strip() != "1"
 
 from app.services.occupancy_layout import (
     BBOX_FILL_RATIO_THRESHOLD,
@@ -160,7 +185,43 @@ def _umeyama_sim3(src: np.ndarray, dst: np.ndarray) -> tuple[float, np.ndarray, 
     return s, R, t
 
 
-def estimate_sim3_camera_centers(src: np.ndarray, dst: np.ndarray) -> Sim3Result:
+def _robust_sim3_umeyama(
+    src: np.ndarray,
+    dst: np.ndarray,
+    weights: np.ndarray | None = None,
+    statuses: np.ndarray | None = None,
+    *,
+    max_iters: int = 8,
+    huber_delta: float = 0.08,
+) -> tuple[float, np.ndarray, np.ndarray] | None:
+    """Weighted Sim(3) Umeyama solver with IRLS Huber reweighting and mirror/specular outlier rejection."""
+    try:
+        from app.services.calibration import _robust_sim3_umeyama as _calib_robust_sim3
+
+        res = _calib_robust_sim3(
+            src,
+            dst,
+            weights=weights,
+            statuses=statuses,
+            max_iters=max_iters,
+            huber_delta=huber_delta,
+            scale_bounds=(SIM3_SCALE_MIN, SIM3_SCALE_MAX),
+        )
+        if res is not None:
+            s_r, R_r, t_r, _ = res
+            return float(s_r), R_r, t_r
+    except Exception:
+        pass
+    return _umeyama_sim3(src, dst)
+
+
+def estimate_sim3_camera_centers(
+    src: np.ndarray,
+    dst: np.ndarray,
+    *,
+    weights: np.ndarray | None = None,
+    statuses: np.ndarray | None = None,
+) -> Sim3Result:
     src = np.asarray(src, dtype=float)
     dst = np.asarray(dst, dtype=float)
     if src.ndim != 2 or dst.ndim != 2 or src.shape[1] != 3 or dst.shape[1] != 3:
@@ -187,17 +248,33 @@ def estimate_sim3_camera_centers(src: np.ndarray, dst: np.ndarray) -> Sim3Result
     if rms_dst < min_rms:
         return _empty_sim3(n, "degenerate_sim3")
 
-    fit_full = _umeyama_sim3(src, dst)
+    if weights is not None or statuses is not None:
+        fit_full = _robust_sim3_umeyama(src, dst, weights=weights, statuses=statuses)
+    else:
+        fit_full = _umeyama_sim3(src, dst)
     if fit_full is None:
         return _empty_sim3(n, "degenerate_sim3")
     s, R, t = fit_full
     aligned = apply_sim3(src, s, R, t)
     rmse = float(np.sqrt(np.mean(np.sum((dst - aligned) ** 2, axis=1))))
+    n_eff = n
+    if weights is None and statuses is None and rmse > SIM3_RMSE_MAX_M:
+        fit_rob = _robust_sim3_umeyama(src, dst)
+        if fit_rob is not None:
+            s_r, R_r, t_r = fit_rob
+            dists_r = np.linalg.norm(dst - apply_sim3(src, s_r, R_r, t_r), axis=1)
+            med_d = float(np.median(dists_r))
+            inl_mask = dists_r <= max(SIM3_RMSE_MAX_M, 2.5 * med_d)
+            n_inl_rob = int(np.count_nonzero(inl_mask))
+            if n_inl_rob >= max(SIM3_MIN_CAMERAS, int(np.ceil(0.75 * n))):
+                rmse_inl = float(np.sqrt(np.mean(dists_r[inl_mask] ** 2)))
+                if rmse_inl < rmse:
+                    s, R, t, rmse, n_eff = s_r, R_r, t_r, rmse_inl, n_inl_rob
     if rms_dst < SIM3_MIN_RMS_RADIUS_M and rmse > 0.025:
         return _empty_sim3(n, "degenerate_sim3")
 
     if np.isfinite(s) and SIM3_SCALE_MIN <= s <= SIM3_SCALE_MAX and np.isfinite(rmse) and rmse <= SIM3_RMSE_MAX_M:
-        return Sim3Result(ok=True, s=s, R=R, t=t, rmse=rmse, n=n, reason=None)
+        return Sim3Result(ok=True, s=s, R=R, t=t, rmse=rmse, n=n_eff, reason=None)
 
     # RANSAC Umeyama: if full set exceeds RMSE_MAX (e.g. drifting outlier cameras),
     # find consensus inlier set (keeping 70-85% cameras) and refit.
@@ -268,10 +345,10 @@ class RobustVggtPointcloudRegistrar:
         """Estimates vertical clearance from density peaks rather than naive percentiles."""
         from app.services.plane_segmentation import DEFAULT_HEIGHT_M, estimate_ceiling_height
         fallback_h = float(DEFAULT_HEIGHT_M) if default_h is None else float(default_h)
-        if len(z_pts) < 100 or float(np.ptp(z_pts) if len(z_pts) else 0) < 0.3:
+        if len(z_pts) < 100 or float(np.ptp(z_pts) if len(z_pts) else 0) <= 1e-6:
             return fallback_h
         h = float(estimate_ceiling_height(z_pts, default_h=fallback_h))
-        return h if 1.5 <= h <= 4.0 else fallback_h
+        return h if (np.isfinite(h) and h > 0.0) else fallback_h
 
     def register(
         self,
@@ -310,7 +387,7 @@ class RobustVggtPointcloudRegistrar:
                     if (svals.size >= 3 and svals[0] > 1e-9)
                     else planar_ratio
                 )
-                if len(c_arr) >= 20 and planar_ratio >= 0.25:
+                if planar_ratio >= 0.25:
                     if r_rms < 0.08 or sig_ratio < 0.05:
                         cam_degenerate = True
                 elif r_rms < 0.20 or sig_ratio < 0.16:
@@ -348,6 +425,7 @@ class RobustVggtPointcloudRegistrar:
         best_score = float("inf")
         best_inliers = 0
         best_R_yaw = np.eye(3)
+        best_yaw_deg = 0.0
         best_t = np.zeros(3)
         best_rmse = float("inf")
 
@@ -399,32 +477,46 @@ class RobustVggtPointcloudRegistrar:
                     best_inliers = inliers
                     best_rmse = float(np.sqrt(sq_err / max(inliers, 1)))
                     best_R_yaw = R_yaw
+                    best_yaw_deg = float(yaw_deg)
                     best_t = t
 
-        # Translation refinement using Nelder-Mead on Cauchy loss
+        # Joint 4-DoF (yaw_deg, tx, ty, tz) refinement using Nelder-Mead on Cauchy loss
         from scipy.optimize import minimize
 
         init_t = best_t.copy()
-        rotated_eval = eval_pts @ best_R_yaw.T
+        base_yaw_deg = float(best_yaw_deg)
 
-        def _cauchy_loss(t_vec: np.ndarray) -> float:
-            pts_trans = rotated_eval + t_vec
+        def _cauchy_loss_4dof(params: np.ndarray) -> float:
+            dyaw_deg = float(params[0])
+            if abs(dyaw_deg) > 2.5:
+                return float("inf")
+            rad_c = np.radians(base_yaw_deg + dyaw_deg)
+            cc, sc = float(np.cos(rad_c)), float(np.sin(rad_c))
+            R_y = np.array([[cc, -sc, 0.0], [sc, cc, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+            pts_trans = (eval_pts @ R_y.T) + params[1:4]
             loss = 0.0
             for pt in pts_trans:
                 [_, _, dist2] = kdtree.search_knn_vector_3d(pt, 1)
                 loss += float(c2_half * np.log1p((dist2[0] / (c_loss ** 2))))
             return loss
 
+        init_params = np.array([0.0, best_t[0], best_t[1], best_t[2]], dtype=float)
         opt_res = minimize(
-            _cauchy_loss,
-            best_t,
+            _cauchy_loss_4dof,
+            init_params,
             method="Nelder-Mead",
-            options={"maxiter": 100, "xatol": 1e-3, "fatol": 1e-3},
+            options={"maxiter": 120, "xatol": 1e-3, "fatol": 1e-3},
         )
         if opt_res.success or opt_res.fun < best_score:
-            if not has_cam or np.linalg.norm(opt_res.x - init_t) <= 0.25:
-                best_t = opt_res.x
+            cand_dyaw = float(opt_res.x[0])
+            cand_t_opt = opt_res.x[1:4]
+            if abs(cand_dyaw) <= 2.5 and (not has_cam or np.linalg.norm(cand_t_opt - init_t) <= 0.25):
+                rad_opt = np.radians(base_yaw_deg + cand_dyaw)
+                c_o, s_o = float(np.cos(rad_opt)), float(np.sin(rad_opt))
+                best_R_yaw = np.array([[c_o, -s_o, 0.0], [s_o, c_o, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+                best_t = cand_t_opt
 
+        rotated_eval = eval_pts @ best_R_yaw.T
         transformed = rotated_eval + best_t
         inliers = 0
         sq_err = 0.0
@@ -499,10 +591,129 @@ def _clip_mask_for_t2_walls(xy: np.ndarray, walls: list[T2Wall]) -> np.ndarray:
     return mask
 
 
+@_numba_njit(cache=True)
+def _nb_median_1d(vals: np.ndarray) -> float:
+    return float(np.median(vals))
+
+
+@_numba_njit(cache=True)
+def _nb_pct_span_1d(vals: np.ndarray, q_lo: float, q_hi: float) -> float:
+    return float(np.percentile(vals, q_hi) - np.percentile(vals, q_lo))
+
+
+@_numba_njit(cache=True)
+def _nb_irls_huber_1d(vals: np.ndarray, init_val: float, delta: float, n_iter: int) -> float:
+    n = vals.shape[0]
+    if n == 0:
+        return init_val
+    loc = float(np.median(vals))
+    for _ in range(n_iter):
+        w_sum = 0.0
+        w_val_sum = 0.0
+        for i in range(n):
+            v = vals[i]
+            abs_r = abs(v - loc)
+            if abs_r <= delta:
+                w = 1.0
+            else:
+                denom = abs_r if abs_r > 1e-9 else 1e-9
+                w = delta / denom
+            w_sum += w
+            w_val_sum += w * v
+        if w_sum <= 1e-9:
+            break
+        loc = w_val_sum / w_sum
+    return loc
+
+
+@_numba_njit(cache=True)
+def _nb_irls_huber_window_1d(
+    vals: np.ndarray,
+    center: float,
+    half_width: float,
+    init_val: float,
+    delta: float,
+    n_iter: int,
+) -> float:
+    n = vals.shape[0]
+    cnt = 0
+    for i in range(n):
+        if abs(vals[i] - center) <= half_width:
+            cnt += 1
+    if cnt == 0:
+        return init_val
+    sub = np.empty(cnt, dtype=np.float64)
+    j = 0
+    for i in range(n):
+        v = vals[i]
+        if abs(v - center) <= half_width:
+            sub[j] = v
+            j += 1
+    return _nb_irls_huber_1d(sub, init_val, delta, n_iter)
+
+
+@_numba_njit(cache=True)
+def _nb_kde_support_from_hist(
+    grid: np.ndarray,
+    sub_ctrs: np.ndarray,
+    sub_cnts: np.ndarray,
+    lo: float,
+    hi: float,
+    flat_r: float,
+    sigma_r: float,
+) -> np.ndarray:
+    n_grid = grid.shape[0]
+    support = np.zeros(n_grid, dtype=np.float64)
+    if n_grid <= 1 or hi <= lo:
+        return support
+    inv_step = (n_grid - 1) / (hi - lo)
+    r_cut = flat_r + 9.5 * sigma_r
+    inv_sig = 1.0 / sigma_r
+    for k in range(sub_ctrs.shape[0]):
+        c = sub_ctrs[k]
+        w = float(sub_cnts[k])
+        i0 = int(math.floor((c - r_cut - lo) * inv_step))
+        if i0 < 0:
+            i0 = 0
+        i1 = int(math.ceil((c + r_cut - lo) * inv_step))
+        if i1 >= n_grid:
+            i1 = n_grid - 1
+        for i in range(i0, i1 + 1):
+            d = abs(grid[i] - c)
+            if d <= flat_r:
+                support[i] += w
+            else:
+                z = (d - flat_r) * inv_sig
+                support[i] += w * math.exp(-0.5 * z * z)
+    return support
+
+
+def _fast_median(vals: np.ndarray) -> float:
+    if _JIT_ENABLED and len(vals) > 0:
+        return float(_nb_median_1d(np.ascontiguousarray(vals, dtype=np.float64)))
+    return float(np.median(vals))
+
+
+def _fast_pct_span(vals: np.ndarray, q_lo: float, q_hi: float) -> float:
+    if _JIT_ENABLED and len(vals) > 0:
+        return float(_nb_pct_span_1d(np.ascontiguousarray(vals, dtype=np.float64), float(q_lo), float(q_hi)))
+    p_lo, p_hi = np.percentile(vals, [q_lo, q_hi])
+    return float(p_hi - p_lo)
+
+
 def _irls_huber_1d(vals: np.ndarray, init_val: float, delta: float = 0.012, n_iter: int = 5) -> float:
     """Compute continuous 1D location estimate via Iteratively Reweighted Least Squares (Huber M-estimator)."""
     if len(vals) == 0:
         return float(init_val)
+    if _JIT_ENABLED:
+        return float(
+            _nb_irls_huber_1d(
+                np.ascontiguousarray(vals, dtype=np.float64),
+                float(init_val),
+                float(delta),
+                int(n_iter),
+            )
+        )
     loc = float(np.median(vals))
     for _ in range(n_iter):
         abs_r = np.abs(vals - loc)
@@ -525,56 +736,853 @@ def _continuous_kde_modes_1d(
     if len(in_win) == 0 or hi <= lo:
         empty = np.zeros(0, dtype=float)
         return empty, empty, empty, empty
-    n_grid = max(81, int(round((hi - lo) / 0.0025)) + 1)
+    s_w = max(float(window_m) / float(T2_BIN_M), 1e-3)
+    step_g = max(1e-5, 0.0025 * s_w)
+    n_grid = max(81, int(round((hi - lo) / step_g)) + 1)
     grid = np.linspace(lo, hi, n_grid)
     sub_edges = np.linspace(lo, hi, n_grid + 1)
     sub_cnts, _ = np.histogram(in_win, bins=sub_edges)
-    sub_ctrs = 0.5 * (sub_edges[:-1] + sub_edges[1:])
-    diff = np.abs(grid[:, None] - sub_ctrs[None, :])
+    nz = sub_cnts > 0
+    if not np.any(nz):
+        empty = np.zeros(0, dtype=float)
+        return empty, empty, grid, np.zeros(n_grid, dtype=float)
+    sub_ctrs = (0.5 * (sub_edges[:-1] + sub_edges[1:]))[nz]
     flat_r = 0.35 * window_m
-    sigma_r = max(0.20 * window_m, 1e-4)
-    kern = np.exp(-0.5 * (np.maximum(0.0, diff - flat_r) / sigma_r) ** 2)
-    support = kern @ sub_cnts.astype(float)
+    sigma_r = max(0.20 * window_m, 1e-5)
+    if _JIT_ENABLED:
+        support = _nb_kde_support_from_hist(
+            grid,
+            np.ascontiguousarray(sub_ctrs, dtype=np.float64),
+            np.ascontiguousarray(sub_cnts[nz], dtype=np.float64),
+            float(lo),
+            float(hi),
+            float(flat_r),
+            float(sigma_r),
+        )
+    else:
+        diff = np.abs(grid[:, None] - sub_ctrs[None, :])
+        kern = np.exp(-0.5 * (np.maximum(0.0, diff - flat_r) / sigma_r) ** 2)
+        support = kern @ sub_cnts[nz].astype(float)
 
-    local_max_idx: list[int] = []
-    for i in range(n_grid):
-        left_ok = i == 0 or support[i] >= support[i - 1]
-        right_ok = i == n_grid - 1 or support[i] >= support[i + 1]
-        strict = (i > 0 and support[i] > support[i - 1]) or (i < n_grid - 1 and support[i] > support[i + 1])
-        if left_ok and right_ok and strict and support[i] >= T2_PEAK_MIN_COUNT:
-            local_max_idx.append(i)
-    if not local_max_idx and float(np.max(support)) >= T2_PEAK_MIN_COUNT:
+    min_peak_support = min(float(T2_PEAK_MIN_COUNT), max(5.0, 0.08 * float(len(in_win))))
+    left_ok = np.empty(n_grid, dtype=bool)
+    left_ok[0] = True
+    left_ok[1:] = support[1:] >= support[:-1]
+    right_ok = np.empty(n_grid, dtype=bool)
+    right_ok[-1] = True
+    right_ok[:-1] = support[:-1] >= support[1:]
+    strict = np.zeros(n_grid, dtype=bool)
+    strict[1:] |= support[1:] > support[:-1]
+    strict[:-1] |= support[:-1] > support[1:]
+    local_max_idx = np.where(left_ok & right_ok & strict & (support >= min_peak_support))[0].tolist()
+    if not local_max_idx and float(np.max(support)) >= min_peak_support:
         local_max_idx.append(int(np.argmax(support)))
+
+    hint_sep_m = 0.035 * s_w
+    merge_sep_m = 0.030 * s_w
+    huber_delta_m = 0.012 * s_w
 
     # Only include the grid point closest to search_hint if no stronger true mode exists in the window
     hint_i = int(np.argmin(np.abs(grid - search_hint)))
-    if support[hint_i] >= T2_PEAK_MIN_COUNT:
-        if all(abs(grid[hint_i] - grid[m_i]) > 0.035 for m_i in local_max_idx) and all(
+    if support[hint_i] >= min_peak_support:
+        if all(abs(grid[hint_i] - grid[m_i]) > hint_sep_m for m_i in local_max_idx) and all(
             float(support[m_i]) <= 1.02 * float(support[hint_i]) for m_i in local_max_idx
         ):
             local_max_idx.append(hint_i)
 
-    # Merge modes closer than 0.030 m (keep the higher-support mode)
+    # Merge modes closer than merge_sep_m (keep the higher-support mode)
     local_max_idx.sort(key=lambda idx: float(support[idx]), reverse=True)
     kept_idx: list[int] = []
     for idx in local_max_idx:
-        if all(abs(grid[idx] - grid[k]) > 0.030 for k in kept_idx):
+        if all(abs(grid[idx] - grid[k]) > merge_sep_m for k in kept_idx):
             kept_idx.append(idx)
     kept_idx.sort()
 
-    centres = np.array(
-        [
-            _irls_huber_1d(in_win[np.abs(in_win - grid[idx]) <= 0.030], float(grid[idx]))
-            for idx in kept_idx
-        ],
-        dtype=float,
-    )
+    if _JIT_ENABLED:
+        in_win_c = np.ascontiguousarray(in_win, dtype=np.float64)
+        centres = np.array(
+            [
+                _nb_irls_huber_window_1d(
+                    in_win_c, float(grid[idx]), float(merge_sep_m), float(grid[idx]), float(huber_delta_m), 5
+                )
+                for idx in kept_idx
+            ],
+            dtype=float,
+        )
+    else:
+        centres = np.array(
+            [
+                _irls_huber_1d(in_win[np.abs(in_win - grid[idx]) <= merge_sep_m], float(grid[idx]), delta=huber_delta_m)
+                for idx in kept_idx
+            ],
+            dtype=float,
+        )
     cand_counts = np.array([float(support[idx]) for idx in kept_idx], dtype=float)
     return centres, cand_counts, grid, support
 
 
-def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2Result:
-    xy = np.asarray(lidar_xy, dtype=float).reshape(-1, 2)
+_ELEV_GRID_CACHE: dict[tuple, list[dict]] = {}
+_ELEV_GRID_CACHE_LOCK = threading.Lock()
+
+
+def extract_elevation_grid_planar_modes(
+    proj: np.ndarray,
+    t_wall: np.ndarray,
+    z_wall: np.ndarray,
+    lo: float,
+    hi: float,
+    *,
+    t_bounds: tuple[float, float] | None = None,
+    n_t_cols: int = 8,
+    max_patch_mad_m: float = 0.010,
+    coplanar_tol_m: float = 0.010,
+    min_coplanar_cols: int = 3,
+    min_plumb_cols: int = 2,
+    scale: float = 1.0,
+    dtof_s5_proj: np.ndarray | None = None,
+    dtof_s5_t: np.ndarray | None = None,
+    dtof_s5_z: np.ndarray | None = None,
+    max_slope: float = 0.0524,
+) -> list[dict[str, float | int | str | np.ndarray]]:
+    """Extract genuine planar wall modes from a 2D (t, z) elevation grid of surface patches.
+
+    Decomposes the orthogonal-wall-bounded interior wall surface into (t_i, z_j) cells across
+    the full [15%, 96%] wall elevation, fits each cell's local planar mode via 1D Huber IRLS,
+    integrates direct status=5 dToF 3D references for exposed corners and upper wall bands,
+    retains only flat and vertically plumb patches, and extracts multi-column coplanar modes
+    allowing small lateral slope p(t) = c0 + k * (t - t_mid) (|k| <= tan(3 deg) ~ 0.0524) to
+    compensate for accumulated VIO yaw drift between opposing walls.
+    """
+    if len(proj) != len(t_wall) or len(proj) != len(z_wall) or hi <= lo:
+        return []
+    cache_key = None
+    if len(proj) >= 500:
+        try:
+            def _arr_digest(a: np.ndarray | None) -> bytes:
+                if a is None or len(a) == 0:
+                    return b""
+                return hashlib.blake2b(np.ascontiguousarray(a, dtype=np.float64).view(np.uint8), digest_size=16).digest()
+
+            cache_key = (
+                len(proj),
+                _arr_digest(proj),
+                _arr_digest(t_wall),
+                _arr_digest(z_wall),
+                round(float(lo), 6),
+                round(float(hi), 6),
+                (round(float(t_bounds[0]), 6), round(float(t_bounds[1]), 6)) if t_bounds is not None else None,
+                int(n_t_cols),
+                round(float(max_patch_mad_m), 6),
+                round(float(coplanar_tol_m), 6),
+                int(min_coplanar_cols),
+                int(min_plumb_cols),
+                round(float(scale), 6),
+                _arr_digest(dtof_s5_proj),
+                _arr_digest(dtof_s5_t),
+                _arr_digest(dtof_s5_z),
+                round(float(max_slope), 6),
+            )
+            with _ELEV_GRID_CACHE_LOCK:
+                cached_modes = _ELEV_GRID_CACHE.get(cache_key)
+                if cached_modes is not None:
+                    return [
+                        {**item, "cols": list(item["cols"]), "inliers": item["inliers"].copy()}
+                        for item in cached_modes
+                    ]
+        except Exception:
+            cache_key = None
+    s = max(float(scale), 1e-3)
+    tol_mad = float(max_patch_mad_m) * s
+    tol_cop = float(coplanar_tol_m) * s
+    m_win = (proj >= lo) & (proj <= hi)
+    if int(np.count_nonzero(m_win)) < 80:
+        return []
+    p_w = proj[m_win]
+    t_w = t_wall[m_win]
+    z_w = z_wall[m_win]
+    if len(p_w) > 20000:
+        step_w = max(1, len(p_w) // 20000)
+        p_w = p_w[::step_w]
+        t_w = t_w[::step_w]
+        z_w = z_w[::step_w]
+
+    has_s5 = (
+        dtof_s5_proj is not None
+        and dtof_s5_t is not None
+        and dtof_s5_z is not None
+        and len(dtof_s5_proj) == len(dtof_s5_t)
+        and len(dtof_s5_proj) == len(dtof_s5_z)
+        and len(dtof_s5_proj) > 0
+    )
+    if has_s5:
+        m_s5_w = (dtof_s5_proj >= lo) & (dtof_s5_proj <= hi)
+        p_s5 = np.asarray(dtof_s5_proj[m_s5_w], dtype=float)
+        t_s5 = np.asarray(dtof_s5_t[m_s5_w], dtype=float)
+        z_s5 = np.asarray(dtof_s5_z[m_s5_w], dtype=float)
+        has_s5 = len(p_s5) >= 12
+    else:
+        p_s5 = np.zeros(0, dtype=float)
+        t_s5 = np.zeros(0, dtype=float)
+        z_s5 = np.zeros(0, dtype=float)
+
+    margin_t = 0.035 * s
+    if t_bounds is not None and float(t_bounds[1]) - float(t_bounds[0]) > 0.25 * s + 2.0 * margin_t:
+        t_lo = float(t_bounds[0]) + margin_t
+        t_hi = float(t_bounds[1]) - margin_t
+    else:
+        t_p02, t_p98 = [float(v) for v in np.percentile(t_w, [2.0, 98.0])]
+        t_lo = t_p02 + margin_t
+        t_hi = t_p98 - margin_t
+    z01, z99 = [float(v) for v in np.percentile(z_wall, [1.0, 99.0])]
+    if has_s5 and len(z_s5) >= 20:
+        z99 = max(z99, float(np.percentile(z_s5, 98.5)))
+    z_sp = z99 - z01
+    if (t_hi - t_lo) < 0.25 * s or z_sp < 0.20 * s:
+        return []
+
+    t_mid = 0.5 * (t_lo + t_hi)
+    t_edges = np.linspace(t_lo, t_hi, n_t_cols + 1)
+    t_centers = 0.5 * (t_edges[:-1] + t_edges[1:])
+    z_edges = [z01 + f * z_sp for f in (0.15, 0.42, 0.68, 0.96)]
+    z_crown_lo = z01 + 0.78 * z_sp
+    by_z: dict[int, list[tuple[float, int, int, float]]] = {0: [], 1: [], 2: []}
+    s5_by_z: dict[int, list[tuple[float, int, int, float]]] = {0: [], 1: [], 2: []}
+
+    def _extract_s5_cell_modes(pc_s5: np.ndarray, zc_s5: np.ndarray) -> list[tuple[float, int, float]]:
+        if len(pc_s5) < 4:
+            return []
+        p50_s5 = _fast_median(pc_s5)
+        p75_s5 = float(np.percentile(pc_s5, 75.0))
+        if len(pc_s5) >= 10:
+            c_s5, _, _, _ = _continuous_kde_modes_1d(
+                pc_s5, lo, hi, p50_s5, window_m=0.015 * s
+            )
+            seeds_s5 = [p75_s5, p50_s5] + list(c_s5)
+        else:
+            seeds_s5 = [p75_s5, p50_s5]
+        raw_s5: list[tuple[float, int, float]] = []
+        for cm_s5 in seeds_s5:
+            inl_s5 = pc_s5[np.abs(pc_s5 - cm_s5) <= 0.016 * s]
+            if len(inl_s5) < 4:
+                continue
+            loc_s5 = _irls_huber_1d(inl_s5, float(cm_s5), delta=0.010 * s)
+            if any(abs(loc_s5 - prev[0]) <= 0.012 * s for prev in raw_s5):
+                continue
+            m_p_s5 = np.abs(pc_s5 - loc_s5) <= 0.020 * s
+            p_p_s5 = pc_s5[m_p_s5]
+            z_p_s5 = zc_s5[m_p_s5]
+            mad_s5 = _fast_median(np.abs(p_p_s5 - loc_s5))
+            if mad_s5 > max(tol_mad, 0.014 * s):
+                continue
+            if (
+                len(p_p_s5) >= 8
+                and _fast_pct_span(z_p_s5, 15.0, 85.0) >= 0.08 * min(s, z_sp)
+            ):
+                z_med_s5 = _fast_median(z_p_s5)
+                m_top_s5 = z_p_s5 >= z_med_s5
+                m_bot_s5 = z_p_s5 < z_med_s5
+                if np.any(m_top_s5) and np.any(m_bot_s5):
+                    if abs(_fast_median(p_p_s5[m_top_s5]) - _fast_median(p_p_s5[m_bot_s5])) > 0.016 * s:
+                        continue
+            raw_s5.append((float(loc_s5), int(len(inl_s5)), float(mad_s5)))
+        # Within a single (t, z) cell, if a deeper physical status=5 wall mode has strong
+        # support, it ray-carves shallower grazing hits in the same cell.
+        found_s5: list[tuple[float, int, float]] = []
+        min_deep_inl = max(4, int(0.20 * len(pc_s5)))
+        for loc_s5, n_inl_s5, mad_s5 in raw_s5:
+            carved_by_deeper = any(
+                0.012 * s <= (other_loc - loc_s5) <= 0.060 * s and other_inl >= min_deep_inl
+                for other_loc, other_inl, _ in raw_s5
+            )
+            if not carved_by_deeper:
+                found_s5.append((loc_s5, n_inl_s5, mad_s5))
+        return found_s5
+
+    bridged_s5_cols_z2: set[int] = set()
+    p_w = np.ascontiguousarray(p_w, dtype=np.float64)
+    z_w = np.ascontiguousarray(z_w, dtype=np.float64)
+    p_cols_w: list[np.ndarray] = []
+    z_cols_w: list[np.ndarray] = []
+    for ti_w in range(n_t_cols):
+        m_tw = (
+            (t_w >= t_edges[ti_w]) & (t_w <= t_edges[ti_w + 1])
+            if ti_w == n_t_cols - 1
+            else (t_w >= t_edges[ti_w]) & (t_w < t_edges[ti_w + 1])
+        )
+        p_cols_w.append(p_w[m_tw])
+        z_cols_w.append(z_w[m_tw])
+
+    p_cols_s5: list[np.ndarray] = []
+    z_cols_s5: list[np.ndarray] = []
+    med_s5_mid_cols: list[float | None] = []
+    col_all_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    mz_all_lazy: list[np.ndarray] | None = None
+    mz_crown_all_lazy: np.ndarray | None = None
+
+    def _get_col_all(ti_q: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        nonlocal mz_all_lazy, mz_crown_all_lazy
+        cached = col_all_cache.get(ti_q)
+        if cached is not None:
+            return cached
+        if mz_all_lazy is None:
+            mz_all_lazy = [
+                (z_wall >= z_edges[zi_k]) & (z_wall <= z_edges[zi_k + 1] if zi_k == 2 else z_wall < z_edges[zi_k + 1])
+                for zi_k in range(3)
+            ]
+            mz_crown_all_lazy = (z_wall >= z_crown_lo) & (z_wall <= z_edges[3])
+        m_t_all = (
+            (t_wall >= t_edges[ti_q]) & (t_wall <= t_edges[ti_q + 1])
+            if ti_q == n_t_cols - 1
+            else (t_wall >= t_edges[ti_q]) & (t_wall < t_edges[ti_q + 1])
+        )
+        entry = (
+            proj[m_t_all],
+            mz_all_lazy[0][m_t_all],
+            mz_all_lazy[1][m_t_all],
+            mz_all_lazy[2][m_t_all],
+            mz_crown_all_lazy[m_t_all],
+        )
+        col_all_cache[ti_q] = entry
+        return entry
+
+    if has_s5:
+        for ti_s in range(n_t_cols):
+            m_ts = (
+                (t_s5 >= t_edges[ti_s]) & (t_s5 <= t_edges[ti_s + 1])
+                if ti_s == n_t_cols - 1
+                else (t_s5 >= t_edges[ti_s]) & (t_s5 < t_edges[ti_s + 1])
+            )
+            p_cs = p_s5[m_ts]
+            z_cs = z_s5[m_ts]
+            p_cols_s5.append(p_cs)
+            z_cols_s5.append(z_cs)
+            m_mid_cs = (z_cs >= z_edges[0]) & (z_cs < z_edges[2])
+            med_s5_mid_cols.append(
+                _fast_median(p_cs[m_mid_cs]) if int(np.count_nonzero(m_mid_cs)) >= 4 else None
+            )
+
+    # Pre-check whether status=5 in the upper crown [78%, 96%] exhibits full-width DepthOR bridging
+    # across >= 5 columns including BOTH extreme room corners (ti == 0 and ti == n_t_cols - 1).
+    crown_bridged_cols: set[int] = set()
+    if has_s5:
+        for ti_c in range(n_t_cols):
+            p_cs_c = p_cols_s5[ti_c]
+            z_cs_c = z_cols_s5[ti_c]
+            mc_s5_cr = (z_cs_c >= z_crown_lo) & (z_cs_c <= z_edges[3])
+            if int(np.count_nonzero(mc_s5_cr)) < 8:
+                continue
+            cr_modes = _extract_s5_cell_modes(p_cs_c[mc_s5_cr], z_cs_c[mc_s5_cr])
+            if not cr_modes:
+                continue
+            loc_cr = max(m_c[0] for m_c in cr_modes)
+            med_s5_mid_c = med_s5_mid_cols[ti_c]
+            if med_s5_mid_c is not None and med_s5_mid_c < loc_cr - 0.018 * s:
+                continue
+            p_all_c, _, mz1_all_c, _, mzc_all_c = _get_col_all(ti_c)
+            m_band_c = (p_all_c >= loc_cr - 0.18 * s) & (p_all_c <= loc_cr + 0.04 * s)
+            m_b1_c = m_band_c & mz1_all_c
+            m_bcr_c = m_band_c & mzc_all_c
+            med1_c = _fast_median(p_all_c[m_b1_c]) if int(np.count_nonzero(m_b1_c)) >= 6 else None
+            medcr_c = _fast_median(p_all_c[m_bcr_c]) if int(np.count_nonzero(m_bcr_c)) >= 4 else None
+            if (
+                med1_c is not None
+                and med1_c < loc_cr - 0.025 * s
+                and (medcr_c is None or medcr_c < loc_cr - 0.015 * s)
+            ):
+                crown_bridged_cols.add(ti_c)
+    has_full_width_crown_bridging = (
+        len(crown_bridged_cols) >= 5
+        and 0 in crown_bridged_cols
+        and (n_t_cols - 1) in crown_bridged_cols
+    )
+
+    for zi in range(3):
+        z_lo_zi = z_edges[zi]
+        z_hi_zi = z_edges[zi + 1]
+        for ti in range(n_t_cols):
+            p_col_w = p_cols_w[ti]
+            z_col_w = z_cols_w[ti]
+            mc = (z_col_w >= z_lo_zi) & (z_col_w <= z_hi_zi if zi == 2 else z_col_w < z_hi_zi)
+
+            is_corner_col = ti <= 1 or ti >= n_t_cols - 2
+            cell_s5_modes: list[tuple[float, int, float]] = []
+            if has_s5 and (zi == 2 or is_corner_col):
+                p_cs_i = p_cols_s5[ti]
+                z_cs_i = z_cols_s5[ti]
+                mc_s5 = (z_cs_i >= z_lo_zi) & (z_cs_i <= z_hi_zi if zi == 2 else z_cs_i < z_hi_zi)
+                med_s5_mid = med_s5_mid_cols[ti]
+                if int(np.count_nonzero(mc_s5)) >= 4:
+                    for m_s5_item in _extract_s5_cell_modes(p_cs_i[mc_s5], z_cs_i[mc_s5]):
+                        if zi == 2 and med_s5_mid is not None and m_s5_item[0] > med_s5_mid + 0.020 * s:
+                            continue
+                        cell_s5_modes.append(m_s5_item)
+                if zi == 2:
+                    mc_s5_crown = (z_cs_i >= z_crown_lo) & (z_cs_i <= z_edges[3])
+                    if int(np.count_nonzero(mc_s5_crown)) >= 4:
+                        crown_modes = [
+                            m_cr
+                            for m_cr in _extract_s5_cell_modes(p_cs_i[mc_s5_crown], z_cs_i[mc_s5_crown])
+                            if med_s5_mid is None or m_cr[0] <= med_s5_mid + 0.020 * s
+                        ]
+                        if crown_modes:
+                            # Upper crown [0.78, 0.96] above mirror/rack ray-carves shallower
+                            # lower-zi=2 [0.68, 0.78] fixture modes in the same column
+                            max_cr_loc = max(m_cr[0] for m_cr in crown_modes)
+                            cell_s5_modes = [
+                                ex for ex in cell_s5_modes if not (0.010 * s <= (max_cr_loc - ex[0]) <= 0.090 * s)
+                            ]
+                            for m_cr in crown_modes:
+                                if all(abs(m_cr[0] - ex[0]) > 0.012 * s for ex in cell_s5_modes):
+                                    cell_s5_modes.append(m_cr)
+
+            cell_mesh_modes: list[tuple[float, int, int, float]] = []
+            if int(np.count_nonzero(mc)) >= 12:
+                pc = p_col_w[mc]
+                zc = z_col_w[mc]
+                c_cell, _, _, _ = _continuous_kde_modes_1d(
+                    pc, lo, hi, _fast_median(pc), window_m=0.018 * s
+                )
+                for cm in c_cell:
+                    inl = pc[np.abs(pc - cm) <= 0.015 * s]
+                    if len(inl) >= 8:
+                        loc = _irls_huber_1d(inl, float(cm), delta=0.010 * s)
+                        m_patch = np.abs(pc - loc) <= 0.024 * s
+                        p_patch = pc[m_patch]
+                        z_patch = zc[m_patch]
+                        mad = _fast_median(np.abs(p_patch - loc))
+                        if mad > tol_mad:
+                            continue
+                        if (
+                            len(p_patch) >= 8
+                            and _fast_pct_span(z_patch, 15.0, 85.0) >= 0.08 * min(s, z_sp)
+                        ):
+                            z_med_c = _fast_median(z_patch)
+                            m_top_c = z_patch >= z_med_c
+                            m_bot_c = z_patch < z_med_c
+                            if np.any(m_top_c) and np.any(m_bot_c):
+                                dz_drift = abs(_fast_median(p_patch[m_top_c]) - _fast_median(p_patch[m_bot_c]))
+                                if dz_drift > 0.012 * s:
+                                    continue
+                        cell_mesh_modes.append((loc, ti, len(inl), mad))
+
+            # Ray-carving reconciliation in cell (zi, ti):
+            # If direct status=5 dToF rays measure a deeper flat surface loc_s5 in this cell,
+            # any TSDF mesh mode pulled 0.6-16 cm in front of loc_s5 lies in free space traversed
+            # by the laser rays (DepthOR bridging artifact) and is superseded by loc_s5.
+            if cell_s5_modes:
+                raw_mesh_locs = [x[0] for x in cell_mesh_modes]
+                if not raw_mesh_locs and int(np.count_nonzero(mc)) >= 4:
+                    raw_mesh_locs = [_fast_median(p_col_w[mc])]
+                s5_z0_locs = [loc_0 for loc_0, _, _, _ in s5_by_z[0]] if zi >= 1 else []
+
+                valid_s5_for_carve: list[tuple[float, int, float]] = []
+                for loc_s5, n_s5_inl, mad_s5 in cell_s5_modes:
+                    if zi == 0:
+                        valid_s5_for_carve.append((loc_s5, n_s5_inl, mad_s5))
+                    elif zi == 1:
+                        if any(abs(loc_s5 - l0) <= 0.022 * s for l0 in s5_z0_locs):
+                            valid_s5_for_carve.append((loc_s5, n_s5_inl, mad_s5))
+                    else:
+                        has_s5_z0_plumb = any(abs(loc_s5 - l0) <= 0.022 * s for l0 in s5_z0_locs) or any(
+                            ti_m == ti and abs(loc_s5 - loc_m) <= 0.022 * s
+                            for loc_m, ti_m, _, _ in (by_z[0] + by_z[1])
+                        )
+                        p_all_i, mz0_i, mz1_i, mz2_i, mzc_i = _get_col_all(ti)
+                        m_band = (p_all_i >= loc_s5 - 0.18 * s) & (p_all_i <= loc_s5 + 0.04 * s)
+                        m_b0 = m_band & mz0_i
+                        m_b1 = m_band & mz1_i
+                        m_b2 = m_band & mz2_i
+                        m_bcr = m_band & mzc_i
+                        med_z0 = _fast_median(p_all_i[m_b0]) if int(np.count_nonzero(m_b0)) >= 6 else None
+                        med_z1 = _fast_median(p_all_i[m_b1]) if int(np.count_nonzero(m_b1)) >= 6 else None
+                        med_z2 = _fast_median(p_all_i[m_b2]) if int(np.count_nonzero(m_b2)) >= 6 else None
+                        med_cr = _fast_median(p_all_i[m_bcr]) if int(np.count_nonzero(m_bcr)) >= 4 else med_z2
+                        eff_z2 = (
+                            max(med_z2, med_cr)
+                            if (med_z2 is not None and med_cr is not None)
+                            else (med_cr if med_cr is not None else med_z2)
+                        )
+                        has_obstacle_step = (
+                            med_z1 is not None
+                            and eff_z2 is not None
+                            and med_z1 < loc_s5 - 0.028 * s
+                            and (eff_z2 - med_z1) >= 0.018 * s
+                            and (med_z0 is None or (eff_z2 - med_z0) >= 0.025 * s)
+                        )
+                        if has_s5_z0_plumb or has_obstacle_step or (has_full_width_crown_bridging and ti in crown_bridged_cols):
+                            valid_s5_for_carve.append((loc_s5, n_s5_inl, mad_s5))
+
+                if valid_s5_for_carve:
+                    for loc_s5, n_s5_inl, mad_s5 in valid_s5_for_carve:
+                        s5_by_z[zi].append((loc_s5, ti, n_s5_inl, mad_s5))
+                    min_bridge_gap = 0.006 * s if zi == 2 else 0.015 * s
+                    filtered_mesh_modes: list[tuple[float, int, int, float]] = []
+                    for loc_m, ti_m, n_inl_m, mad_m in cell_mesh_modes:
+                        bridged_by_s5 = any(
+                            min_bridge_gap <= (loc_s5 - loc_m) <= 0.16 * s
+                            for loc_s5, _, _ in valid_s5_for_carve
+                        )
+                        if not bridged_by_s5:
+                            filtered_mesh_modes.append((loc_m, ti_m, n_inl_m, mad_m))
+                    cell_mesh_modes = filtered_mesh_modes
+                    for loc_s5, n_s5_inl, mad_s5 in valid_s5_for_carve:
+                        cures_bridging = (
+                            not raw_mesh_locs
+                            or any(min_bridge_gap <= (loc_s5 - m_loc) <= 0.16 * s for m_loc in raw_mesh_locs)
+                        )
+                        if zi == 2 and cures_bridging and raw_mesh_locs:
+                            bridged_s5_cols_z2.add(ti)
+                        if cures_bridging and all(abs(loc_s5 - ex[0]) > 0.012 * s for ex in cell_mesh_modes):
+                            cell_mesh_modes.append((loc_s5, ti, max(n_s5_inl * 3, 12), mad_s5))
+
+            by_z[zi].extend(cell_mesh_modes)
+
+    all_mid_low = by_z[0] + by_z[1]
+    all_z0_patches = by_z[0] + s5_by_z[0]
+    all_s5_patches = s5_by_z[0] + s5_by_z[1] + s5_by_z[2]
+    out_modes: list[dict[str, float | int | str | list[int] | np.ndarray]] = []
+    for zi_tier, tier_name in ((1, "up"), (2, "hi")):
+        tier_patches = by_z[zi_tier]
+        min_seed_cols = 2 if zi_tier == 2 else min_coplanar_cols
+        if len(tier_patches) < min_seed_cols:
+            continue
+        p_vals = np.array([x[0] for x in tier_patches], dtype=float)
+        t_idxs = np.array([x[1] for x in tier_patches], dtype=int)
+        dt_vals = t_centers[t_idxs] - t_mid
+
+        cand_seeds: list[float] = p_vals.tolist()
+        n_pv = len(p_vals)
+        for ia in range(n_pv):
+            for ib in range(ia + 1, n_pv):
+                if abs(float(p_vals[ia] - p_vals[ib])) <= 2.0 * tol_cop:
+                    cand_seeds.append(0.5 * float(p_vals[ia] + p_vals[ib]))
+
+        def _eval_line_candidate(
+            c0_init: float, k_init: float, refine_slope: bool
+        ) -> tuple[int, int, int, float, list[int], list[int], float, int] | None:
+            pred0 = c0_init + k_init * dt_vals
+            m_c0 = np.abs(p_vals - pred0) <= tol_cop
+            cols0 = sorted(set(t_idxs[m_c0].tolist()))
+            if len(cols0) < min_seed_cols:
+                return None
+            k_use = float(k_init)
+            cm = _irls_huber_1d(p_vals[m_c0] - k_use * dt_vals[m_c0], float(c0_init), delta=tol_cop)
+            if refine_slope and len(cols0) >= 2:
+                dt_sub = dt_vals[m_c0]
+                p_sub = p_vals[m_c0] - cm
+                denom_dt = float(np.sum(dt_sub * dt_sub))
+                if denom_dt > 1e-4:
+                    for _ in range(3):
+                        r_sub = p_sub - k_use * dt_sub
+                        a_sub = np.abs(r_sub)
+                        w_sub = np.where(a_sub <= tol_cop, 1.0, tol_cop / np.maximum(a_sub, 1e-9))
+                        w_dt2 = float(np.sum(w_sub * dt_sub * dt_sub))
+                        if w_dt2 > 1e-5:
+                            k_use = float(
+                                np.clip(
+                                    np.sum(w_sub * dt_sub * (p_vals[m_c0] - cm)) / w_dt2,
+                                    -float(max_slope),
+                                    float(max_slope),
+                                )
+                            )
+                        cm = _irls_huber_1d(p_vals[m_c0] - k_use * dt_vals[m_c0], float(cm), delta=tol_cop)
+
+            m_coplanar = np.abs(p_vals - (cm + k_use * dt_vals)) <= tol_cop
+            cols = sorted(set(t_idxs[m_coplanar].tolist()))
+            is_bilateral_full_height = (
+                zi_tier == 2
+                and len(cols) == 2
+                and (cols[-1] - cols[0]) >= max(n_t_cols - 3, 2)
+                and all(
+                    any(
+                        ti_0 == ti and abs(loc_0 - (cm + k_use * (t_centers[ti] - t_mid))) <= 1.5 * tol_cop
+                        for loc_0, ti_0, _, _ in by_z[0]
+                    )
+                    and any(
+                        ti_1 == ti and abs(loc_1 - (cm + k_use * (t_centers[ti] - t_mid))) <= 1.5 * tol_cop
+                        for loc_1, ti_1, _, _ in by_z[1]
+                    )
+                    for ti in cols
+                )
+            )
+            if len(cols) < min_coplanar_cols and not is_bilateral_full_height:
+                return None
+
+            s5_cols = [
+                ti
+                for ti in cols
+                if any(
+                    ti_5 == ti and abs(loc_5 - (cm + k_use * (t_centers[ti] - t_mid))) <= 1.8 * tol_cop
+                    for loc_5, ti_5, _, _ in all_s5_patches
+                )
+            ]
+            plumb_cols = [
+                ti
+                for ti in cols
+                if any(
+                    ti_m == ti and abs(loc_m - (cm + k_use * (t_centers[ti] - t_mid))) <= 0.025 * s
+                    for loc_m, ti_m, _, _ in all_mid_low
+                )
+            ]
+            # If direct status=5 dToF rays confirm this upper wall across >= 3 columns (e.g. above a mirror
+            # or rack that occludes the mid/lower wall), count status=5 columns as physically plumb-supported
+            # ONLY when the mode spans bilateral room corners (min(cols) <= 1 and max(cols) >= n_t_cols - 2)
+            # AND either:
+            # (a) DepthOR bridged the TSDF mesh inward relative to status=5 in >= 2 columns of this mode, OR
+            # (b) At least one lower-stratum (zi=0) patch confirms vertical plumbness down to the floor band.
+            if (
+                len(plumb_cols) < min_plumb_cols
+                and len(s5_cols) >= 3
+                and bool(cols)
+                and min(cols) <= 1
+                and max(cols) >= n_t_cols - 2
+            ):
+                n_bridged_here = sum(1 for ti in s5_cols if ti in bridged_s5_cols_z2)
+                has_z0_plumb = any(
+                    abs(loc_0 - (cm + k_use * (t_centers[ti_0] - t_mid))) <= 0.025 * s
+                    for loc_0, ti_0, _, _ in all_z0_patches
+                )
+                if n_bridged_here >= 2 or has_z0_plumb:
+                    for ti in s5_cols:
+                        if ti not in plumb_cols:
+                            expected_p = cm + k_use * (t_centers[ti] - t_mid)
+                            has_inward_obstacle = any(
+                                ti_m == ti and loc_m < expected_p - 0.015 * s
+                                for loc_m, ti_m, _, _ in all_mid_low
+                            )
+                            if has_inward_obstacle or n_bridged_here >= 2:
+                                plumb_cols.append(ti)
+                    plumb_cols.sort()
+
+            if len(plumb_cols) < min_plumb_cols:
+                return None
+            eff_n_cols = max(len(cols), min_coplanar_cols) if is_bilateral_full_height else len(cols)
+            return (
+                eff_n_cols,
+                len(plumb_cols),
+                int(np.count_nonzero(m_coplanar)),
+                float(cm),
+                cols,
+                plumb_cols,
+                float(k_use),
+                len(s5_cols),
+            )
+
+        k0_candidates: list[tuple[int, int, int, float, list[int], list[int], float, int]] = []
+        for c0 in cand_seeds:
+            cand0 = _eval_line_candidate(float(c0), 0.0, False)
+            if cand0 is not None:
+                k0_candidates.append(cand0)
+
+        mz_tier = (
+            (z_w >= z_edges[zi_tier]) & (z_w <= z_edges[zi_tier + 1])
+            if zi_tier == 2
+            else (z_w >= z_edges[zi_tier]) & (z_w < z_edges[zi_tier + 1])
+        )
+        mz_s5_tier = (
+            (
+                (z_s5 >= z_edges[zi_tier]) & (z_s5 <= z_edges[zi_tier + 1])
+                if zi_tier == 2
+                else (z_s5 >= z_edges[zi_tier]) & (z_s5 < z_edges[zi_tier + 1])
+            )
+            if has_s5
+            else None
+        )
+        raw_candidates = list(k0_candidates)
+        if float(max_slope) > 0.0 and n_pv >= 2:
+            min_dt_span = 0.25 * (t_hi - t_lo)
+            min_sloped_cols = max(4, min_coplanar_cols + 1)
+            for ia in range(n_pv):
+                for ib in range(ia + 1, n_pv):
+                    dt_ab = float(dt_vals[ib] - dt_vals[ia])
+                    if abs(dt_ab) < min_dt_span:
+                        continue
+                    k_pair = float(p_vals[ib] - p_vals[ia]) / dt_ab
+                    if abs(k_pair) < 0.005 or abs(k_pair) > float(max_slope):
+                        continue
+                    c0_pair = float(p_vals[ia]) - k_pair * float(dt_vals[ia])
+                    cand_s = _eval_line_candidate(c0_pair, k_pair, True)
+                    if cand_s is None or abs(cand_s[6]) < 0.005 or cand_s[0] < min_sloped_cols:
+                        continue
+                    cm_s = cand_s[3]
+                    cols_s = cand_s[4]
+                    k_s = cand_s[6]
+                    # Reject step-bridging: a sloped line must link strictly more columns than any
+                    # nearby k=0 mode (otherwise a flat k=0 mode already explains those columns)
+                    bridged_k0 = any(
+                        abs(c_k0[3] - cm_s) <= 3.5 * tol_cop and c_k0[0] >= cand_s[0]
+                        for c_k0 in k0_candidates
+                    )
+                    if bridged_k0:
+                        continue
+                    # Verify genuine intra-column local slope (dp/dt) matches k_s (distinguishing
+                    # continuous VIO yaw tilt from a staircase step between two flat surfaces)
+                    col_slopes: list[float] = []
+                    for ti in cols_s:
+                        t_in_c = (
+                            (t_w >= t_edges[ti]) & (t_w <= t_edges[ti + 1])
+                            if ti == n_t_cols - 1
+                            else (t_w >= t_edges[ti]) & (t_w < t_edges[ti + 1])
+                        )
+                        pred_c = cm_s + k_s * (t_w - t_mid)
+                        mc_pts = t_in_c & mz_tier & (np.abs(p_w - pred_c) <= 0.020 * s)
+                        if int(np.count_nonzero(mc_pts)) >= 10:
+                            tc_v = t_w[mc_pts] - float(np.mean(t_w[mc_pts]))
+                            pc_v = p_w[mc_pts] - float(np.mean(p_w[mc_pts]))
+                            var_tc = float(np.sum(tc_v * tc_v))
+                            if var_tc > 1e-4:
+                                col_slopes.append(float(np.sum(tc_v * pc_v) / var_tc))
+                        elif has_s5 and mz_s5_tier is not None:
+                            t_in_s5_c = (
+                                (t_s5 >= t_edges[ti]) & (t_s5 <= t_edges[ti + 1])
+                                if ti == n_t_cols - 1
+                                else (t_s5 >= t_edges[ti]) & (t_s5 < t_edges[ti + 1])
+                            )
+                            pred_s5_c = cm_s + k_s * (t_s5 - t_mid)
+                            mz_s5_c = (
+                                mz_s5_tier | ((z_s5 >= z_crown_lo) & (z_s5 <= z_edges[3]))
+                                if zi_tier == 2
+                                else mz_s5_tier
+                            )
+                            mc_s5_pts = t_in_s5_c & mz_s5_c & (np.abs(p_s5 - pred_s5_c) <= 0.022 * s)
+                            if int(np.count_nonzero(mc_s5_pts)) >= 5:
+                                tc_v = t_s5[mc_s5_pts] - float(np.mean(t_s5[mc_s5_pts]))
+                                pc_v = p_s5[mc_s5_pts] - float(np.mean(p_s5[mc_s5_pts]))
+                                var_tc = float(np.sum(tc_v * tc_v))
+                                if var_tc > 1e-5:
+                                    col_slopes.append(float(np.sum(tc_v * pc_v) / var_tc))
+                    if len(col_slopes) < max(3, len(cols_s) // 2):
+                        continue
+                    k_intra = float(np.median(col_slopes))
+                    if k_intra * k_s <= 0.0 or abs(k_intra - k_s) > max(0.015, 0.60 * abs(k_s)):
+                        continue
+                    raw_candidates.append(cand_s)
+
+        raw_candidates.sort(key=lambda item: (item[0], item[1], item[7], item[2]), reverse=True)
+        dedup_candidates: list[tuple[int, int, int, float, list[int], list[int], float, int]] = []
+        for cand in raw_candidates:
+            if all(
+                abs(cand[3] - kept[3]) > 1.5 * tol_cop
+                and not (
+                    abs(kept[6]) >= 0.005
+                    and kept[0] >= cand[0] + 2
+                    and set(cand[4]).issubset(set(kept[4]))
+                )
+                for kept in dedup_candidates
+            ):
+                dedup_candidates.append(cand)
+        dedup_candidates.sort(key=lambda item: item[3])
+        for eff_n_cols, _, _, cm, cols, plumb_cols, k_ref, n_s5_cols in dedup_candidates:
+            col_mask = np.zeros(len(p_w), dtype=bool)
+            for ti in cols:
+                col_mask |= (
+                    (t_w >= t_edges[ti]) & (t_w <= t_edges[ti + 1])
+                    if ti == n_t_cols - 1
+                    else (t_w >= t_edges[ti]) & (t_w < t_edges[ti + 1])
+                )
+            pred_w = cm + k_ref * (t_w - t_mid)
+            m_pts = col_mask & mz_tier & (np.abs(p_w - pred_w) <= 0.016 * s)
+            mesh_deskewed = p_w[m_pts] - k_ref * (t_w[m_pts] - t_mid)
+            inl_list = [mesh_deskewed]
+            if has_s5 and mz_s5_tier is not None and n_s5_cols > 0:
+                col_s5_mask = np.zeros(len(p_s5), dtype=bool)
+                for ti in cols:
+                    col_s5_mask |= (
+                        (t_s5 >= t_edges[ti]) & (t_s5 <= t_edges[ti + 1])
+                        if ti == n_t_cols - 1
+                        else (t_s5 >= t_edges[ti]) & (t_s5 < t_edges[ti + 1])
+                    )
+                pred_s5 = cm + k_ref * (t_s5 - t_mid)
+                m_s5_pts = col_s5_mask & mz_s5_tier & (np.abs(p_s5 - pred_s5) <= 0.016 * s)
+                if zi_tier == 2:
+                    m_s5_cr = (
+                        col_s5_mask
+                        & (z_s5 >= z_crown_lo)
+                        & (z_s5 <= z_edges[3])
+                        & (np.abs(p_s5 - pred_s5) <= 0.015 * s)
+                    )
+                    if int(np.count_nonzero(m_s5_cr)) >= 6:
+                        m_s5_pts = m_s5_cr
+                if np.any(m_s5_pts):
+                    s5_deskewed = p_s5[m_s5_pts] - k_ref * (t_s5[m_s5_pts] - t_mid)
+                    is_bridged_mode = zi_tier == 2 and any(ti in bridged_s5_cols_z2 for ti in cols)
+                    # If this mode cures DepthOR inward bridging, anchor inliers directly on the
+                    # unbridged status=5 dToF measurements so inward-pulled mesh tails do not bias ref_p.
+                    if (
+                        is_bridged_mode
+                        or len(mesh_deskewed) == 0
+                        or float(np.median(mesh_deskewed)) < cm - 0.004 * s
+                    ):
+                        inl_list = [np.repeat(s5_deskewed, 4)]
+                    else:
+                        inl_list.append(np.repeat(s5_deskewed, 3))
+            inl_pts = np.concatenate(inl_list) if len(inl_list) > 1 else inl_list[0]
+            if len(inl_pts) < 30 and n_s5_cols < 2:
+                continue
+            ref_p = _irls_huber_1d(inl_pts, float(cm), delta=0.010 * s) if len(inl_pts) >= 5 else float(cm)
+            out_modes.append(
+                {
+                    "tier": tier_name,
+                    "pos": float(ref_p),
+                    "n_cols": int(eff_n_cols),
+                    "n_plumb_cols": int(len(plumb_cols)),
+                    "cols": list(cols),
+                    "n_pts": int(len(inl_pts)),
+                    "inliers": inl_pts,
+                    "slope_k": float(k_ref),
+                    "n_s5_cols": int(n_s5_cols),
+                }
+            )
+    if cache_key is not None:
+        cached_copy = [
+            {**item, "cols": list(item["cols"]), "inliers": item["inliers"].copy()}
+            for item in out_modes
+        ]
+        with _ELEV_GRID_CACHE_LOCK:
+            if len(_ELEV_GRID_CACHE) >= 64:
+                _ELEV_GRID_CACHE.pop(next(iter(_ELEV_GRID_CACHE)), None)
+            _ELEV_GRID_CACHE[cache_key] = cached_copy
+    return out_modes
+
+
+
+def apply_vggt_topology_prior(
+    lidar_xy: np.ndarray,
+    hints: list[WallHint],
+    *,
+    height_m: float | None = None,
+    dtof_s5_xyz: np.ndarray | None = None,
+) -> T2Result:
+    pts_in = np.asarray(lidar_xy, dtype=float)
+    if pts_in.ndim == 2 and pts_in.shape[1] >= 3:
+        xy = pts_in[:, :2]
+        z_all = pts_in[:, 2]
+    else:
+        xy = pts_in.reshape(-1, 2)
+        z_all = None
+
+    s5_in = (
+        np.asarray(dtof_s5_xyz, dtype=float)
+        if (dtof_s5_xyz is not None and len(dtof_s5_xyz) > 0)
+        else None
+    )
+    if s5_in is not None and (s5_in.ndim != 2 or s5_in.shape[1] < 3):
+        s5_in = None
+
+    has_3d_strata = False
+    z_up_cut = 0.0
+    z_hi_cut = 0.0
+    if z_all is not None and len(z_all) >= 100:
+        z_p01 = float(np.percentile(z_all, 1.0))
+        z_p99 = float(np.percentile(z_all, 99.0))
+        if height_m is not None and float(height_m) > 0:
+            z_p99 = max(z_p99, min(float(height_m) * 0.88, z_p99 + 0.15))
+        z_span = z_p99 - z_p01
+        if z_span >= 0.80:
+            has_3d_strata = True
+            z_up_cut = z_p01 + 0.50 * z_span
+            z_hi_cut = z_p01 + 0.68 * z_span
+
     centroid = xy.mean(axis=0) if len(xy) else np.zeros(2)
     walls: list[T2Wall] = []
 
@@ -588,6 +1596,9 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
             if key_h not in hint_map or float(h.pos_hint) > hint_map[key_h]:
                 hint_map[key_h] = float(h.pos_hint)
 
+    parsed_hints: list[dict] = []
+    outer_base_metric: dict[tuple[float, float], float] = {}
+
     for h in hints:
         n = np.asarray(h.n, dtype=float).reshape(-1)[:2]
         nrm = float(np.linalg.norm(n))
@@ -598,17 +1609,44 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
         dir_key = tuple(np.round(n, 2))
         is_inner_l_wall = (len(hints) == 6) and (pos_hint < hint_map.get(dir_key, pos_hint) - 0.05)
         xy_wall = xy
+        z_wall = z_all
+        s5_wall = s5_in
+        if s5_wall is not None and len(s5_wall) and s5_wall.shape[1] >= 5:
+            r_xy_norm = np.linalg.norm(s5_wall[:, 3:5], axis=1)
+            s5_wall = s5_wall[(r_xy_norm >= 0.35) & ((s5_wall[:, 3:5] @ n) >= 0.72 * r_xy_norm)]
+        t_vec = np.array([-n[1], n[0]], dtype=float)
+        t_pos_ortho = hint_map.get(tuple(np.round(t_vec, 2)))
+        t_neg_ortho = hint_map.get(tuple(np.round(-t_vec, 2)))
+        t_bounds_wall = (
+            (-float(t_neg_ortho), float(t_pos_ortho))
+            if (not is_inner_l_wall and t_pos_ortho is not None and t_neg_ortho is not None)
+            else None
+        )
         if is_inner_l_wall and len(xy) and h.p0 is not None and h.p1 is not None:
             p0_2d = np.asarray(h.p0, dtype=float).reshape(-1)[:2]
             p1_2d = np.asarray(h.p1, dtype=float).reshape(-1)[:2]
             seg_len = float(np.linalg.norm(p1_2d - p0_2d))
             if seg_len > 0.05:
-                t_vec = np.array([-n[1], n[0]], dtype=float)
                 t0, t1 = sorted([float(p0_2d @ t_vec), float(p1_2d @ t_vec)])
                 t_proj = xy @ t_vec
                 pad = 0.025 if seg_len >= 0.12 else 0.0
-                xy_wall = xy[(t_proj >= t0 + pad) & (t_proj <= t1 - pad)]
+                seg_mask = (t_proj >= t0 + pad) & (t_proj <= t1 - pad)
+                xy_wall = xy[seg_mask]
+                if z_wall is not None:
+                    z_wall = z_wall[seg_mask]
+                if s5_wall is not None and len(s5_wall):
+                    t_s5_proj = s5_wall[:, :2] @ t_vec
+                    s5_wall = s5_wall[(t_s5_proj >= t0 + pad) & (t_s5_proj <= t1 - pad)]
         proj = xy_wall @ n if len(xy_wall) else np.zeros(0)
+        t_wall = xy_wall @ t_vec if len(xy_wall) else np.zeros(0)
+        s5_proj_wall = s5_wall[:, :2] @ n if (s5_wall is not None and len(s5_wall)) else None
+        s5_t_wall = s5_wall[:, :2] @ t_vec if (s5_wall is not None and len(s5_wall)) else None
+        s5_z_wall = s5_wall[:, 2] if (s5_wall is not None and len(s5_wall)) else None
+        wall_ospan = (
+            float(np.percentile(t_wall, 95.0) - np.percentile(t_wall, 5.0))
+            if len(t_wall) >= 20
+            else 0.0
+        )
         search_hint = pos_hint
         win_m = 0.12 if is_inner_l_wall else T2_WINDOW_M
         lo = search_hint - win_m
@@ -621,16 +1659,395 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
             hi = search_hint + win_m
             in_win = proj[(proj >= lo) & (proj <= hi)]
             centres, cand_counts, grid, support = _continuous_kde_modes_1d(in_win, lo, hi, search_hint)
+
+        c_hint = pos_hint
+        cnt_hint = 0.0
+        base_metric = pos_hint
+        inliers_for_metric = in_win
+        stratified_used = False
+        proj_up = np.zeros(0, dtype=float)
+
+        if len(centres) > 0:
+            c_proj = float(centroid @ n)
+            dist_cost = np.abs(centres - search_hint)
+            order = np.lexsort((centres, np.abs(centres - c_proj), -cand_counts, np.round(dist_cost, 2)))
+            best_hint_idx = int(order[0])
+            c_hint = float(centres[best_hint_idx])
+            cnt_hint = float(cand_counts[best_hint_idx])
+            if not is_inner_l_wall and len(cand_counts) > 1:
+                dom_idx = int(np.argmax(cand_counts))
+                if float(centres[dom_idx]) < c_hint - 0.04 and cnt_hint < 0.25 * float(cand_counts[dom_idx]):
+                    # Only collapse inward to dom_idx if c_hint is beyond pos_hint or separated by a deep empty gap
+                    in_btw = (grid >= float(centres[dom_idx])) & (grid <= c_hint)
+                    val_min = float(np.min(support[in_btw])) if np.any(in_btw) else 0.0
+                    if c_hint > pos_hint + 0.025 or val_min < 0.35 * cnt_hint:
+                        best_hint_idx = dom_idx
+                        c_hint = float(centres[dom_idx])
+                        cnt_hint = float(cand_counts[dom_idx])
+
+            # Height-Stratified Wall Slicing & Outer Boundary Envelope Guard:
+            # Lower/mid-height fixtures (shelves, sinks, towel bars, cabinets) create dense inward
+            # peaks at low Z while the structural wall is exposed in the upper/high Z strata.
+            if has_3d_strata and not is_inner_l_wall and z_wall is not None and len(z_wall) == len(proj):
+                m_up = z_wall >= z_up_cut
+                m_hi = z_wall >= z_hi_cut
+                proj_up = proj[m_up]
+                t_up = t_wall[m_up]
+                in_win_up = proj[m_up & (proj >= lo) & (proj <= hi)]
+                in_win_hi = proj[m_hi & (proj >= lo) & (proj <= hi)]
+                if len(in_win_up) >= 40:
+                    c_up, cnt_up, g_up, sup_up = _continuous_kde_modes_1d(
+                        in_win_up, lo, hi, search_hint, window_m=0.024
+                    )
+                    c_hi, cnt_hi, _, _ = (
+                        _continuous_kde_modes_1d(in_win_hi, lo, hi, search_hint, window_m=0.024)
+                        if len(in_win_hi) >= 25
+                        else (np.zeros(0, dtype=float), np.zeros(0, dtype=float), np.zeros(0, dtype=float), np.zeros(0, dtype=float))
+                    )
+                    max_up = float(np.max(cnt_up)) if len(cnt_up) else 0.0
+                    max_hi = float(np.max(cnt_hi)) if len(cnt_hi) else 0.0
+
+                    z_up_vals = z_wall[m_up]
+
+                    def _lat_ok(c_val: float) -> bool:
+                        if wall_ospan <= 0.25 or len(proj_up) < 30:
+                            return True
+                        m_s = np.abs(proj_up - c_val) <= 0.030
+                        if int(np.count_nonzero(m_s)) < 10:
+                            return False
+                        sp_s = float(np.percentile(t_up[m_s], 95.0) - np.percentile(t_up[m_s], 5.0))
+                        return sp_s >= 0.40 * wall_ospan
+
+                    def _plumb_ok(c_val: float) -> bool:
+                        m_p = np.abs(proj_up - c_val) <= 0.040
+                        if int(np.count_nonzero(m_p)) < 20:
+                            return True
+                        z_p = z_up_vals[m_p]
+                        p_p = proj_up[m_p]
+                        m_mid = z_p < z_hi_cut
+                        m_crn = z_p >= z_hi_cut
+                        if int(np.count_nonzero(m_mid)) >= 8 and int(np.count_nonzero(m_crn)) >= 8:
+                            if abs(float(np.median(p_p[m_crn])) - float(np.median(p_p[m_mid]))) > 0.030:
+                                return False
+                        # Reject top-heavy high-pitch crown ghosts relative to a vertically balanced plumb wall c_hint
+                        if abs(c_val - c_hint) >= 0.025:
+                            m_all_c = np.abs(proj - c_val) <= 0.028
+                            m_all_h = np.abs(proj - c_hint) <= 0.028
+                            if int(np.count_nonzero(m_all_c)) >= 50 and int(np.count_nonzero(m_all_h)) >= 50:
+                                z_c_pts = z_wall[m_all_c]
+                                z_h_pts = z_wall[m_all_h]
+                                f_mid_c = float(np.mean((z_c_pts >= z_up_cut) & (z_c_pts < z_hi_cut)))
+                                f_hi_c = float(np.mean(z_c_pts >= z_hi_cut))
+                                f_mid_h = float(np.mean((z_h_pts >= z_up_cut) & (z_h_pts < z_hi_cut)))
+                                if f_hi_c >= 3.0 * max(f_mid_c, 0.01) and f_mid_h >= 0.20:
+                                    return False
+                        return True
+
+                    def _up_frac(c_val: float) -> float:
+                        n_all_c = int(np.count_nonzero(np.abs(in_win - c_val) <= 0.025))
+                        n_up_c = int(np.count_nonzero(np.abs(in_win_up - c_val) <= 0.025))
+                        return float(n_up_c) / max(float(n_all_c), 1.0)
+
+                    frac_hint = _up_frac(c_hint)
+                    best_strat_c = None
+                    best_strat_inliers = None
+                    best_strat_score = -1e9
+
+                    strat_pool: list[tuple[float, float, float, np.ndarray, bool, bool]] = []
+                    for idx_u in range(len(c_up)):
+                        strat_pool.append((float(c_up[idx_u]), float(cnt_up[idx_u]), max_up, in_win_up, False, False))
+                    for idx_h in range(len(c_hi)):
+                        strat_pool.append((float(c_hi[idx_h]), float(cnt_hi[idx_h]), max_hi, in_win_hi, True, False))
+
+                    s_room = 1.0
+                    tz_modes = extract_elevation_grid_planar_modes(
+                        proj,
+                        t_wall,
+                        z_wall,
+                        lo,
+                        hi,
+                        t_bounds=t_bounds_wall,
+                        scale=s_room,
+                        dtof_s5_proj=s5_proj_wall,
+                        dtof_s5_t=s5_t_wall,
+                        dtof_s5_z=s5_z_wall,
+                    )
+                    hi_tz = [m for m in tz_modes if m["tier"] == "hi"]
+
+                    def _hi_cols_at(p_val: float, tol: float | None = None) -> tuple[set[int], int]:
+                        eff_tol = 0.025 * s_room if tol is None else tol
+                        ms = [m for m in hi_tz if abs(float(m["pos"]) - p_val) <= eff_tol]
+                        cols = {int(c) for m in ms for c in m.get("cols", [])}
+                        n_c = max((int(m["n_cols"]) for m in ms), default=len(cols))
+                        return cols, n_c
+
+                    def _is_s5_tz_wall(p_val: float) -> bool:
+                        return any(
+                            abs(float(m["pos"]) - p_val) <= 0.025 * s_room
+                            and int(m.get("n_s5_cols", 0)) >= 3
+                            and bool(m.get("cols"))
+                            and min(int(c) for c in m.get("cols", [])) <= 1
+                            and max(int(c) for c in m.get("cols", [])) >= 6
+                            for m in hi_tz
+                        )
+
+                    def _is_bilateral_or_s5_wall(p_val: float, cols_val: set[int], n_val: int) -> bool:
+                        if cols_val and min(cols_val) <= 1 and max(cols_val) >= 6 and n_val >= 4:
+                            return True
+                        return _is_s5_tz_wall(p_val)
+
+                    def _enclosing_inward_wall(
+                        p_out: float, cols_out: set[int], n_out: int
+                    ) -> dict | None:
+                        if not cols_out:
+                            return None
+                        if _is_bilateral_or_s5_wall(p_out, cols_out, n_out):
+                            return None
+                        for m_in in hi_tz:
+                            p_in = float(m_in["pos"])
+                            if p_in < p_out - 0.020 * s_room and p_in >= min(c_hint, pos_hint) - 0.08 * s_room:
+                                cols_in = {int(c) for m_in_c in [m_in] for c in m_in_c.get("cols", [])}
+                                n_in = max(int(m_in["n_cols"]), len(cols_in))
+                                if n_out < n_in and len(cols_out - cols_in) < 2:
+                                    return m_in
+                        return None
+
+                    cols_cur_tz, n_cols_cur_tz = _hi_cols_at(c_hint)
+                    sloped_deskew_span = 0.0
+                    enc_in = _enclosing_inward_wall(c_hint, cols_cur_tz, n_cols_cur_tz)
+                    if enc_in is not None:
+                        c_hint = float(enc_in["pos"])
+                        enc_inl = np.asarray(enc_in["inliers"], dtype=float)
+                        inliers_for_metric = enc_inl if len(enc_inl) >= 5 else in_win_hi
+                        stratified_used = True
+                        frac_hint = _up_frac(c_hint)
+                        cols_cur_tz, n_cols_cur_tz = _hi_cols_at(c_hint)
+                    elif hi_tz:
+                        # If a full-width sloped wall mode (|k| >= 0.005, n_cols >= 6) spans c_hint
+                        # within its lateral tilt envelope, deskew c_hint to the canonical t_mid position.
+                        sloped_matches = [
+                            m_s
+                            for m_s in hi_tz
+                            if abs(float(m_s.get("slope_k", 0.0))) >= 0.005
+                            and int(m_s["n_cols"]) >= 6
+                            and int(m_s["n_plumb_cols"]) >= 4
+                            and bool(m_s.get("cols"))
+                            and min(int(c) for c in m_s.get("cols", [])) <= 1
+                            and max(int(c) for c in m_s.get("cols", [])) >= 6
+                            and abs(float(m_s["pos"]) - c_hint)
+                            <= max(0.025 * s_room, 0.55 * abs(float(m_s["slope_k"])) * max(wall_ospan, s_room))
+                            and not any(
+                                abs(float(m_f.get("slope_k", 0.0))) < 0.005
+                                and abs(float(m_f["pos"]) - c_hint) <= 0.030 * s_room
+                                and int(m_f["n_cols"]) >= int(m_s["n_cols"]) - 1
+                                for m_f in hi_tz
+                            )
+                        ]
+                        if sloped_matches:
+                            best_sloped = max(
+                                sloped_matches,
+                                key=lambda m_s: (int(m_s["n_cols"]), int(m_s["n_plumb_cols"]), -abs(float(m_s["pos"]) - c_hint)),
+                            )
+                            c_hint = float(best_sloped["pos"])
+                            sloped_deskew_span = max(
+                                0.025 * s_room, 0.60 * abs(float(best_sloped["slope_k"])) * max(wall_ospan, s_room)
+                            )
+                            sl_inl = np.asarray(best_sloped["inliers"], dtype=float)
+                            inliers_for_metric = sl_inl if len(sl_inl) >= 5 else in_win_hi
+                            stratified_used = True
+                            frac_hint = _up_frac(c_hint)
+                            cols_cur_tz, n_cols_cur_tz = _hi_cols_at(c_hint)
+
+                    def _ray_carved_by_outer_s5_corner_wall(
+                        p_in: float, cols_in: set[int]
+                    ) -> bool:
+                        if 0 in cols_in and 7 in cols_in:
+                            return False
+                        return any(
+                            float(m_out["pos"]) > p_in + 0.020 * s_room
+                            and float(m_out["pos"]) <= pos_hint + 0.035 * s_room
+                            and int(m_out.get("n_s5_cols", 0)) >= 3
+                            and 0 in {int(c) for c in m_out.get("cols", [])}
+                            and 7 in {int(c) for c in m_out.get("cols", [])}
+                            for m_out in hi_tz
+                        )
+
+                    if hi_tz:
+                        max_tz_cols = max(int(m["n_cols"]) for m in hi_tz)
+                        ref_hi_tier = max(max_hi, 30.0)
+                        for m_tz in hi_tz:
+                            n_cols_m = int(m_tz["n_cols"])
+                            if n_cols_m >= 3 and int(m_tz["n_plumb_cols"]) >= 2:
+                                p_tz = float(m_tz["pos"])
+                                cols_m = {int(c) for c in m_tz.get("cols", [])}
+                                n_s5_m = int(m_tz.get("n_s5_cols", 0))
+                                if n_s5_m > 0 and p_tz > c_hint + 0.015:
+                                    if not (p_tz <= pos_hint + 0.035 and _is_s5_tz_wall(p_tz)):
+                                        continue
+                                if p_tz > c_hint and _enclosing_inward_wall(p_tz, cols_m, n_cols_m) is not None:
+                                    continue
+                                if _ray_carved_by_outer_s5_corner_wall(p_tz, cols_m):
+                                    continue
+                                cnt_tz = ref_hi_tier * (float(n_cols_m) / float(max(max_tz_cols, 1)))
+                                tz_inl = np.asarray(m_tz["inliers"], dtype=float)
+                                strat_pool.append(
+                                    (p_tz, cnt_tz, ref_hi_tier, tz_inl if len(tz_inl) >= 5 else in_win_hi, True, True)
+                                )
+
+                    for c_cand, cnt_cand, max_tier, tier_win, is_hi_tier, is_tz_mode in strat_pool:
+                        min_tier_req = max(30.0, (0.32 if is_hi_tier else 0.38) * max_tier)
+                        if not is_tz_mode and cnt_cand < min_tier_req:
+                            continue
+                        if sloped_deskew_span > 0.0 and not is_tz_mode and abs(c_cand - c_hint) <= sloped_deskew_span:
+                            continue
+                        if abs(c_cand - c_hint) < (0.020 if is_tz_mode else 0.008) or abs(c_cand - pos_hint) > 0.15:
+                            continue
+                        cols_cand_tz, n_cols_cand_tz = _hi_cols_at(c_cand)
+                        if _ray_carved_by_outer_s5_corner_wall(c_cand, cols_cand_tz):
+                            continue
+                        if c_cand > c_hint:
+                            if cols_cand_tz:
+                                if _enclosing_inward_wall(c_cand, cols_cand_tz, n_cols_cand_tz) is not None:
+                                    continue
+                            elif n_cols_cur_tz >= 6:
+                                continue
+                        if c_cand < c_hint and abs(c_cand - pos_hint) >= abs(c_hint - pos_hint) - 0.010:
+                            continue
+                        n_s5_cur_h = (
+                            int(np.count_nonzero(np.abs(s5_proj_wall - c_hint) <= 0.025))
+                            if s5_proj_wall is not None and len(s5_proj_wall) >= 8
+                            else 0
+                        )
+                        n_s5_cand_h = (
+                            int(np.count_nonzero(np.abs(s5_proj_wall - c_cand) <= 0.025))
+                            if s5_proj_wall is not None and len(s5_proj_wall) >= 8
+                            else 0
+                        )
+                        is_s5_cand = (
+                            is_tz_mode
+                            and _is_s5_tz_wall(c_cand)
+                            and (c_cand <= pos_hint + 0.035)
+                            and n_s5_cand_h > n_s5_cur_h
+                        )
+                        bypass_1d_plumb = (
+                            is_tz_mode
+                            and _is_bilateral_or_s5_wall(c_cand, cols_cand_tz, n_cols_cand_tz)
+                            and (c_cand <= pos_hint + 0.035)
+                        )
+                        if (not is_tz_mode and not _lat_ok(c_cand)) or (
+                            not bypass_1d_plumb and not _plumb_ok(c_cand)
+                        ):
+                            continue
+                        # Discontinuous gap guard:
+                        # Reject 1D c_cand separated from c_hint by an empty gap (<1.5% of peak support)
+                        # or when c_hint is already a strong upper-stratum wall separated by a deep valley.
+                        if not is_tz_mode and abs(c_cand - pos_hint) > 0.035 and len(g_up) > 0:
+                            lo_b, hi_b = (c_hint, c_cand) if c_hint <= c_cand else (c_cand, c_hint)
+                            in_b = (g_up >= lo_b) & (g_up <= hi_b)
+                            if np.any(in_b):
+                                v_min = float(np.min(sup_up[in_b]))
+                                hint_up_i = int(np.argmin(np.abs(g_up - c_hint)))
+                                sup_up_hint = float(sup_up[hint_up_i])
+                                if v_min < 0.015 * cnt_cand:
+                                    continue
+                                if sup_up_hint >= 0.65 * cnt_cand and v_min < 0.35 * cnt_cand:
+                                    continue
+                        dist_cand = abs(c_cand - pos_hint)
+                        dist_cur = abs(c_hint - pos_hint)
+                        frac_cand = _up_frac(c_cand)
+                        has_hi_persistence = (
+                            is_tz_mode
+                            or (
+                                any(abs(c_cand - float(c_hi[kh])) <= 0.025 and float(cnt_hi[kh]) >= 0.65 * max_hi for kh in range(len(c_hi)))
+                                if len(c_hi) > 0 and max_hi > 0
+                                else False
+                            )
+                        )
+                        is_full_height_dominant = (
+                            has_hi_persistence
+                            and any(abs(c_cand - float(c_up[ku])) <= 0.025 and float(cnt_up[ku]) >= 0.90 * max_up for ku in range(len(c_up)))
+                            and any(abs(c_cand - float(c_hi[kh])) <= 0.025 and float(cnt_hi[kh]) >= 0.90 * max_hi for kh in range(len(c_hi)))
+                        )
+                        closer_to_prior = (
+                            dist_cand <= (max(dist_cur + 0.035, 0.055) if (is_s5_cand and c_cand > c_hint) else (dist_cur + 0.015))
+                        )
+                        dominant_upper_wall = (
+                            not is_tz_mode
+                            and cnt_cand >= 0.85 * max_tier
+                            and (frac_cand >= frac_hint + 0.08 or is_full_height_dominant)
+                        )
+                        if (
+                            (c_cand > c_hint and (closer_to_prior or dominant_upper_wall))
+                            or (c_cand < c_hint and closer_to_prior and dominant_upper_wall)
+                        ):
+                            hi_bonus = (
+                                (0.08 if is_full_height_dominant else (0.03 if has_hi_persistence else 0.0))
+                                + (0.05 if is_tz_mode else 0.0)
+                                + (0.08 if (is_s5_cand and c_cand > c_hint) else 0.0)
+                            )
+                            score_c = -dist_cand + 0.04 * (cnt_cand / max(max_tier, 1.0)) + hi_bonus
+                            if score_c > best_strat_score:
+                                best_strat_score = score_c
+                                best_strat_c = c_cand
+                                best_strat_inliers = tier_win
+
+                    if best_strat_c is not None and best_strat_inliers is not None:
+                        c_hint = float(best_strat_c)
+                        inliers_for_metric = best_strat_inliers
+                        stratified_used = True
+                    elif n_cols_cur_tz >= 4 or any(
+                        abs(float(c_up[ku]) - c_hint) <= 0.015 and float(cnt_up[ku]) >= 0.70 * max_up and _lat_ok(float(c_up[ku]))
+                        for ku in range(len(c_up))
+                    ):
+                        stratified_used = True
+
+            inliers_base = inliers_for_metric[np.abs(inliers_for_metric - c_hint) <= (0.028 if stratified_used else 0.035)]
+            base_metric = _irls_huber_1d(inliers_base, c_hint) if len(inliers_base) >= 5 else float(c_hint)
+
+        if not is_inner_l_wall:
+            if dir_key not in outer_base_metric or pos_hint >= hint_map.get(dir_key, pos_hint) - 0.05:
+                outer_base_metric[dir_key] = float(base_metric)
+
+        parsed_hints.append(
+            {
+                "n": n,
+                "pos_hint": pos_hint,
+                "dir_key": dir_key,
+                "is_inner_l_wall": is_inner_l_wall,
+                "proj": proj,
+                "proj_up": proj_up,
+                "in_win": in_win,
+                "inliers_for_metric": inliers_for_metric,
+                "stratified_used": stratified_used,
+                "centres": centres,
+                "cand_counts": cand_counts,
+                "grid": grid,
+                "support": support,
+                "c_hint": c_hint,
+                "cnt_hint": cnt_hint,
+                "base_metric": base_metric,
+            }
+        )
+
+    for item in parsed_hints:
+        n = item["n"]
+        pos_hint = item["pos_hint"]
+        is_inner_l_wall = item["is_inner_l_wall"]
+        proj = item["proj"]
+        proj_up = item["proj_up"]
+        in_win = item["in_win"]
+        inliers_for_metric = item["inliers_for_metric"]
+        stratified_used = item["stratified_used"]
+        centres = item["centres"]
+        cand_counts = item["cand_counts"]
+        grid = item["grid"]
+        support = item["support"]
+        c_hint = item["c_hint"]
+        cnt_hint = item["cnt_hint"]
+
         if len(centres) == 0:
             walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_hint, source="vggt_hint"))
             continue
-
-        c_proj = float(centroid @ n)
-        dist_cost = np.abs(centres - search_hint)
-        order = np.lexsort((centres, np.abs(centres - c_proj), -cand_counts, np.round(dist_cost, 2)))
-        best_hint_idx = int(order[0])
-        c_hint = float(centres[best_hint_idx])
-        cnt_hint = float(cand_counts[best_hint_idx])
 
         opp_key = tuple(np.round(-n, 2))
         opp_pos = None if is_inner_l_wall else hint_map.get(opp_key)
@@ -639,52 +2056,41 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
             if len(proj) >= 20
             else (float(np.max(proj)) if len(proj) else 0.0)
         )
-
-        opp_wall = (
-            None
-            if is_inner_l_wall
-            else next(
-                (
-                    w
-                    for w in walls
-                    if np.allclose(w.n, -n, atol=0.1)
-                    and float(w.pos_hint) >= hint_map.get(opp_key, float(w.pos_hint)) - 0.05
-                ),
-                None,
-            )
+        max_p_up = (
+            float(np.percentile(proj_up, 99.0))
+            if len(proj_up) >= 40
+            else max_p
         )
-        if opp_wall is not None:
-            opp_effective = float(opp_wall.pos_metric)
-            vggt_span = float(pos_hint + opp_wall.pos_hint)
-        elif opp_pos is not None:
-            opp_effective = float(opp_pos)
+
+        if opp_pos is not None:
+            opp_effective = float(outer_base_metric.get(opp_key, opp_pos))
             vggt_span = float(pos_hint + opp_pos)
         else:
             opp_effective = None
             vggt_span = None
 
-        # Structural wall behind interior fixture check:
-        # If the selected mode sits on an interior fixture while LiDAR points form a stronger
-        # structural wall mode further outward (without jumping across an exterior doorway gap
-        # when c_hint is already at the VGGT wall hint):
-        if opp_effective is not None and vggt_span is not None:
+        n_total = max(len(proj), 1)
+        n_win = max(len(in_win), 1)
+        eff_min_peak = min(float(T2_PEAK_MIN_COUNT), max(5.0, 0.08 * float(n_win)))
+        min_struct_support = max(eff_min_peak, 0.025 * n_total, 0.12 * n_win)
+        strong_struct_support = max(eff_min_peak, 0.05 * n_total, 0.25 * n_win)
+
+        if opp_effective is not None and vggt_span is not None and not stratified_used:
             structural_candidates = []
             for j in range(len(centres)):
                 if (centres[j] - c_hint) < 0.04:
                     continue
                 if (centres[j] + opp_effective) > vggt_span + T2_WINDOW_M:
                     continue
-                # If c_hint is already aligned with pos_hint (within 3.5 cm), do not jump across a
-                # deep density valley into exterior leakage beyond pos_hint
-                if abs(c_hint - pos_hint) <= 0.035 and centres[j] > pos_hint + 0.04:
+                if abs(c_hint - pos_hint) <= 0.04 and centres[j] > pos_hint + 0.04:
                     in_between = (grid >= c_hint) & (grid <= centres[j])
                     valley_min = float(np.min(support[in_between])) if np.any(in_between) else 0.0
                     if valley_min < 0.65 * cnt_hint:
                         continue
-                if cand_counts[j] >= 500 and (
-                    (opp_wall is not None and cand_counts[j] >= 2.5 * cnt_hint)
+                if cand_counts[j] >= min_struct_support and (
+                    (opp_pos is not None and cand_counts[j] >= 2.5 * cnt_hint)
                     or (
-                        cand_counts[j] >= max(1000.0, 0.85 * cnt_hint)
+                        cand_counts[j] >= max(strong_struct_support, 0.85 * cnt_hint)
                         and pos_hint > c_hint + 0.02
                         and (centres[j] + opp_effective) <= vggt_span + 0.12
                     )
@@ -707,24 +2113,32 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
 
         # Occlusion / specular dropout check:
         lidar_dense_at_hint = (
-            np.count_nonzero((proj >= pos_hint - 0.05) & (proj <= pos_hint + 0.05)) >= 50
+            np.count_nonzero((proj >= pos_hint - 0.05) & (proj <= pos_hint + 0.05)) >= max(int(eff_min_peak), int(0.015 * n_total))
             if len(proj)
             else False
         )
+        lidar_dense_up_at_hint = (
+            np.count_nonzero((proj_up >= pos_hint - 0.04) & (proj_up <= pos_hint + 0.04)) >= max(20, int(0.015 * len(proj_up)))
+            if len(proj_up) >= 40
+            else lidar_dense_at_hint
+        )
         if (
             opp_pos is not None
+            and not stratified_used
+            and cnt_hint < strong_struct_support
             and (pos_hint - c_hint) >= 0.05
-            and max_p < pos_hint - 0.015
-            and not lidar_dense_at_hint
+            and (
+                (max_p < pos_hint - 0.015 and not lidar_dense_at_hint)
+                or (len(proj_up) >= 40 and max_p_up < pos_hint - 0.025 and not lidar_dense_up_at_hint)
+            )
         ):
             walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_hint, source="vggt_hint"))
             continue
 
-        if opp_effective is not None and vggt_span is not None:
+        if opp_effective is not None and vggt_span is not None and not stratified_used:
             current_span = float(c_hint + opp_effective)
             span_deficit = vggt_span - current_span
-            if (c_hint - pos_hint >= 0.025) and span_deficit <= -0.04:
-                # Doorway aperture leakage past room boundary into hallway/exterior
+            if (c_hint - pos_hint >= 0.03) and span_deficit <= -0.04:
                 inner_candidates = [
                     j
                     for j in range(len(centres))
@@ -732,7 +2146,7 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
                     and (c_hint - centres[j] <= T2_WINDOW_M)
                     and (abs(centres[j] - pos_hint) <= 0.06)
                     and (abs((centres[j] + opp_effective) - vggt_span) <= 0.06)
-                    and (cand_counts[j] >= T2_PEAK_MIN_COUNT)
+                    and (cand_counts[j] >= eff_min_peak)
                 ]
                 if inner_candidates:
                     best_inner = min(
@@ -743,12 +2157,13 @@ def apply_vggt_topology_prior(lidar_xy: np.ndarray, hints: list[WallHint]) -> T2
                     pos_metric = _irls_huber_1d(in_win[np.abs(in_win - c_inner) <= 0.035], c_inner)
                     walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_metric, source="lidar_peak"))
                     continue
-                elif cnt_hint < 1000.0:
+                elif cnt_hint < strong_struct_support:
                     pos_metric = min(pos_hint, vggt_span - opp_effective)
                     walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_metric, source="vggt_hint"))
                     continue
 
-        inliers = in_win[np.abs(in_win - c_hint) <= 0.035]
+        hw_inlier = 0.028 if stratified_used else 0.035
+        inliers = inliers_for_metric[np.abs(inliers_for_metric - c_hint) <= hw_inlier]
         pos_metric = _irls_huber_1d(inliers, c_hint) if len(inliers) >= 5 else float(c_hint)
         walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_metric, source="lidar_peak"))
 
@@ -796,6 +2211,7 @@ def empty_vggt_diag() -> dict:
         "n_walls": 0,
         "n_fallback_hints": 0,
         "all_walls_hint": False,
+        "lidar_wall_fusion_applied": False,
     }
 
 
@@ -1057,66 +2473,93 @@ def _deskew_tilted_wall_axes(
     z_lo: float,
     z_hi: float,
 ) -> np.ndarray:
-    """Deskew parallel 3D vertical tilt of opposing walls along a room axis.
+    """Level parallel 3D vertical tilt of opposing walls using a strictly rigid 3D rotation R in SO(3).
 
-    When Sim(3) camera-pose alignment falls back to initial gravity/VIO orientation,
-    residual pitch can cause both opposing walls along a horizontal axis to lean
-    in parallel with height Z (du_lo/dz ~ du_hi/dz = k). Projecting a vertically
-    sheared slab across [z_lo, z_hi] onto XY inflates the 2D span along that axis
-    and shifts the upper-wall extent away from the lower-wall LiDAR registration anchor.
+    Preserves all pairwise 3D Euclidean distances (no non-rigid shear distortion).
     """
     if len(kept) < 400 or (z_hi - z_lo) < 0.80:
         return kept
     min_slice_pts = max(50, min(2000, len(kept) // 25))
 
-    zs: list[float] = []
-    los: tuple[list[float], list[float]] = ([], [])
-    his: tuple[list[float], list[float]] = ([], [])
-    for z0 in np.arange(z_lo, z_hi - 0.20, 0.15):
-        sl = kept[(kept[:, 2] >= z0) & (kept[:, 2] < z0 + 0.25)]
-        if len(sl) >= min_slice_pts:
-            b = _bounding_box_percentiles(sl[:, :2])
-            zs.append(float(z0 + 0.125))
-            los[0].append(float(b[0]))
-            his[0].append(float(b[2]))
-            los[1].append(float(b[1]))
-            his[1].append(float(b[3]))
-    if len(zs) < 4:
-        return kept
+    c_3d = np.mean(kept, axis=0)
+    R_total = np.eye(3, dtype=float)
+    any_rotated = False
+    work = kept
+    for _pass in range(3):
+        z_p12 = float(np.percentile(work[:, 2], 12.0))
+        z_p88 = float(np.percentile(work[:, 2], 88.0))
+        z_start = max(z_lo, z_p12)
+        z_stop = min(z_hi - 0.15, z_p88 - 0.15)
+        if z_stop <= z_start + 0.30:
+            z_start, z_stop = z_lo, z_hi - 0.20
 
-    med_spans = [
-        float(np.median(np.asarray(his[ax]) - np.asarray(los[ax])))
-        for ax in (0, 1)
-    ]
-    axis_order = (0, 1) if med_spans[0] <= med_spans[1] else (1, 0)
+        zs: list[float] = []
+        los: tuple[list[float], list[float]] = ([], [])
+        his: tuple[list[float], list[float]] = ([], [])
+        for z0 in np.arange(z_start, z_stop, 0.12):
+            sl = work[(work[:, 2] >= z0) & (work[:, 2] < z0 + 0.20)]
+            if len(sl) >= min_slice_pts:
+                b = _bounding_box_percentiles(sl[:, :2])
+                zs.append(float(z0 + 0.10))
+                los[0].append(float(b[0]))
+                his[0].append(float(b[2]))
+                los[1].append(float(b[1]))
+                his[1].append(float(b[3]))
+        if len(zs) < 4:
+            break
 
-    z_arr = np.asarray(zs, dtype=float)
-    for ax in axis_order:
-        lo_arr = np.asarray(los[ax], dtype=float)
-        hi_arr = np.asarray(his[ax], dtype=float)
-        p_lo = np.polyfit(z_arr, lo_arr, 1)
-        p_hi = np.polyfit(z_arr, hi_arr, 1)
-        k_lo = float(p_lo[0])
-        k_hi = float(p_hi[0])
-        rmse_lo = float(np.sqrt(np.mean((lo_arr - np.polyval(p_lo, z_arr)) ** 2)))
-        rmse_hi = float(np.sqrt(np.mean((hi_arr - np.polyval(p_hi, z_arr)) ** 2)))
-        if not (
-            k_lo * k_hi > 0.0
-            and min(abs(k_lo), abs(k_hi)) >= 0.16
-            and abs(k_lo - k_hi) <= 0.12
-            and max(rmse_lo, rmse_hi) <= 0.065
-        ):
-            continue
+        z_arr_all = np.asarray(zs, dtype=float)
+        k_vec = np.zeros(2, dtype=float)
+        min_k = 0.08 if _pass == 0 else 0.04
+        for ax in (0, 1):
+            lo_all = np.asarray(los[ax], dtype=float)
+            hi_all = np.asarray(his[ax], dtype=float)
+            spans = hi_all - lo_all
+            med_span = float(np.median(spans))
+            full_mask = np.abs(spans - med_span) <= max(0.04, 0.04 * med_span)
+            if int(np.count_nonzero(full_mask)) >= 4:
+                z_arr = z_arr_all[full_mask]
+                lo_arr = lo_all[full_mask]
+                hi_arr = hi_all[full_mask]
+            else:
+                z_arr = z_arr_all
+                lo_arr = lo_all
+                hi_arr = hi_all
+            p_lo = np.polyfit(z_arr, lo_arr, 1)
+            p_hi = np.polyfit(z_arr, hi_arr, 1)
+            k_lo = float(p_lo[0])
+            k_hi = float(p_hi[0])
+            rmse_lo = float(np.sqrt(np.mean((lo_arr - np.polyval(p_lo, z_arr)) ** 2)))
+            rmse_hi = float(np.sqrt(np.mean((hi_arr - np.polyval(p_hi, z_arr)) ** 2)))
+            if (
+                k_lo * k_hi > 0.0
+                and min(abs(k_lo), abs(k_hi)) >= min_k
+                and abs(k_lo - k_hi) <= 0.12
+                and max(rmse_lo, rmse_hi) <= 0.06
+            ):
+                k_vec[ax] = 0.5 * (k_lo + k_hi)
 
-        k = 0.5 * (k_lo + k_hi)
-        z_ref = float(np.percentile(kept[:, 2], 20.0))
-        desheared = kept[:, ax] - k * (kept[:, 2] - z_ref)
+        if float(np.linalg.norm(k_vec)) < 1e-9:
+            break
 
-        out = kept.copy()
-        out[:, ax] = desheared
-        return out
+        # Exact axis-symmetric minimal-angle SO(3) rotation mapping tilted axis (kx, ky, 1) -> (0, 0, 1)
+        u_vec = np.array([k_vec[0], k_vec[1], 1.0], dtype=float)
+        u_vec /= float(np.linalg.norm(u_vec))
+        ux, uy, uz = float(u_vec[0]), float(u_vec[1]), float(u_vec[2])
+        denom = max(1.0 + uz, 1e-9)
+        R_step = np.array(
+            [
+                [1.0 - (ux * ux) / denom, -(ux * uy) / denom, -ux],
+                [-(ux * uy) / denom, 1.0 - (uy * uy) / denom, -uy],
+                [ux, uy, uz],
+            ],
+            dtype=float,
+        )
+        R_total = R_step @ R_total
+        work = (kept - c_3d) @ R_total.T + c_3d
+        any_rotated = True
 
-    return kept
+    return work if any_rotated else kept
 
 
 def _level_diagonal_3d_tilt(
@@ -1165,7 +2608,7 @@ def _level_diagonal_3d_tilt(
     p2 = (p1 - c_3d) @ R2.T + c_3d
     p2[:, 2] -= float(np.percentile(p2[:, 2], 0.5))
     z_top = float(round(np.percentile(p2[:, 2], 99.5), 3))
-    band2 = p2[(p2[:, 2] >= 0.20) & (p2[:, 2] <= min(2.0, max(0.50, z_top - 0.15)))]
+    band2 = p2[(p2[:, 2] >= 0.20) & (p2[:, 2] <= max(0.50, z_top - 0.15))]
     if len(band2) >= 400:
         info_res = estimate_manhattan_angle_bbox_sharpness(band2[:, :2])
         ang_res = float(info_res.get("angle_deg", 0.0))
@@ -1205,37 +2648,12 @@ def extract_vggt_wall_axes(
     if len(pts) < 10:
         return WallAxesResult(hints=None, skip_reason="degenerate_polygon")
     z_lo = 0.20
-    z_hi = max(0.50, min(2.0, float(height_m) - 0.20))
+    z_hi = max(0.50, float(height_m) - 0.20)
     band_pts = pts[(pts[:, 2] >= z_lo) & (pts[:, 2] <= z_hi)]
     band = band_pts if len(band_pts) >= 10 else pts
     kept = keep_largest_occupancy_component(band, trajectory=trajectory)
     if len(kept) == 0:
         kept = band
-    if len(kept) >= 400:
-        for ax_g in (0, 1):
-            v_g = kept[:, ax_g]
-            if float(np.ptp(v_g)) < 1.50:
-                continue
-            v_sorted = np.sort(v_g)
-            gaps_g = np.diff(v_sorted)
-            big_gaps = np.flatnonzero(gaps_g >= 0.30)
-            if len(big_gaps) == 0:
-                continue
-            t_ax = None
-            if trajectory is not None:
-                t_arr = np.asarray(trajectory, dtype=float)
-                if t_arr.ndim == 2 and len(t_arr) > 0 and t_arr.shape[1] >= 2:
-                    t_ax = t_arr[np.isfinite(t_arr[:, ax_g]), ax_g]
-            for g_i in big_gaps:
-                cut_mid = 0.5 * float(v_sorted[g_i] + v_sorted[g_i + 1])
-                n_below = int(np.count_nonzero(v_g < cut_mid))
-                n_above = int(np.count_nonzero(v_g >= cut_mid))
-                if n_below < 0.05 * len(v_g) and (t_ax is None or len(t_ax) == 0 or np.all(t_ax >= cut_mid)):
-                    kept = kept[kept[:, ax_g] >= cut_mid]
-                    v_g = kept[:, ax_g]
-                elif n_above < 0.05 * len(v_g) and (t_ax is None or len(t_ax) == 0 or np.all(t_ax < cut_mid)):
-                    kept = kept[kept[:, ax_g] < cut_mid]
-                    v_g = kept[:, ax_g]
     kept_deskewed = _deskew_tilted_wall_axes(kept, z_lo=z_lo, z_hi=z_hi)
     has_deskew_tilt = kept_deskewed is not kept
     leveled_height_m: float | None = None
@@ -1256,7 +2674,7 @@ def extract_vggt_wall_axes(
                 )
                 if leveled is not None:
                     pts, leveled_height_m, _ = leveled
-                    z_hi = max(0.50, min(2.0, float(max(height_m, leveled_height_m)) - 0.20))
+                    z_hi = max(0.50, float(max(height_m, leveled_height_m)) - 0.20)
                     band_pts = pts[(pts[:, 2] >= z_lo) & (pts[:, 2] <= z_hi)]
                     kept_deskewed = band_pts if len(band_pts) >= 10 else pts
     kept = kept_deskewed
@@ -1308,7 +2726,8 @@ def extract_vggt_wall_axes(
                 pre_span[long_ax] >= min_clip_span_m
                 and post[long_ax] < min_clip_span_m
                 and not (
-                    post[long_ax] >= 1.25
+                    post[long_ax] >= 0.55 * pre_span[long_ax]
+                    and post[long_ax] >= 0.70 * post[short_ax]
                     and post[short_ax] >= min_clip_span_m
                     and trajectory is not None
                     and len(trajectory) > 0
@@ -1316,9 +2735,7 @@ def extract_vggt_wall_axes(
             )
             if allow_long_clip:
                 keep_mask &= (kept[:, long_ax] >= clipped_kept[:, long_ax].min()) & (kept[:, long_ax] <= clipped_kept[:, long_ax].max())
-            if pre_span[short_ax] >= 1.25 and post[short_ax] < 1.25:
-                pass
-            else:
+            if post[short_ax] >= 0.65 * pre_span[short_ax]:
                 keep_mask &= (kept[:, short_ax] >= clipped_kept[:, short_ax].min()) & (kept[:, short_ax] <= clipped_kept[:, short_ax].max())
             kept = kept[keep_mask]
             xy = kept[:, :2]
@@ -1331,10 +2748,6 @@ def extract_vggt_wall_axes(
     l_res = fit_missing_corner_l_shape(
         kept, return_info=True, allow_tilted_notch=has_deskew_tilt
     )
-    if l_res is None and len(band) > len(kept):
-        l_res = fit_missing_corner_l_shape(
-            band, return_info=True, allow_tilted_notch=has_deskew_tilt
-        )
     if l_res is not None:
         lxy_raw = np.asarray(l_res[0] if isinstance(l_res, tuple) else l_res, dtype=float).copy()
         if len(lxy_raw) == 6:

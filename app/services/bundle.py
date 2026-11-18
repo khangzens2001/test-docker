@@ -139,16 +139,8 @@ def _run_batch_cad(
             metrics_mm,
             os.path.join(staging_dir, "FloorPlan_A3.png"),
             sheet_size="A3",
-            name="render_floorplan_a3_png",
-            allow_partial=allow_partial,
-            warnings=warnings,
-        )
-        _safe_run_worker(
-            render_floorplan,
-            metrics_mm,
-            os.path.join(staging_dir, "FloorPlan_A3.pdf"),
-            sheet_size="A3",
-            name="render_floorplan_a3_pdf",
+            extra_outputs=[os.path.join(staging_dir, "FloorPlan_A3.pdf")],
+            name="render_floorplan_a3",
             allow_partial=allow_partial,
             warnings=warnings,
         )
@@ -157,16 +149,8 @@ def _run_batch_cad(
             metrics_mm,
             os.path.join(staging_dir, "FloorPlan_A4.png"),
             sheet_size="A4",
-            name="render_floorplan_a4_png",
-            allow_partial=allow_partial,
-            warnings=warnings,
-        )
-        _safe_run_worker(
-            render_floorplan,
-            metrics_mm,
-            os.path.join(staging_dir, "FloorPlan_A4.pdf"),
-            sheet_size="A4",
-            name="render_floorplan_a4_pdf",
+            extra_outputs=[os.path.join(staging_dir, "FloorPlan_A4.pdf")],
+            name="render_floorplan_a4",
             allow_partial=allow_partial,
             warnings=warnings,
         )
@@ -209,16 +193,8 @@ def _run_batch_neda_plywood(
                 metrics_mm,
                 materials["neda"],
                 os.path.join(staging_dir, "Neda.png"),
-                name="render_neda_png",
-                allow_partial=allow_partial,
-                warnings=warnings,
-            )
-            _safe_run_worker(
-                render_neda,
-                metrics_mm,
-                materials["neda"],
-                os.path.join(staging_dir, "Neda.pdf"),
-                name="render_neda_pdf",
+                extra_outputs=[os.path.join(staging_dir, "Neda.pdf")],
+                name="render_neda_sheet",
                 allow_partial=allow_partial,
                 warnings=warnings,
             )
@@ -239,16 +215,8 @@ def _run_batch_neda_plywood(
                 metrics_mm,
                 materials["plywood"],
                 os.path.join(staging_dir, "Plywood.png"),
-                name="render_plywood_png",
-                allow_partial=allow_partial,
-                warnings=warnings,
-            )
-            _safe_run_worker(
-                render_plywood,
-                metrics_mm,
-                materials["plywood"],
-                os.path.join(staging_dir, "Plywood.pdf"),
-                name="render_plywood_pdf",
+                extra_outputs=[os.path.join(staging_dir, "Plywood.pdf")],
+                name="render_plywood_sheet",
                 allow_partial=allow_partial,
                 warnings=warnings,
             )
@@ -292,16 +260,8 @@ def _run_batch_tiling_cf(
                 metrics_mm,
                 materials["tiling"],
                 os.path.join(staging_dir, "Tiling.png"),
-                name="render_tiling_png",
-                allow_partial=allow_partial,
-                warnings=warnings,
-            )
-            _safe_run_worker(
-                render_tiling,
-                metrics_mm,
-                materials["tiling"],
-                os.path.join(staging_dir, "Tiling.pdf"),
-                name="render_tiling_pdf",
+                extra_outputs=[os.path.join(staging_dir, "Tiling.pdf")],
+                name="render_tiling_sheet",
                 allow_partial=allow_partial,
                 warnings=warnings,
             )
@@ -322,16 +282,8 @@ def _run_batch_tiling_cf(
                 metrics_mm,
                 materials["cf"],
                 os.path.join(staging_dir, "CF.png"),
-                name="render_cf_png",
-                allow_partial=allow_partial,
-                warnings=warnings,
-            )
-            _safe_run_worker(
-                render_cf,
-                metrics_mm,
-                materials["cf"],
-                os.path.join(staging_dir, "CF.pdf"),
-                name="render_cf_pdf",
+                extra_outputs=[os.path.join(staging_dir, "CF.pdf")],
+                name="render_cf_sheet",
                 allow_partial=allow_partial,
                 warnings=warnings,
             )
@@ -404,6 +356,15 @@ def export_session_bundle(
                 if materials.get(k) is None and prior_results.get(k) is not None:
                     materials[k] = prior_results[k]
 
+        try:
+            with open(os.path.join(staging_dir, "materials.json"), "w", encoding="utf-8") as f:
+                json.dump(materials, f, indent=2)
+            if isinstance(materials.get("tatami"), dict):
+                with open(os.path.join(staging_dir, "tatami_layout.json"), "w", encoding="utf-8") as f:
+                    json.dump(materials["tatami"], f, indent=2)
+        except Exception as exc:
+            logger.debug("Failed to persist materials.json / tatami_layout.json: %s", exc)
+
         # 4. CAD & Quality Report Writing (if render_cad)
         render_warnings: list[str] = []
 
@@ -431,11 +392,21 @@ def export_session_bundle(
                 os.path.getsize(cloud_path) if os.path.exists(cloud_path) else None
             )
             try:
-                quality_report = build_quality_report(
-                    layout,
-                    session_dir=session_dir,
-                    ply_size_bytes=cloud_size,
-                )
+                qr_existing = os.path.join(session_dir, "quality_report.json")
+                fp_existing = os.path.join(session_dir, "floorplan.json")
+                if (
+                    os.path.isfile(qr_existing)
+                    and os.path.isfile(fp_existing)
+                    and os.path.getmtime(qr_existing) >= os.path.getmtime(fp_existing)
+                ):
+                    with open(qr_existing, "r", encoding="utf-8") as f_qr:
+                        quality_report = json.load(f_qr)
+                else:
+                    quality_report = build_quality_report(
+                        layout,
+                        session_dir=session_dir,
+                        ply_size_bytes=cloud_size,
+                    )
                 write_quality_report_json(
                     os.path.join(staging_dir, "quality_report.json"), quality_report
                 )
@@ -577,7 +548,7 @@ def export_session_bundle(
             combined_payload = prior_results.get("combined")
         results_combined = combined_payload
 
-        # Save structured materials estimation to JSON
+        # Save structured materials estimation to JSON (with combined payload)
         materials_export = {
             "wallpaper": materials.get("wallpaper"),
             "tatami": materials.get("tatami"),

@@ -284,7 +284,7 @@ def estimate_plywood(
     clips every cell to the room polygon, and packs remaining pieces with
     Guillotine Bin Packing. Selects minimum purchase count, then minimum waste area.
     """
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     if len(raw_pts) < 3:
         return {
             "orientation": "normal",
@@ -675,9 +675,10 @@ def render_plywood(
     output_path: str | Path,
     *,
     chart_only: bool = False,
+    extra_outputs: list[str | Path] | None = None,
 ) -> None:
     """Render subfloor plywood layout diagram to PNG or PDF (full technical sheet or chart-only)."""
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     corners_mm = np.asarray(raw_pts, dtype=float)
 
     project_name = str(metrics_mm.get("project_name") or "UNTITLED")
@@ -707,10 +708,16 @@ def render_plywood(
     import matplotlib.pyplot as plt
 
     target_path = Path(output_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    out_paths = [target_path, *(Path(p) for p in (extra_outputs or ()))]
+    for out_p in out_paths:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    def _save_fig_all(fig_obj: Any) -> None:
+        for out_p in out_paths:
+            fig_obj.savefig(str(out_p), bbox_inches="tight", dpi=120, facecolor="white")
 
     if chart_only:
-        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=150)
+        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=120)
         try:
             if len(corners_mm) >= 3:
                 _draw_plywood_plan(
@@ -726,18 +733,13 @@ def render_plywood(
                 ax_plan.text(0.5, 0.5, "No geometry available", ha="center", va="center")
                 ax_plan.axis("off")
 
-            fig.savefig(
-                str(target_path),
-                bbox_inches="tight",
-                dpi=150,
-                facecolor="white",
-            )
+            _save_fig_all(fig)
         finally:
             plt.close(fig)
         return
 
     # Full technical sheet layout (Title, Plan, Info panel, Footer)
-    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=150)
+    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=120)
     try:
         gs = gridspec.GridSpec(
             3,
@@ -843,11 +845,6 @@ def render_plywood(
             transform=ax_footer.transAxes,
         )
 
-        fig.savefig(
-            str(target_path),
-            bbox_inches="tight",
-            dpi=150,
-            facecolor="white",
-        )
+        _save_fig_all(fig)
     finally:
         plt.close(fig)

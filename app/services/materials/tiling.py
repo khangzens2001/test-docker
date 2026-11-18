@@ -64,7 +64,7 @@ def estimate_tiling(
     Returns:
     - Dict with tiling results or {"skipped": True, "reason": "timeout"}
     """
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     if len(raw_pts) < 3:
         return {
             "full_tiles": 0,
@@ -459,10 +459,13 @@ def render_tiling(
     output_path: str | Path,
     *,
     chart_only: bool = False,
+    extra_outputs: list[str | Path] | None = None,
 ) -> None:
     """Render floor tiling diagram to PNG or PDF (full sheet or chart-only)."""
     target_path = Path(output_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    out_paths = [target_path, *(Path(p) for p in (extra_outputs or ()))]
+    for out_p in out_paths:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
 
     from app.services.cad.fonts import configure_matplotlib_agg
 
@@ -471,18 +474,22 @@ def render_tiling(
     import matplotlib.patches as mpatches
     import matplotlib.pyplot as plt
 
+    def _save_fig_all(fig_obj: Any) -> None:
+        for out_p in out_paths:
+            fig_obj.savefig(str(out_p), bbox_inches="tight", dpi=120, facecolor="white")
+
     if tiling.get("skipped"):
-        fig, ax = plt.subplots(figsize=(10, 6), facecolor="white", dpi=150)
+        fig, ax = plt.subplots(figsize=(10, 6), facecolor="white", dpi=120)
         try:
             ax.text(0.5, 0.5, f"Tiling estimation skipped ({tiling.get('reason', 'timeout')})",
                     ha="center", va="center", fontsize=14, color=WARNING_COLOR)
             ax.axis("off")
-            fig.savefig(str(target_path), bbox_inches="tight", dpi=150, facecolor="white")
+            _save_fig_all(fig)
         finally:
             plt.close(fig)
         return
 
-    raw_pts = metrics_mm.get("vertices_mm") or []
+    raw_pts = metrics_mm.get("finishable_vertices_mm") or metrics_mm.get("vertices_mm") or []
     corners_mm = np.asarray(raw_pts, dtype=float)
 
     project_name = str(metrics_mm.get("project_name") or "UNTITLED")
@@ -509,7 +516,7 @@ def render_tiling(
         bb_depth = float(metrics_mm.get("bbox_depth_mm", 0.0))
 
     if chart_only:
-        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=150)
+        fig, ax_plan = plt.subplots(figsize=(14, 14), facecolor="white", dpi=120)
         try:
             if len(corners_mm) >= 3:
                 _draw_tiling_plan(
@@ -521,13 +528,13 @@ def render_tiling(
                 ax_plan.text(0.5, 0.5, "No geometry available", ha="center", va="center")
                 ax_plan.axis("off")
 
-            fig.savefig(str(target_path), bbox_inches="tight", dpi=150, facecolor="white")
+            _save_fig_all(fig)
         finally:
             plt.close(fig)
         return
 
     # Full technical sheet layout
-    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=150)
+    fig = plt.figure(figsize=(22, 16), facecolor="white", dpi=120)
     try:
         gs = gridspec.GridSpec(
             3, 2, figure=fig,
@@ -720,6 +727,6 @@ def render_tiling(
         ax_footer.text(0.5, 0.5, footer_text, ha="center", va="center",
                        fontsize=12, color=HEADER_COLOR, transform=ax_footer.transAxes)
 
-        fig.savefig(str(target_path), bbox_inches="tight", dpi=150, facecolor="white")
+        _save_fig_all(fig)
     finally:
         plt.close(fig)

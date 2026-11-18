@@ -1,12 +1,20 @@
 """Visual measurement update for SR-ESKF with Huber weighting and Chi-square gating."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
 from scipy.linalg import block_diag
 
+from app.services.vio_core import numba_accelerated as _nba
 from app.services.vio_core.math_utils import skew_symmetric
 from app.services.vio_core.state import NominalState, StateIndex as I
 from app.services.vio_core.triangulation import triangulate_dlt_batch
+
+_COLS_SPAD = np.array([0, 1, 2, 6, 7, 8, 21, 22], dtype=np.int64)
+_COLS_DLT = np.array([0, 1, 2, 6, 7, 8, 21], dtype=np.int64)
+_IX_SPAD = np.ix_(_COLS_SPAD, _COLS_SPAD)
+_IX_DLT = np.ix_(_COLS_DLT, _COLS_DLT)
+_ZERO3 = np.zeros(3, dtype=np.float64)
+_ZERO3.setflags(write=False)
 
 CHI2_VIS_2 = 5.99
 HUBER_DELTA_PX = 2.0
@@ -37,6 +45,9 @@ class LandmarkTrack:
     Sigma_pf: np.ndarray | None = None
     misses: int = 0
     uv_host: np.ndarray | None = None
+    _u_host_w: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _u_host_w_R: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _u_host_w_u: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
 
 
 def camera_pose_from_body(state: NominalState, T_bc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -125,18 +136,28 @@ def build_visual_measurement(
     else:
         img_w, img_h = float(2.0 * cx), float(2.0 * cy)
 
-    # Prioritize SPAD tracks, then DLT, capped at N_MAX_TRACKS
-    tracks_to_process = sorted(tracks, key=lambda t: 0 if t.origin == ORIGIN_SPAD else 1)[:N_MAX_TRACKS]
+    # Prioritize SPAD tracks, then DLT, capped at N_MAX_TRACKS (stable order matching sorted key)
+    spad_tracks: list[LandmarkTrack] = []
+    other_tracks: list[LandmarkTrack] = []
+    for tr_cand in tracks:
+        if tr_cand.origin == ORIGIN_SPAD:
+            spad_tracks.append(tr_cand)
+            if len(spad_tracks) >= N_MAX_TRACKS:
+                break
+        else:
+            other_tracks.append(tr_cand)
+    if len(spad_tracks) >= N_MAX_TRACKS:
+        tracks_to_process = spad_tracks
+    else:
+        tracks_to_process = spad_tracks + other_tracks[: N_MAX_TRACKS - len(spad_tracks)]
 
-    y_list: list[np.ndarray] = []
-    H_list: list[np.ndarray] = []
-    R_list: list[np.ndarray] = []
-
-    cols_spad = np.array([0, 1, 2, 6, 7, 8, 21, 22], dtype=np.int64)
-    cols_dlt = np.array([0, 1, 2, 6, 7, 8, 21], dtype=np.int64)
-    P_spad = P[np.ix_(cols_spad, cols_spad)]
-    P_dlt = P[np.ix_(cols_dlt, cols_dlt)]
-    R_state_T = state.R.T
+    valid_tracks: list[LandmarkTrack] = []
+    p_w_list: list[np.ndarray] = []
+    is_spad_list: list[bool] = []
+    u_host_w_list: list[np.ndarray] = []
+    z_spad_list: list[float] = []
+    sigma_pf_list: list[np.ndarray | None] = []
+    has_any_sigma_pf = False
 
     for tr in tracks_to_process:
         if tr.status != STATUS_ACTIVE:
@@ -144,111 +165,167 @@ def build_visual_measurement(
         if tr.origin == ORIGIN_SPAD:
             if tr.Z_spad is None or tr.u_cam is None or tr.p_host is None or tr.R_host is None:
                 continue
-            p_w = spad_world_point(tr, state.sl)
+            u_hw = getattr(tr, "_u_host_w", None)
+            if (
+                u_hw is None
+                or getattr(tr, "_u_host_w_R", None) is not tr.R_host
+                or getattr(tr, "_u_host_w_u", None) is not tr.u_cam
+            ):
+                u_hw = tr.R_host @ tr.u_cam
+                tr._u_host_w = u_hw
+                tr._u_host_w_R = tr.R_host
+                tr._u_host_w_u = tr.u_cam
+            p_w = tr.p_host + (state.sl * float(tr.Z_spad)) * u_hw
+            valid_tracks.append(tr)
+            p_w_list.append(p_w)
+            is_spad_list.append(True)
+            u_host_w_list.append(u_hw)
+            z_spad_list.append(float(tr.Z_spad))
+            sigma_pf_list.append(tr.Sigma_pf)
+            if tr.Sigma_pf is not None:
+                has_any_sigma_pf = True
         elif tr.origin == ORIGIN_DLT:
             if tr.p_w is None:
                 continue
-            p_w = tr.p_w
-        else:
-            continue
+            valid_tracks.append(tr)
+            p_w_list.append(tr.p_w)
+            is_spad_list.append(False)
+            u_host_w_list.append(_ZERO3)
+            z_spad_list.append(0.0)
+            sigma_pf_list.append(tr.Sigma_pf)
+            if tr.Sigma_pf is not None:
+                has_any_sigma_pf = True
 
-        p_c = R_wc.T @ (p_w - p_wc)
-        X, Y, Z = p_c[0], p_c[1], p_c[2]
-        if Z <= 0.2 or (max_depth is not None and max_depth > 0 and Z > max_depth):
-            continue
-
-        u_proj = fx * (X / Z) + cx
-        v_proj = fy * (Y / Z) + cy
-
-        # Reject tracks whose projected points leave camera image bounds (with margin)
-        margin = 20.0
-        if u_proj < -margin or u_proj > img_w + margin or v_proj < -margin or v_proj > img_h + margin:
-            continue
-
-        # Reject tracks whose measured points are outside camera bounds
-        if tr.uv[0] < -margin or tr.uv[0] > img_w + margin or tr.uv[1] < -margin or tr.uv[1] > img_h + margin:
-            continue
-
-        pi_c = np.array([u_proj, v_proj])
-
-        # Residual innovation y = z - h(x)
-        y_i = tr.uv - pi_c
-        r_norm = float(np.linalg.norm(y_i))
-
-        # Camera projection Jacobian J_pi (2x3)
-        inv_Z = 1.0 / Z
-        inv_Z2 = inv_Z * inv_Z
-        J_pi = np.array([
-            [fx * inv_Z, 0.0, -fx * X * inv_Z2],
-            [0.0, fy * inv_Z, -fy * Y * inv_Z2],
-        ])
-        J_b = J_pi @ R_bc.T
-        J_R = J_b @ R_state_T
-
-        # Measurement Jacobian H_i (2x23)
-        H_i = np.zeros((2, 23))
-        # Position error state: -J_R
-        H_i[:, I.POS] = -J_R
-        # Orientation error state: J_pi @ R_bc.T @ [p_b]_x
-        p_b = R_bc @ p_c + t_bc
-        H_i[:, I.ORI] = J_b @ skew_symmetric(p_b)
-        # Time-offset error state: -J_R @ v
-        H_i[:, I.TD] = (-J_R @ state.v).reshape(2, 1)
-        # Scale error state (SPAD only): J_R @ R_host @ u_cam * Z_spad
-        is_spad = (tr.origin == ORIGIN_SPAD)
-        if is_spad:
-            H_i[:, I.SL] = (J_R @ (tr.R_host @ tr.u_cam) * tr.Z_spad).reshape(2, 1)
-
-        # Geometric covariance: sigma_pix^2 * I_2 + J_R @ Sigma_pf @ J_R.T
-        if tr.Sigma_pf is not None:
-            R_geom = (SIGMA_PIX ** 2) * np.eye(2) + (J_R @ tr.Sigma_pf) @ J_R.T
-        else:
-            R_geom = np.diag([SIGMA_PIX ** 2, SIGMA_PIX ** 2])
-
-        # Huber robust weighting
-        w = min(1.0, HUBER_DELTA_PX / max(r_norm, 1e-9))
-        R_eff = (1.0 / w) * R_geom
-
-        # Chi-square innovation pre-gating with fast sub-covariance projection
-        if is_spad:
-            H_sub = H_i[:, cols_spad]
-            S_i = H_sub @ P_spad @ H_sub.T + R_eff
-        else:
-            H_sub = H_i[:, cols_dlt]
-            S_i = H_sub @ P_dlt @ H_sub.T + R_eff
-
-        det_S = S_i[0, 0] * S_i[1, 1] - S_i[0, 1] * S_i[1, 0]
-        if det_S <= 1e-12:
-            continue
-        inv_det = 1.0 / det_S
-        d2 = float(
-            (
-                y_i[0] * (S_i[1, 1] * y_i[0] - S_i[0, 1] * y_i[1])
-                + y_i[1] * (-S_i[1, 0] * y_i[0] + S_i[0, 0] * y_i[1])
-            )
-            * inv_det
-        )
-
-        if d2 >= CHI2_VIS_2:
-            continue
-
-        y_list.append(y_i)
-        H_list.append(H_i)
-        R_list.append(R_eff)
-
-    if not y_list:
+    if not valid_tracks:
         return None
 
-    y_stacked = np.concatenate(y_list, axis=0)
-    H_stacked = np.vstack(H_list)
-    n_meas = len(y_list)
+    p_w_arr = np.asarray(p_w_list, dtype=np.float64)
+    uv_arr = np.array([tr.uv for tr in valid_tracks], dtype=np.float64)
+    is_spad_arr = np.asarray(is_spad_list, dtype=bool)
+    u_host_w_arr = np.asarray(u_host_w_list, dtype=np.float64)
+    z_spad_arr = np.asarray(z_spad_list, dtype=np.float64)
+
+    p_c_arr = (p_w_arr - p_wc) @ R_wc
+    X = p_c_arr[:, 0]
+    Y = p_c_arr[:, 1]
+    Z = p_c_arr[:, 2]
+
+    margin = 20.0
+    in_bounds = Z > 0.2
+    if max_depth is not None and max_depth > 0:
+        in_bounds &= Z <= max_depth
+    Z_safe = np.where(in_bounds, Z, 1.0)
+    u_proj = fx * (X / Z_safe) + cx
+    v_proj = fy * (Y / Z_safe) + cy
+    in_bounds &= (
+        (u_proj >= -margin)
+        & (u_proj <= img_w + margin)
+        & (v_proj >= -margin)
+        & (v_proj <= img_h + margin)
+        & (uv_arr[:, 0] >= -margin)
+        & (uv_arr[:, 0] <= img_w + margin)
+        & (uv_arr[:, 1] >= -margin)
+        & (uv_arr[:, 1] <= img_h + margin)
+    )
+    if not np.any(in_bounds):
+        return None
+
+    p_c_arr = p_c_arr[in_bounds]
+    X = X[in_bounds]
+    Y = Y[in_bounds]
+    Z = Z[in_bounds]
+    u_proj = u_proj[in_bounds]
+    v_proj = v_proj[in_bounds]
+    uv_arr = uv_arr[in_bounds]
+    is_spad_arr = is_spad_arr[in_bounds]
+    u_host_w_arr = u_host_w_arr[in_bounds]
+    z_spad_arr = z_spad_arr[in_bounds]
+    if has_any_sigma_pf:
+        kept_sigmas = [s for s, k in zip(sigma_pf_list, in_bounds) if k]
+
+    m_cand = len(X)
+    y_all = uv_arr - np.column_stack([u_proj, v_proj])
+    r_norm = np.linalg.norm(y_all, axis=1)
+
+    inv_Z = 1.0 / Z
+    inv_Z2 = inv_Z * inv_Z
+    J_pi = np.zeros((m_cand, 2, 3), dtype=np.float64)
+    J_pi[:, 0, 0] = fx * inv_Z
+    J_pi[:, 0, 2] = -fx * X * inv_Z2
+    J_pi[:, 1, 1] = fy * inv_Z
+    J_pi[:, 1, 2] = -fy * Y * inv_Z2
+
+    J_b = J_pi @ R_bc.T
+    R_state_T = state.R.T
+    J_R = J_b @ R_state_T
+
+    p_b = p_c_arr @ R_bc.T + t_bc
+    skew_pb = np.zeros((m_cand, 3, 3), dtype=np.float64)
+    skew_pb[:, 0, 1] = -p_b[:, 2]
+    skew_pb[:, 0, 2] = p_b[:, 1]
+    skew_pb[:, 1, 0] = p_b[:, 2]
+    skew_pb[:, 1, 2] = -p_b[:, 0]
+    skew_pb[:, 2, 0] = -p_b[:, 1]
+    skew_pb[:, 2, 1] = p_b[:, 0]
+
+    H_all = np.zeros((m_cand, 2, 23), dtype=np.float64)
+    H_all[:, :, I.POS] = -J_R
+    H_all[:, :, I.ORI] = J_b @ skew_pb
+    H_all[:, :, I.TD] = -(J_R @ state.v)[..., None]
+    if np.any(is_spad_arr):
+        sl_term = np.sum(J_R[is_spad_arr] * u_host_w_arr[is_spad_arr][:, None, :], axis=2) * z_spad_arr[is_spad_arr, None]
+        H_all[is_spad_arr, :, I.SL] = sl_term[..., None]
+
+    R_geom = np.zeros((m_cand, 2, 2), dtype=np.float64)
+    R_geom[:, 0, 0] = SIGMA_PIX ** 2
+    R_geom[:, 1, 1] = SIGMA_PIX ** 2
+    if has_any_sigma_pf:
+        sp_idx = [k for k, spf in enumerate(kept_sigmas) if spf is not None]
+        if sp_idx:
+            spf_arr = np.asarray([kept_sigmas[k] for k in sp_idx], dtype=np.float64)
+            JR_sub = J_R[sp_idx]
+            R_geom[sp_idx] += (JR_sub @ spf_arr) @ JR_sub.transpose(0, 2, 1)
+
+    w = np.minimum(1.0, HUBER_DELTA_PX / np.maximum(r_norm, 1e-9))
+    R_eff = (1.0 / w)[:, None, None] * R_geom
+
+    P_spad = P[_IX_SPAD]
+    P_dlt = P[_IX_DLT]
+
+    S_all = R_eff.copy()
+    if np.any(is_spad_arr):
+        H_sub_s = H_all[is_spad_arr][:, :, _COLS_SPAD]
+        S_all[is_spad_arr] += (H_sub_s @ P_spad) @ H_sub_s.transpose(0, 2, 1)
+    dlt_arr = ~is_spad_arr
+    if np.any(dlt_arr):
+        H_sub_d = H_all[dlt_arr][:, :, _COLS_DLT]
+        S_all[dlt_arr] += (H_sub_d @ P_dlt) @ H_sub_d.transpose(0, 2, 1)
+
+    det_S = S_all[:, 0, 0] * S_all[:, 1, 1] - S_all[:, 0, 1] * S_all[:, 1, 0]
+    valid_det = det_S > 1e-12
+    inv_det = np.where(valid_det, 1.0 / np.where(valid_det, det_S, 1.0), 0.0)
+    y0 = y_all[:, 0]
+    y1 = y_all[:, 1]
+    d2 = (
+        y0 * (S_all[:, 1, 1] * y0 - S_all[:, 0, 1] * y1)
+        + y1 * (-S_all[:, 1, 0] * y0 + S_all[:, 0, 0] * y1)
+    ) * inv_det
+    keep = valid_det & (d2 < CHI2_VIS_2)
+    if not np.any(keep):
+        return None
+
+    y_kept = y_all[keep]
+    H_kept = H_all[keep]
+    R_kept = R_eff[keep]
+    n_meas = len(y_kept)
+    y_stacked = y_kept.reshape(-1)
+    H_stacked = H_kept.reshape(2 * n_meas, 23)
     R_stacked = np.zeros((2 * n_meas, 2 * n_meas), dtype=np.float64)
-    R_arr = np.asarray(R_list)
     bi = np.arange(n_meas)
-    R_stacked[2 * bi, 2 * bi] = R_arr[:, 0, 0]
-    R_stacked[2 * bi, 2 * bi + 1] = R_arr[:, 0, 1]
-    R_stacked[2 * bi + 1, 2 * bi] = R_arr[:, 1, 0]
-    R_stacked[2 * bi + 1, 2 * bi + 1] = R_arr[:, 1, 1]
+    R_stacked[2 * bi, 2 * bi] = R_kept[:, 0, 0]
+    R_stacked[2 * bi, 2 * bi + 1] = R_kept[:, 0, 1]
+    R_stacked[2 * bi + 1, 2 * bi] = R_kept[:, 1, 0]
+    R_stacked[2 * bi + 1, 2 * bi + 1] = R_kept[:, 1, 1]
     return y_stacked, H_stacked, R_stacked
 
 
@@ -288,30 +365,45 @@ class LandmarkTrackMap:
         matched_track_ids: set[int] = set()
 
         if len(pts_prev) > 0 and len(alive_tracks) > 0:
-            track_uvs = np.array([t.uv for t in alive_tracks])
-            diff = pts_prev[:, None, :] - track_uvs[None, :, :]
-            dists_sq = diff[:, :, 0] ** 2 + diff[:, :, 1] ** 2
-
+            track_uvs = np.array([t.uv for t in alive_tracks], dtype=np.float64)
             thresh_sq = (1.0 + 1e-4) ** 2
-            i_indices, j_indices = np.where(dists_sq <= thresh_sq)
-            if len(i_indices) > 0:
-                dist_vals = dists_sq[i_indices, j_indices]
-                order = np.argsort(dist_vals)
-                used_prev = set()
-                used_tracks = set()
-                for idx in order:
-                    i = int(i_indices[idx])
-                    j = int(j_indices[idx])
-                    if i not in used_prev and j not in used_tracks:
-                        used_prev.add(i)
-                        used_tracks.add(j)
-                        t = alive_tracks[j]
-                        t.uv = pts_curr[i].copy()
-                        t.misses = 0
-                        if w_bound is not None and h_bound is not None:
-                            if t.uv[0] < 0.0 or t.uv[0] >= w_bound or t.uv[1] < 0.0 or t.uv[1] >= h_bound:
-                                t.status = STATUS_RETIRED
-                        matched_track_ids.add(t.track_id)
+            if _nba.JIT_ENABLED:
+                m_idx, t_idx = _nba.nb_klt_greedy_match(
+                    np.ascontiguousarray(pts_prev, dtype=np.float64),
+                    track_uvs,
+                    thresh_sq,
+                )
+                for i, j in zip(m_idx.tolist(), t_idx.tolist()):
+                    t = alive_tracks[j]
+                    t.uv = pts_curr[i].copy()
+                    t.misses = 0
+                    if w_bound is not None and h_bound is not None:
+                        if t.uv[0] < 0.0 or t.uv[0] >= w_bound or t.uv[1] < 0.0 or t.uv[1] >= h_bound:
+                            t.status = STATUS_RETIRED
+                    matched_track_ids.add(t.track_id)
+            else:
+                diff = pts_prev[:, None, :] - track_uvs[None, :, :]
+                dists_sq = diff[:, :, 0] ** 2 + diff[:, :, 1] ** 2
+
+                i_indices, j_indices = np.where(dists_sq <= thresh_sq)
+                if len(i_indices) > 0:
+                    dist_vals = dists_sq[i_indices, j_indices]
+                    order = np.argsort(dist_vals)
+                    used_prev = set()
+                    used_tracks = set()
+                    for idx in order:
+                        i = int(i_indices[idx])
+                        j = int(j_indices[idx])
+                        if i not in used_prev and j not in used_tracks:
+                            used_prev.add(i)
+                            used_tracks.add(j)
+                            t = alive_tracks[j]
+                            t.uv = pts_curr[i].copy()
+                            t.misses = 0
+                            if w_bound is not None and h_bound is not None:
+                                if t.uv[0] < 0.0 or t.uv[0] >= w_bound or t.uv[1] < 0.0 or t.uv[1] >= h_bound:
+                                    t.status = STATUS_RETIRED
+                            matched_track_ids.add(t.track_id)
 
         # Increment misses for unobserved alive tracks and retire if misses >= MISS_RETIRE
         for t in alive_tracks:

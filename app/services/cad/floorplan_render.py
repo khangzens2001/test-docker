@@ -135,7 +135,13 @@ class FloorPlanRenderer(BaseRenderer):
                 fontfamily="monospace",
             )
 
-    def render(self, output_path: str = "floorplan.pdf", sheet_size: str = "A3") -> None:
+    def render(
+        self,
+        output_path: str = "floorplan.pdf",
+        sheet_size: str = "A3",
+        *,
+        extra_outputs: list[str | Path] | None = None,
+    ) -> None:
         """Render floorplan to output_path at 300 DPI for sheet_size."""
         s = STYLE
         sheet_w, sheet_h = SHEET_SIZES.get(sheet_size, SHEET_SIZES["A3"])
@@ -758,13 +764,22 @@ class FloorPlanRenderer(BaseRenderer):
             target_path = Path(output_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(str(target_path), dpi=300, facecolor="white", pad_inches=0)
+            if extra_outputs:
+                for extra_path in extra_outputs:
+                    ep = Path(extra_path)
+                    ep.parent.mkdir(parents=True, exist_ok=True)
+                    fig.savefig(str(ep), dpi=300, facecolor="white", pad_inches=0)
         finally:
             plt.close(fig)
 
 
 def render_floorplan(
-    metrics_mm: dict[str, Any], output_path: str, sheet_size: str = "A3"
+    metrics_mm: dict[str, Any],
+    output_path: str,
+    sheet_size: str = "A3",
+    *,
+    extra_outputs: list[str | Path] | None = None,
 ) -> None:
     """Render canonical metrics_mm layout to CAD floorplan sheet (PNG or PDF)."""
     renderer = FloorPlanRenderer(metrics_mm)
-    renderer.render(output_path=output_path, sheet_size=sheet_size)
+    renderer.render(output_path=output_path, sheet_size=sheet_size, extra_outputs=extra_outputs)
