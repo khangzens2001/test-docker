@@ -322,7 +322,7 @@ def _draw_tiling_plan(
             group_counters[letter] = group_counters.get(letter, 0) + 1
             tile_to_label[tile_idx] = f"{letter}{group_counters[letter]}"
 
-    margin = max(400.0, bb_width * 0.1)
+    margin = max(400.0, float(max(bb_width, bb_depth)) * 0.1)
     plot_width_px = 4700
     plot_height_px = 4200
     data_range_x = bb_width + 3 * margin
@@ -380,15 +380,15 @@ def _draw_tiling_plan(
     for c in corners_mm:
         ax_plan.plot(c[0], c[1], "o", color="#333333", markersize=6, zorder=6)
 
-    # Dimension arrows
+    # Dimension arrows (width at top, depth at right)
     ax_plan.annotate(
-        "", xy=(min_x, min_z - margin * 0.6),
-        xytext=(max_x, min_z - margin * 0.6),
+        "", xy=(min_x, max_z + margin * 0.6),
+        xytext=(max_x, max_z + margin * 0.6),
         arrowprops=dict(arrowstyle="<->", color=DIM_COLOR, linewidth=1.5)
     )
     ax_plan.text(
-        (min_x + max_x) / 2, min_z - margin * 0.8,
-        f"{bb_width:.2f} mm", ha="center", va="top",
+        (min_x + max_x) / 2, max_z + margin * 0.72,
+        f"{bb_width:.2f} mm", ha="center", va="bottom",
         fontsize=12, fontweight="bold", color=DIM_COLOR,
     )
 
@@ -425,9 +425,8 @@ def _draw_tiling_plan(
     ax_plan.set_xticklabels([])
     ax_plan.set_yticklabels([])
     ax_plan.tick_params(axis="both", length=0)
-    ax_plan.invert_yaxis()
     ax_plan.set_xlim(min_x - margin * 1.5, max_x + margin * 1.5)
-    ax_plan.set_ylim(max_z + margin * 1.5, min_z - margin * 1.5)
+    ax_plan.set_ylim(min_z - margin * 1.6, max_z + margin * 1.5)
 
     # Legend
     orient_label = stats.get("best_orientation", stats.get("orientation", "landscape")).capitalize()

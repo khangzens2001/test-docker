@@ -5,6 +5,7 @@ import threading
 from typing import Literal, NamedTuple
 import numpy as np
 from scipy.stats import rankdata
+from scipy.ndimage import binary_dilation as _binary_dilation, label as _cc_label
 from scipy.optimize import least_squares
 from scipy.spatial import KDTree, cKDTree
 from PIL import Image
@@ -1947,6 +1948,145 @@ class DepthCompletionService:
 
     filter_tof_anomalies = remove_tof_anomalies
 
+    @staticmethod
+    def _eval_coplanar_bilateral_log_scale_sub(
+        *,
+        ys: np.ndarray,
+        xs: np.ndarray,
+        dense_sub: np.ndarray,
+        rel_sub: np.ndarray,
+        rs: np.ndarray,
+        cs: np.ndarray,
+        d_mod: np.ndarray,
+        d_tof: np.ndarray,
+        rel_pts: np.ndarray,
+        w_st: np.ndarray,
+        log_ratio: np.ndarray,
+        s5_anchor_mask: np.ndarray,
+        s5_prior: float,
+        w_prior: float,
+        z_min_dyn: float,
+        z_max_dyn: float,
+        sigma_xy_max: float,
+        rel_sig_src: float,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """Compute edge-stopped coplanar bilateral log-scale correction on subgrid.
+
+        Preserves fast Numba bilateral smoothing across multi-surface indoor scenes while:
+        (1) relaxing log-depth bandwidth along verified single-plane oblique walls, and
+        (2) shielding closed, unanchored foreground step-discontinuity islands from
+            background global s5_prior pull.
+        """
+        _ = rel_sig_src
+        z_lo = max(float(z_min_dyn), 1e-6)
+        z_hi = max(float(z_max_dyn), z_lo + 1e-3)
+        rel_med_v = max(float(np.median(rel_pts)), 1e-4)
+        rel_lo_c = max(1e-4, 0.05 * rel_med_v)
+        rel_hi_c = 6.0 * rel_med_v
+        log_r_sub_f32 = np.log(np.clip(rel_sub, rel_lo_c, rel_hi_c)).astype(np.float32)
+        log_r_pts_f32 = np.log(np.clip(rel_pts, rel_lo_c, rel_hi_c)).astype(np.float32)
+        rs_f = rs.astype(np.float64)
+        cs_f = cs.astype(np.float64)
+        xi_sub = 1.0 / np.clip(dense_sub.astype(np.float64), z_lo, z_hi)
+        xi_pts = 1.0 / np.clip(d_mod.astype(np.float64), z_lo, z_hi)
+
+        use_oblique_plane = False
+        coef_m: np.ndarray | None = None
+        s5_idx = np.flatnonzero(s5_anchor_mask)
+        if len(s5_idx) >= 6:
+            r5 = rs_f[s5_idx]
+            c5 = cs_f[s5_idx]
+            xi5_t = 1.0 / np.clip(d_tof[s5_idx].astype(np.float64), z_lo, z_hi)
+            lr5 = log_ratio[s5_idx].astype(np.float64)
+            if float(1.4826 * np.median(np.abs(lr5 - np.median(lr5)))) <= 0.012:
+                a_mat = np.column_stack([r5, c5, np.ones(len(r5), dtype=np.float64)])
+                coef_t, _, _, _ = np.linalg.lstsq(a_mat, xi5_t, rcond=None)
+                mad_t = float(1.4826 * np.median(np.abs(xi5_t - (a_mat @ coef_t)))) / max(
+                    float(np.median(xi5_t)), 1e-6
+                )
+                span_t = float(np.percentile(xi5_t, 90.0) - np.percentile(xi5_t, 10.0)) / max(
+                    float(np.median(xi5_t)), 1e-6
+                )
+                if mad_t <= 0.010 and span_t >= 0.45:
+                    use_oblique_plane = True
+                    coef_m, _, _, _ = np.linalg.lstsq(a_mat, xi_pts[s5_idx], rcond=None)
+
+        fg_shield_mask: np.ndarray | None = None
+        if abs(s5_prior) > 0.015 and xi_sub.shape[0] >= 4 and xi_sub.shape[1] >= 4:
+            log_r_64 = log_r_sub_f32.astype(np.float64)
+            edge_mask = np.zeros(xi_sub.shape, dtype=bool)
+            ey = np.abs(log_r_64[1:, :] - log_r_64[:-1, :]) > 0.22
+            edge_mask[1:, :] |= ey
+            edge_mask[:-1, :] |= ey
+            ex = np.abs(log_r_64[:, 1:] - log_r_64[:, :-1]) > 0.22
+            edge_mask[:, 1:] |= ex
+            edge_mask[:, :-1] |= ex
+            if np.any(edge_mask):
+                step_y = max(float(ys[1] - ys[0]), 1.0) if len(ys) >= 2 else 1.0
+                step_x = max(float(xs[1] - xs[0]), 1.0) if len(xs) >= 2 else 1.0
+                y0_f = float(ys[0]) if len(ys) > 0 else 0.0
+                x0_f = float(xs[0]) if len(xs) > 0 else 0.0
+                iy_q = np.clip(np.round((rs_f - y0_f) / step_y).astype(np.int64), 0, xi_sub.shape[0] - 1)
+                ix_q = np.clip(np.round((cs_f - x0_f) / step_x).astype(np.int64), 0, xi_sub.shape[1] - 1)
+                comps, n_c = _cc_label(~edge_mask)
+                anc_grid = np.zeros(xi_sub.shape, dtype=bool)
+                anc_grid[iy_q[w_st > 0.0], ix_q[w_st > 0.0]] = True
+                cand_fg = np.zeros(xi_sub.shape, dtype=bool)
+                for cid in range(1, n_c + 1):
+                    c_mask = comps == cid
+                    if np.any(anc_grid & c_mask) or int(np.count_nonzero(c_mask)) < 4:
+                        continue
+                    dil3 = _binary_dilation(c_mask, iterations=3)
+                    ext_ring = dil3 & (~c_mask) & (~edge_mask)
+                    if int(np.count_nonzero(ext_ring)) < 4:
+                        continue
+                    if float(np.mean(float(np.median(xi_sub[c_mask])) > 1.25 * xi_sub[ext_ring])) >= 0.80:
+                        cand_fg |= c_mask
+                if np.any(cand_fg):
+                    fg_shield_mask = cand_fg
+
+        if (not use_oblique_plane) and (fg_shield_mask is None) and JIT_ENABLED and len(rs) > 0:
+            corr_sub = nb_bilateral_log_scale_grid(
+                ys,
+                xs,
+                np.ascontiguousarray(log_r_sub_f32, dtype=np.float32),
+                np.ascontiguousarray(rs, dtype=np.float32),
+                np.ascontiguousarray(cs, dtype=np.float32),
+                np.ascontiguousarray(log_r_pts_f32, dtype=np.float32),
+                np.ascontiguousarray(w_st, dtype=np.float32),
+                np.ascontiguousarray(log_ratio, dtype=np.float32),
+                float(0.5 / (float(sigma_xy_max) ** 2)),
+                float(0.5 / (0.12 ** 2)),
+                float(w_prior * s5_prior),
+                float(w_prior),
+            )
+            return corr_sub, None, None
+
+        yy, xx = np.meshgrid(ys.astype(np.float64), xs.astype(np.float64), indexing="ij")
+        dist2_px = (yy[:, :, None] - rs_f[None, None, :]) ** 2 + (xx[:, :, None] - cs_f[None, None, :]) ** 2
+        d2_xy = dist2_px / (2.0 * (float(sigma_xy_max) ** 2))
+        diff_d = log_r_sub_f32.astype(np.float64)[:, :, None] - log_r_pts_f32.astype(np.float64)[None, None, :]
+        if use_oblique_plane and coef_m is not None:
+            on_plane = np.abs(xi_sub - (coef_m[0] * yy + coef_m[1] * xx + coef_m[2])) <= 0.025 * np.maximum(
+                xi_sub, 1e-6
+            )
+            sigma_d_eff: np.ndarray | float = np.where(on_plane[:, :, None], 0.55, 0.12)
+        else:
+            sigma_d_eff = 0.12
+        weights = np.exp(-np.minimum(d2_xy + 0.5 * (diff_d / sigma_d_eff) ** 2, 30.0)) * w_st.astype(np.float64)[
+            None, None, :
+        ]
+        w_sum = np.sum(weights, axis=2)
+        prior_scale = np.ones(xi_sub.shape, dtype=np.float64)
+        if fg_shield_mask is not None:
+            prior_scale[fg_shield_mask & (w_sum < 0.05 * float(w_prior))] = 0.0
+        num = (
+            np.tensordot(weights, log_ratio.astype(np.float64), axes=([2], [0]))
+            + float(w_prior) * float(s5_prior) * prior_scale
+        )
+        den = w_sum + float(w_prior)
+        return (num / np.maximum(den, 1e-6)).astype(np.float32), yy.astype(np.float32), xx.astype(np.float32)
+
     @classmethod
     def _apply_bilateral_dtof_scale_field(
         cls,
@@ -2168,8 +2308,7 @@ class DepthCompletionService:
         log_rel_sub = np.log(np.clip(rel_sub, rel_min_clip, rel_max_clip)).astype(np.float32)
         log_rel_pts = np.log(np.clip(rel_depth[rs, cs], rel_min_clip, rel_max_clip)).astype(np.float32)
 
-        sigma_xy = 0.22 * float(max(h, w))
-        sigma_d = 0.12
+        sigma_xy_fallback = 0.22 * float(max(h, w))
         if st_pts is not None:
             s5_anchor_mask = st_pts == 5
             n_s5 = int(np.count_nonzero(s5_anchor_mask))
@@ -2184,35 +2323,32 @@ class DepthCompletionService:
             s5_prior = float(np.sum(conf_w * log_ratio) / max(float(np.sum(conf_w)), 1.0)) * 0.5
         w_prior = 0.20
 
-        if JIT_ENABLED and len(rs) > 0:
-            corr_sub = nb_bilateral_log_scale_grid(
-                ys,
-                xs,
-                np.ascontiguousarray(log_rel_sub, dtype=np.float32),
-                np.ascontiguousarray(rs, dtype=np.float32),
-                np.ascontiguousarray(cs, dtype=np.float32),
-                np.ascontiguousarray(log_rel_pts, dtype=np.float32),
-                np.ascontiguousarray(w_st, dtype=np.float32),
-                np.ascontiguousarray(log_ratio, dtype=np.float32),
-                float(0.5 / (sigma_xy ** 2)),
-                float(0.5 / (sigma_d ** 2)),
-                float(w_prior * s5_prior),
-                float(w_prior),
-            )
+        dense_sub = dense_metric[::step, ::step]
+        if st_pts is not None:
+            rel_sig_src = float(sigma_surf / max(lambda_wall, 1e-4))
         else:
-            yy, xx = np.meshgrid(ys, xs, indexing="ij")
-            d2_xy = (
-                (yy[:, :, None] - rs[None, None, :].astype(np.float32)) ** 2
-                + (xx[:, :, None] - cs[None, None, :].astype(np.float32)) ** 2
-            ) / (2.0 * (sigma_xy ** 2))
-            inv_2sd2 = np.float32(0.5 / (sigma_d ** 2))
-            diff_d = log_rel_sub.astype(np.float32, copy=False)[:, :, None] - log_rel_pts.astype(np.float32, copy=False)[None, None, :]
-            d2_d = (diff_d * diff_d) * inv_2sd2
-            exp_arg = d2_xy.astype(np.float32, copy=False) + d2_d
-            weights = np.exp(-np.minimum(exp_arg, np.float32(30.0))) * w_st.astype(np.float32, copy=False)[None, None, :]
-            num = np.tensordot(weights, log_ratio, axes=([2], [0])) + w_prior * s5_prior
-            den = np.sum(weights, axis=2) + w_prior
-            corr_sub = num / den
+            rel_sig_src = float(sigma_wall / max(lambda_wall, 1e-4))
+
+        corr_sub, yy, xx = cls._eval_coplanar_bilateral_log_scale_sub(
+            ys=ys,
+            xs=xs,
+            dense_sub=dense_sub,
+            rel_sub=rel_sub,
+            rs=rs,
+            cs=cs,
+            d_mod=d_mod,
+            d_tof=d_tof,
+            rel_pts=rel_depth[rs, cs],
+            w_st=w_st,
+            log_ratio=log_ratio,
+            s5_anchor_mask=s5_anchor_mask,
+            s5_prior=s5_prior,
+            w_prior=w_prior,
+            z_min_dyn=float(z_min_dyn),
+            z_max_dyn=float(z_max_dyn),
+            sigma_xy_max=sigma_xy_fallback,
+            rel_sig_src=rel_sig_src,
+        )
         if step > 1:
             corr_full = _resize_image(corr_sub.astype(np.float32), (w, h))
         else:
@@ -2295,23 +2431,27 @@ class DepthCompletionService:
         out[invalid] = 0.0
         return out
 
-    def run_depthor_plus(
-        self,
+    @staticmethod
+    def _normalize_rgb_input(
         rgb: np.ndarray,
+        color_order: Literal["RGB", "BGR"] = "RGB",
+    ) -> np.ndarray:
+        if str(color_order).upper() == "BGR" and rgb.ndim == 3 and rgb.shape[2] == 3:
+            return np.ascontiguousarray(rgb[..., ::-1])
+        return rgb
+
+    @staticmethod
+    def _prepare_stateless_work_and_planes(
         sparse_tof: np.ndarray,
         intrinsics: np.ndarray,
+        h: int,
+        w: int,
         *,
         g_cam: np.ndarray | None = None,
         z_max_ghost: float | None = None,
         sparse_status: np.ndarray | None = None,
-        rgb_path: str | None = None,
-        apply_bilateral_scale_field: bool = True,
-        color_order: Literal["RGB", "BGR"] = "RGB",
-        pose_c2w: np.ndarray | None = None,
-    ) -> np.ndarray:
-        if str(color_order).upper() == "BGR" and rgb.ndim == 3 and rgb.shape[2] == 3:
-            rgb = np.ascontiguousarray(rgb[..., ::-1])
-        h, w, _ = rgb.shape
+    ) -> dict:
+        """Run stateless outlier suppression, gravity-plane fitting, and pre-gate."""
         work = np.array(sparse_tof, dtype=np.float32, copy=True)
         status_dropped = 0
         has_status_grid = sparse_status is not None and sparse_status.shape == work.shape
@@ -2349,9 +2489,9 @@ class DepthCompletionService:
         dropped = status_dropped
         trusted = None
         secondary = None
+        uv = None
         secondary_uv = None
         pregate_disambig_list: list = []
-        inpainted = 0
         reason = "fusion_off"
         input_empty = not np.any(np.isfinite(work) & (work >= z_min_dyn) & (work <= z_max_dyn))
         if not fusion_off:
@@ -2440,7 +2580,6 @@ class DepthCompletionService:
                                         "kind": sec_fit.get("kind", "wall"),
                                     }
                                     secondary_uv = np.column_stack([cols[sec_global_idx], rows[sec_global_idx]])
-                uv = None
                 if trusted is not None:
                     uv = np.column_stack(
                         [cols[trusted["inlier_index"]], rows[trusted["inlier_index"]]]
@@ -2480,49 +2619,72 @@ class DepthCompletionService:
                 dropped = status_dropped
                 trusted = None
                 secondary = None
+                uv = None
+                secondary_uv = None
                 reason = "pregate_failed"
             remain = np.any(np.isfinite(work) & (work >= z_min_dyn) & (work <= z_max_dyn))
             if (not remain) and (dropped > 0 or not input_empty):
-                self.last_fusion_info = {
-                    "trusted_plane": False,
-                    "reason": "empty_mask",
-                    "n": None,
-                    "D": None,
-                    "inliers": 0,
-                    "median_z": None,
-                    "pre_gate_dropped": int(dropped),
-                    "inpainted_pixels": 0,
-                    "z_max_ghost": z_max_ghost,
-                    "unanchored_seed_fallback": False,
-                    "mirror_glass_mask": None,
-                    "portal_recess_mask": None,
-                    "obj_mask": None,
+                return {
+                    "empty_after_pregate": True,
+                    "dropped": int(dropped),
                 }
-                return np.zeros((h, w), dtype=np.float32)
 
         z_med_work = _frame_z_med(work, sparse_status)
         z_min_dyn, z_max_dyn = _dynamic_depth_bounds(z_med_work)
         inlier_thr_work = PLANE_INLIER_M * _sensor_noise_scale(z_med_work)
         mask = np.isfinite(work) & (work >= z_min_dyn) & (work <= z_max_dyn)
-        prim_hull_u8: np.ndarray | None = (
-            trusted.get("raw_hull_u8") if isinstance(trusted, dict) else None
-        )
-        sec_hull_u8: np.ndarray | None = (
-            secondary.get("raw_hull_u8") if isinstance(secondary, dict) else None
-        )
+        if has_populated_status:
+            is_s59 = (sparse_status == 5) | (sparse_status == 9)
+            s59_m = mask & is_s59
+            n_s59 = int(np.count_nonzero(s59_m))
+            if n_s59 >= 4:
+                onnx_mask = s59_m
+            elif n_s59 > 0:
+                onnx_mask = mask & (is_s59 | (sparse_status == 6))
+            else:
+                onnx_mask = mask & (is_s59 | (sparse_status == 6) | (sparse_status == 15))
+        else:
+            onnx_mask = mask
+        onnx_work = np.where(onnx_mask, work, 0.0).astype(np.float32)
 
-        def _get_prim_hull_u8() -> np.ndarray | None:
-            nonlocal prim_hull_u8
-            if prim_hull_u8 is None and uv is not None:
-                prim_hull_u8 = inlier_support_mask(h, w, uv, dilate_px=INLIER_HULL_DILATE_PX)
-            return prim_hull_u8
+        return {
+            "empty_after_pregate": False,
+            "work": work,
+            "work_filtered": work_filtered,
+            "has_populated_status": has_populated_status,
+            "z_med_work": z_med_work,
+            "z_min_dyn": z_min_dyn,
+            "z_max_dyn": z_max_dyn,
+            "s_ref_work": s_ref_work,
+            "inlier_thr_work": inlier_thr_work,
+            "fusion_off": fusion_off,
+            "dropped": int(dropped),
+            "trusted": trusted,
+            "secondary": secondary,
+            "uv": uv,
+            "secondary_uv": secondary_uv,
+            "pregate_disambig_list": pregate_disambig_list,
+            "reason": reason,
+            "mask": mask,
+            "onnx_mask": onnx_mask,
+            "onnx_work": onnx_work,
+        }
 
-        def _get_sec_hull_u8() -> np.ndarray | None:
-            nonlocal sec_hull_u8
-            if sec_hull_u8 is None and secondary_uv is not None:
-                sec_hull_u8 = inlier_support_mask(h, w, secondary_uv, dilate_px=INLIER_HULL_DILATE_PX)
-            return sec_hull_u8
-
+    def _get_or_infer_relative_depth(
+        self,
+        rgb: np.ndarray,
+        work: np.ndarray,
+        onnx_work: np.ndarray,
+        onnx_mask: np.ndarray,
+        intrinsics: np.ndarray,
+        *,
+        z_med_work: float,
+        sparse_status: np.ndarray | None = None,
+        rgb_path: str | None = None,
+        allow_fallback: bool = True,
+    ) -> tuple[np.ndarray | None, object | None, bool]:
+        """Thread-safely lookup or infer DepthOR relative depth without touching anchor/semantic state."""
+        h, w, _ = rgb.shape
         model_path = settings.MODEL_WEIGHTS_PATH
         session = DepthorModelManager.get_session(model_path)
         cache_key = rgb_path if rgb_path is not None else None
@@ -2545,22 +2707,6 @@ class DepthCompletionService:
                 sig_cache = {}
                 self._rel_depth_cache_sig = sig_cache
 
-        disambig_pre = pregate_disambig_list[-1] if pregate_disambig_list else None
-        if has_populated_status:
-            is_s59 = (sparse_status == 5) | (sparse_status == 9)
-            s59_m = mask & is_s59
-            n_s59 = int(np.count_nonzero(s59_m))
-            if n_s59 >= 4:
-                onnx_mask = s59_m
-            elif n_s59 > 0:
-                onnx_mask = mask & (is_s59 | (sparse_status == 6))
-            else:
-                onnx_mask = mask & (is_s59 | (sparse_status == 6) | (sparse_status == 15))
-        else:
-            onnx_mask = mask
-        onnx_work = np.where(onnx_mask, work, 0.0).astype(np.float32)
-
-        rel_depth = None
         tof_sig = None
         shared_sig = None
         if cache_key is not None:
@@ -2576,126 +2722,309 @@ class DepthCompletionService:
             tof_sig = hasher.digest()
             if session is not None:
                 shared_sig = hashlib.sha1(tof_sig + f"|{id(session)}".encode("ascii")).digest()
+
+        def _lookup_cached_rel_depth() -> np.ndarray | None:
+            if cache_key is None:
+                return None
+            max_rel_cache = max(256, int(getattr(self, "_rel_cache_capacity", 256)))
+            max_shared_cache = max(512, max_rel_cache)
+            if cache_key in rel_cache and cache_key not in sig_cache:
+                arr_hit = rel_cache.pop(cache_key)
+                rel_cache[cache_key] = arr_hit
+                return arr_hit.copy()
+            if sig_cache.get(cache_key) == tof_sig and cache_key in rel_cache:
+                arr_hit = rel_cache.pop(cache_key)
+                rel_cache[cache_key] = arr_hit
+                return arr_hit.copy()
+            if cache_key in getattr(self, "_keep_rel_depth_keys", ()) and cache_key in rel_cache:
+                arr_hit = rel_cache.pop(cache_key)
+                rel_cache[cache_key] = arr_hit
+                return arr_hit.copy()
+            if (
+                shared_sig is not None
+                and shared_rel_depth_cache is not None
+                and shared_rel_depth_cache_sig is not None
+                and shared_rel_depth_cache_sig.get(cache_key) == shared_sig
+                and cache_key in shared_rel_depth_cache
+            ):
+                cached_arr = shared_rel_depth_cache.pop(cache_key)
+                shared_rel_depth_cache[cache_key] = cached_arr
+                cached_copy = cached_arr.copy()
+                if cache_key in rel_cache:
+                    rel_cache.pop(cache_key, None)
+                elif len(rel_cache) >= max_rel_cache:
+                    oldest_key = next(iter(rel_cache))
+                    rel_cache.pop(oldest_key, None)
+                    sig_cache.pop(oldest_key, None)
+                rel_cache[cache_key] = cached_copy.copy()
+                sig_cache[cache_key] = tof_sig
+                return cached_copy
+            return None
+
+        def _store_cached_rel_depth(arr: np.ndarray) -> None:
+            if cache_key is None:
+                return
+            max_rel_cache = max(256, int(getattr(self, "_rel_cache_capacity", 256)))
+            max_shared_cache = max(512, max_rel_cache)
+            if cache_key in rel_cache:
+                rel_cache.pop(cache_key, None)
+            elif len(rel_cache) >= max_rel_cache:
+                oldest_key = next(iter(rel_cache))
+                rel_cache.pop(oldest_key, None)
+                sig_cache.pop(oldest_key, None)
+            rel_cache[cache_key] = arr.copy()
+            if tof_sig is not None:
+                sig_cache[cache_key] = tof_sig
+            if (
+                shared_sig is not None
+                and shared_rel_depth_cache is not None
+                and shared_rel_depth_cache_sig is not None
+            ):
+                if cache_key in shared_rel_depth_cache:
+                    shared_rel_depth_cache.pop(cache_key, None)
+                elif len(shared_rel_depth_cache) >= max_shared_cache:
+                    oldest_shared = next(iter(shared_rel_depth_cache))
+                    shared_rel_depth_cache.pop(oldest_shared, None)
+                    shared_rel_depth_cache_sig.pop(oldest_shared, None)
+                shared_rel_depth_cache[cache_key] = arr.copy()
+                shared_rel_depth_cache_sig[cache_key] = shared_sig
+
+        rel_depth = None
+        if cache_key is not None:
             with shared_rel_cache_lock:
-                if cache_key in rel_cache and cache_key not in sig_cache:
-                    rel_depth = rel_cache[cache_key].copy()
-                elif sig_cache.get(cache_key) == tof_sig and cache_key in rel_cache:
-                    rel_depth = rel_cache[cache_key].copy()
-                elif cache_key in getattr(self, "_keep_rel_depth_keys", ()) and cache_key in rel_cache:
-                    rel_depth = rel_cache[cache_key].copy()
-                elif (
-                    shared_sig is not None
-                    and shared_rel_depth_cache is not None
-                    and shared_rel_depth_cache_sig is not None
-                ):
-                    if (
-                        shared_rel_depth_cache_sig.get(cache_key) == shared_sig
-                        and cache_key in shared_rel_depth_cache
-                    ):
-                        cached_arr = shared_rel_depth_cache.pop(cache_key)
-                        shared_rel_depth_cache[cache_key] = cached_arr
-                        rel_depth = cached_arr.copy()
-                        MAX_REL_DEPTH_CACHE = 256
-                        if cache_key not in rel_cache and len(rel_cache) >= MAX_REL_DEPTH_CACHE:
-                            oldest_key = next(iter(rel_cache))
-                            rel_cache.pop(oldest_key, None)
-                            sig_cache.pop(oldest_key, None)
-                        rel_cache[cache_key] = rel_depth.copy()
-                        sig_cache[cache_key] = tof_sig
+                rel_depth = _lookup_cached_rel_depth()
 
         is_fallback_rel = session is None
-        if rel_depth is None:
-            geom = _compute_letterbox_geometry(h, w, intrinsics, target_size=(518, 518))
-            tensors = self.construct_input_tensor(
-                rgb,
-                onnx_work,
-                onnx_mask,
-                intrinsics,
-                target_size=(518, 518),
-                sparse_status=sparse_status,
-            )
-            s_norm_i = float(tensors.get("s_norm", 1.0))
-            z_med_i = float(tensors.get("z_med", z_med_work))
-            is_fallback_rel = False
-            if session is not None:
-                input_feed = {
-                    "rgb": np.expand_dims(tensors["rgb"], axis=0),
-                    "tof_depth": np.expand_dims(tensors["tof_depth"], axis=0),
-                    "active_mask": np.expand_dims(tensors["active_mask"], axis=0),
-                    "rays": np.expand_dims(tensors["rays"], axis=0),
-                }
-                outputs = None
-                with onnx_infer_lock:
+        if rel_depth is not None:
+            return rel_depth, session, is_fallback_rel
+
+        if session is None:
+            if not allow_fallback:
+                return None, None, True
+            rel_depth = self._fallback_smooth_tof(work, rgb=rgb)
+            return rel_depth, None, True
+
+        geom = _compute_letterbox_geometry(h, w, intrinsics, target_size=(518, 518))
+        tensors = self.construct_input_tensor(
+            rgb,
+            onnx_work,
+            onnx_mask,
+            intrinsics,
+            target_size=(518, 518),
+            sparse_status=sparse_status,
+        )
+        s_norm_i = float(tensors.get("s_norm", 1.0))
+        z_med_i = float(tensors.get("z_med", z_med_work))
+        input_feed = {
+            "rgb": np.expand_dims(tensors["rgb"], axis=0),
+            "tof_depth": np.expand_dims(tensors["tof_depth"], axis=0),
+            "active_mask": np.expand_dims(tensors["active_mask"], axis=0),
+            "rays": np.expand_dims(tensors["rays"], axis=0),
+        }
+
+        outputs = None
+        with onnx_infer_lock:
+            if cache_key is not None:
+                with shared_rel_cache_lock:
+                    rel_depth = _lookup_cached_rel_depth()
+            if rel_depth is not None:
+                return rel_depth, session, False
+            try:
+                with cuda_guard():
+                    outputs = session.run(None, input_feed)
+            except Exception as exc:
+                if "AllocateRawInternal" in str(exc) or "memory" in str(exc).lower():
                     try:
+                        import torch
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                         with cuda_guard():
                             outputs = session.run(None, input_feed)
-                    except Exception as exc:
-                        if "AllocateRawInternal" in str(exc) or "memory" in str(exc).lower():
-                            try:
-                                import torch
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                                with cuda_guard():
-                                    outputs = session.run(None, input_feed)
-                            except Exception:
-                                cpu_sess = DepthorModelManager.get_cpu_session(model_path)
-                                if cpu_sess is not None:
-                                    logger.info("ONNX CUDA arena allocation failed; running Depthor+ on CPUExecutionProvider.")
-                                    outputs = cpu_sess.run(None, input_feed)
-                                else:
-                                    logger.warning("ONNX CUDA arena allocation failed; falling back to smooth ToF prior.")
-                                    outputs = None
+                    except Exception:
+                        cpu_sess = DepthorModelManager.get_cpu_session(model_path)
+                        if cpu_sess is not None:
+                            logger.info("ONNX CUDA arena allocation failed; running Depthor+ on CPUExecutionProvider.")
+                            outputs = cpu_sess.run(None, input_feed)
                         else:
-                            logger.warning("ONNX inference failed (%s); falling back to smooth ToF prior.", exc)
+                            logger.warning("ONNX CUDA arena allocation failed; falling back to smooth ToF prior.")
                             outputs = None
-                if outputs is not None:
-                    out_depth = np.squeeze(outputs[0])
-                    if out_depth.ndim == 3 and out_depth.shape[0] == 128:
-                        bins = np.exp(np.linspace(np.log(0.1), np.log(8.0), 128)).reshape(128, 1, 1)
-                        exp_logits = np.exp(out_depth - np.max(out_depth, axis=0, keepdims=True))
-                        probs = exp_logits / np.sum(exp_logits, axis=0, keepdims=True)
-                        rel_depth_518 = np.sum(probs * bins, axis=0)
-                    else:
-                        rel_depth_518 = np.asarray(out_depth, dtype=np.float32).copy()
-                    if rel_depth_518.ndim == 2 and rel_depth_518.shape == (518, 518):
-                        cropped = rel_depth_518[
-                            geom.pad_top : geom.pad_top + geom.h_scaled,
-                            geom.pad_left : geom.pad_left + geom.w_scaled,
-                        ]
-                    else:
-                        cropped = rel_depth_518
-                    rel_depth = _resize_image(cropped, (w, h)) * np.float32(s_norm_i)
-                    z_min_i, z_max_i = _dynamic_depth_bounds(z_med_i)
-                    rel_depth = np.clip(rel_depth, z_min_i, z_max_i).astype(np.float32)
                 else:
-                    rel_depth = self._fallback_smooth_tof(work, rgb=rgb)
-                    is_fallback_rel = True
-            else:
-                rel_depth = self._fallback_smooth_tof(work, rgb=rgb)
-                is_fallback_rel = True
-            if cache_key is not None and not is_fallback_rel:
-                with shared_rel_cache_lock:
-                    MAX_REL_DEPTH_CACHE = 256
-                    if cache_key not in rel_cache and len(rel_cache) >= MAX_REL_DEPTH_CACHE:
-                        oldest_key = next(iter(rel_cache))
-                        rel_cache.pop(oldest_key, None)
-                        sig_cache.pop(oldest_key, None)
-                    rel_cache[cache_key] = rel_depth.copy()
-                    if tof_sig is not None:
-                        sig_cache[cache_key] = tof_sig
-                    if (
-                        shared_sig is not None
-                        and shared_rel_depth_cache is not None
-                        and shared_rel_depth_cache_sig is not None
-                    ):
-                        if cache_key in shared_rel_depth_cache:
-                            shared_rel_depth_cache.pop(cache_key, None)
-                        elif len(shared_rel_depth_cache) >= MAX_REL_DEPTH_CACHE:
-                            oldest_shared = next(iter(shared_rel_depth_cache))
-                            shared_rel_depth_cache.pop(oldest_shared, None)
-                            shared_rel_depth_cache_sig.pop(oldest_shared, None)
-                        shared_rel_depth_cache[cache_key] = rel_depth.copy()
-                        shared_rel_depth_cache_sig[cache_key] = shared_sig
+                    logger.warning("ONNX inference failed (%s); falling back to smooth ToF prior.", exc)
+                    outputs = None
+
+            if outputs is not None:
+                out_depth = np.squeeze(outputs[0])
+                if out_depth.ndim == 3 and out_depth.shape[0] == 128:
+                    bins = np.exp(np.linspace(np.log(0.1), np.log(8.0), 128)).reshape(128, 1, 1)
+                    exp_logits = np.exp(out_depth - np.max(out_depth, axis=0, keepdims=True))
+                    probs = exp_logits / np.sum(exp_logits, axis=0, keepdims=True)
+                    rel_depth_518 = np.sum(probs * bins, axis=0)
+                else:
+                    rel_depth_518 = np.asarray(out_depth, dtype=np.float32).copy()
+                if rel_depth_518.ndim == 2 and rel_depth_518.shape == (518, 518):
+                    cropped = rel_depth_518[
+                        geom.pad_top : geom.pad_top + geom.h_scaled,
+                        geom.pad_left : geom.pad_left + geom.w_scaled,
+                    ]
+                else:
+                    cropped = rel_depth_518
+                rel_depth = _resize_image(cropped, (w, h)) * np.float32(s_norm_i)
+                z_min_i, z_max_i = _dynamic_depth_bounds(z_med_i)
+                rel_depth = np.clip(rel_depth, z_min_i, z_max_i).astype(np.float32)
+                if cache_key is not None:
+                    with shared_rel_cache_lock:
+                        _store_cached_rel_depth(rel_depth)
+                return rel_depth, session, False
+
+        if not allow_fallback:
+            return None, session, True
+        rel_depth = self._fallback_smooth_tof(work, rgb=rgb)
+        return rel_depth, session, True
+
+    def warm_relative_depth_cache(
+        self,
+        rgb: np.ndarray,
+        sparse_tof: np.ndarray,
+        intrinsics: np.ndarray,
+        *,
+        g_cam: np.ndarray | None = None,
+        z_max_ghost: float | None = None,
+        sparse_status: np.ndarray | None = None,
+        rgb_path: str | None = None,
+        color_order: Literal["RGB", "BGR"] = "RGB",
+        return_prep: bool = False,
+    ) -> np.ndarray | None | tuple[np.ndarray | None, dict | None]:
+        """Warm the DepthOR relative-depth cache without mutating stateful anchor or semantic fields."""
+        if rgb_path is None and not return_prep:
+            return None
+        rgb_norm = self._normalize_rgb_input(rgb, color_order=color_order)
+        h, w, _ = rgb_norm.shape
+        prep = self._prepare_stateless_work_and_planes(
+            sparse_tof,
+            intrinsics,
+            h,
+            w,
+            g_cam=g_cam,
+            z_max_ghost=z_max_ghost,
+            sparse_status=sparse_status,
+        )
+        if prep["empty_after_pregate"] or rgb_path is None:
+            return (None, prep) if return_prep else None
+        rel_depth, _, is_fallback_rel = self._get_or_infer_relative_depth(
+            rgb_norm,
+            prep["work"],
+            prep["onnx_work"],
+            prep["onnx_mask"],
+            intrinsics,
+            z_med_work=prep["z_med_work"],
+            sparse_status=sparse_status,
+            rgb_path=rgb_path,
+            allow_fallback=False,
+        )
+        out_rel = None if (is_fallback_rel or rel_depth is None) else rel_depth
+        return (out_rel, prep) if return_prep else out_rel
+
+    def run_depthor_plus(
+        self,
+        rgb: np.ndarray,
+        sparse_tof: np.ndarray,
+        intrinsics: np.ndarray,
+        *,
+        g_cam: np.ndarray | None = None,
+        z_max_ghost: float | None = None,
+        sparse_status: np.ndarray | None = None,
+        rgb_path: str | None = None,
+        apply_bilateral_scale_field: bool = True,
+        apply_planar_inpaint: bool = True,
+        color_order: Literal["RGB", "BGR"] = "RGB",
+        pose_c2w: np.ndarray | None = None,
+        _precomputed_prep: dict | None = None,
+    ) -> np.ndarray:
+        rgb = self._normalize_rgb_input(rgb, color_order=color_order)
+        h, w, _ = rgb.shape
+        prep = (
+            _precomputed_prep
+            if isinstance(_precomputed_prep, dict)
+            else self._prepare_stateless_work_and_planes(
+                sparse_tof,
+                intrinsics,
+                h,
+                w,
+                g_cam=g_cam,
+                z_max_ghost=z_max_ghost,
+                sparse_status=sparse_status,
+            )
+        )
+        if prep["empty_after_pregate"]:
+            self.last_fusion_info = {
+                "trusted_plane": False,
+                "reason": "empty_mask",
+                "n": None,
+                "D": None,
+                "inliers": 0,
+                "median_z": None,
+                "pre_gate_dropped": int(prep["dropped"]),
+                "inpainted_pixels": 0,
+                "z_max_ghost": z_max_ghost,
+                "unanchored_seed_fallback": False,
+                "mirror_glass_mask": None,
+                "portal_recess_mask": None,
+                "obj_mask": None,
+            }
+            return np.zeros((h, w), dtype=np.float32)
+
+        work = prep["work"]
+        work_filtered = prep["work_filtered"]
+        has_populated_status = prep["has_populated_status"]
+        z_med_work = prep["z_med_work"]
+        z_min_dyn = prep["z_min_dyn"]
+        z_max_dyn = prep["z_max_dyn"]
+        s_ref_work = prep["s_ref_work"]
+        inlier_thr_work = prep["inlier_thr_work"]
+        fusion_off = prep["fusion_off"]
+        dropped = prep["dropped"]
+        trusted = prep["trusted"]
+        secondary = prep["secondary"]
+        uv = prep["uv"]
+        secondary_uv = prep["secondary_uv"]
+        pregate_disambig_list = prep["pregate_disambig_list"]
+        reason = prep["reason"]
+        mask = prep["mask"]
+        onnx_mask = prep["onnx_mask"]
+        onnx_work = prep["onnx_work"]
+        inpainted = 0
+
+        prim_hull_u8: np.ndarray | None = (
+            trusted.get("raw_hull_u8") if isinstance(trusted, dict) else None
+        )
+        sec_hull_u8: np.ndarray | None = (
+            secondary.get("raw_hull_u8") if isinstance(secondary, dict) else None
+        )
+
+        def _get_prim_hull_u8() -> np.ndarray | None:
+            nonlocal prim_hull_u8
+            if prim_hull_u8 is None and uv is not None:
+                prim_hull_u8 = inlier_support_mask(h, w, uv, dilate_px=INLIER_HULL_DILATE_PX)
+            return prim_hull_u8
+
+        def _get_sec_hull_u8() -> np.ndarray | None:
+            nonlocal sec_hull_u8
+            if sec_hull_u8 is None and secondary_uv is not None:
+                sec_hull_u8 = inlier_support_mask(h, w, secondary_uv, dilate_px=INLIER_HULL_DILATE_PX)
+            return sec_hull_u8
+
+        disambig_pre = pregate_disambig_list[-1] if pregate_disambig_list else None
+        rel_depth, session, is_fallback_rel = self._get_or_infer_relative_depth(
+            rgb,
+            work,
+            onnx_work,
+            onnx_mask,
+            intrinsics,
+            z_med_work=z_med_work,
+            sparse_status=sparse_status,
+            rgb_path=rgb_path,
+            allow_fallback=True,
+        )
 
         try:
             clean_mask = self.remove_tof_anomalies(
@@ -2926,7 +3255,7 @@ class DepthCompletionService:
         combined_hull = None
         z_prim = None
         z_sec = None
-        if trusted is not None and session is not None and not is_fallback_rel:
+        if apply_planar_inpaint and trusted is not None and session is not None and not is_fallback_rel:
             try:
                 plane = np.array([*trusted["n"], trusted["D"]], dtype=np.float64)
                 hull_mask = None
@@ -3054,7 +3383,7 @@ class DepthCompletionService:
             except Exception:
                 logger.warning("planar inpaint failed; keeping aligned depth", exc_info=True)
                 inpainted = 0
-        if session is not None and not is_fallback_rel and not fusion_off:
+        if apply_planar_inpaint and session is not None and not is_fallback_rel and not fusion_off:
             if portal_recess_mask is not None and np.any(portal_recess_mask):
                 has_deep_tof_portal = bool(
                     np.any(

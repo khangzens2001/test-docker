@@ -1,5 +1,6 @@
 import logging
 import time
+from typing import Any
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as splinalg
@@ -1645,6 +1646,56 @@ def extract_vertical_wall_frame_mask(
     return np.concatenate(masks) if masks else np.empty(0, dtype=bool)
 
 
+def _interp_window_xy_yaw(
+    t_rel: np.ndarray,
+    n_win: int,
+    dxy_win: np.ndarray,
+    dpsi_win: np.ndarray,
+    win_centers: np.ndarray | None = None,
+    win_dt: float = 6.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Interpolates per-window XY shifts and unwrapped yaw deltas onto frame timestamps.
+
+    Non-finite `t_rel` entries are masked out and default to zero shift/yaw so
+    NaN/Inf timestamps never propagate through `np.interp`.
+    """
+    t_arr = np.asarray(t_rel, dtype=np.float64)
+    n_frames = len(t_arr)
+    dxy_interp = np.zeros((n_frames, 2), dtype=np.float64)
+    dpsi_interp = np.zeros(n_frames, dtype=np.float64)
+    if n_frames == 0 or n_win <= 0 or len(dxy_win) == 0:
+        return dxy_interp, dpsi_interp
+
+    fin_t = np.isfinite(t_arr)
+    if not np.any(fin_t):
+        return dxy_interp, dpsi_interp
+
+    dxy_arr = np.asarray(dxy_win, dtype=np.float64)
+    dpsi_arr = np.asarray(dpsi_win, dtype=np.float64)
+
+    if n_win == 1 or len(dxy_arr) == 1:
+        dxy_interp[fin_t] = dxy_arr[0]
+        if len(dpsi_arr) >= 1 and np.isfinite(dpsi_arr[0]):
+            dpsi_interp[fin_t] = float(dpsi_arr[0])
+        return dxy_interp, dpsi_interp
+
+    t_c = (
+        np.asarray(win_centers, dtype=np.float64)
+        if win_centers is not None
+        else (np.arange(n_win, dtype=np.float64) + 0.5) * float(win_dt)
+    )
+    if len(t_c) != len(dxy_arr) or not np.all(np.isfinite(t_c)):
+        return dxy_interp, dpsi_interp
+
+    t_fin = t_arr[fin_t]
+    dxy_interp[fin_t, 0] = np.interp(t_fin, t_c, dxy_arr[:, 0])
+    dxy_interp[fin_t, 1] = np.interp(t_fin, t_c, dxy_arr[:, 1])
+    if len(dpsi_arr) == len(t_c):
+        dpsi_unwrapped = np.unwrap(dpsi_arr)
+        dpsi_interp[fin_t] = np.interp(t_fin, t_c, dpsi_unwrapped)
+    return dxy_interp, dpsi_interp
+
+
 def refine_frame_coplanar_xy_shifts(
     t_rel: np.ndarray,
     dt_v: np.ndarray,
@@ -1673,21 +1724,9 @@ def refine_frame_coplanar_xy_shifts(
     s_xy_f = max(float(s_xy), 1e-6)
     s_unit_f = max(float(s_unit), 1e-6)
 
-    if n_win == 1:
-        dxy_interp_canon = np.repeat(np.asarray(dxy_win_canon, dtype=np.float64), n_frames, axis=0)
-        dpsi_val = float(dpsi_win[0]) if len(dpsi_win) > 0 else 0.0
-        dpsi_interp = np.full(n_frames, dpsi_val, dtype=np.float64)
-    else:
-        t_centers = (np.arange(n_win, dtype=np.float64) + 0.5) * float(win_dt)
-        dxy_win_arr = np.asarray(dxy_win_canon, dtype=np.float64)
-        dxy_interp_canon = np.column_stack(
-            [
-                np.interp(t_rel, t_centers, dxy_win_arr[:, 0]),
-                np.interp(t_rel, t_centers, dxy_win_arr[:, 1]),
-            ]
-        )
-        dpsi_unwrapped = np.unwrap(np.asarray(dpsi_win, dtype=np.float64))
-        dpsi_interp = np.interp(t_rel, t_centers, dpsi_unwrapped)
+    dxy_interp_canon, dpsi_interp = _interp_window_xy_yaw(
+        t_rel, n_win, dxy_win_canon, dpsi_win, win_dt=float(win_dt)
+    )
 
     idx_v = np.flatnonzero(np.asarray(w_m_vert, dtype=bool))
     if len(idx_v) == 0:
@@ -1724,7 +1763,8 @@ def refine_frame_coplanar_xy_shifts(
     frame_submap = np.cumsum(np.asarray(dt_v, dtype=np.float64) > 0.30)
     has_submap_breaks = bool(n_frames > 0 and len(frame_submap) > 0 and int(frame_submap[-1]) > 0)
     win_dt_safe = max(float(win_dt), 1e-6)
-    frame_win = np.clip(np.floor(t_rel / win_dt_safe).astype(np.int64), 0, n_win - 1)
+    t_rel_safe = np.where(np.isfinite(t_rel), t_rel, 0.0)
+    frame_win = np.clip(np.floor(t_rel_safe / win_dt_safe).astype(np.int64), 0, n_win - 1)
     hit_win = frame_win[v_sub]
     low_tilt_sub = np.abs(rz_sub) <= 0.35
 
@@ -1896,7 +1936,9 @@ def refine_frame_coplanar_xy_shifts(
             if m == 1:
                 frame_dxy_canon[s0, ax] = (w_seg[0] * obs_seg[0]) / max(w_seg[0] + w_zero, 1e-9)
                 continue
-            w_smooth = 0.35 / np.maximum(np.asarray(dt_seg[1:], dtype=np.float64), 1e-2)
+            dt_step_raw = np.asarray(dt_seg[1:], dtype=np.float64)
+            dt_step_safe = np.where(np.isfinite(dt_step_raw) & (dt_step_raw > 0.0), dt_step_raw, 0.067)
+            w_smooth = 0.35 / np.maximum(dt_step_safe, 1e-2)
             diag_l = np.zeros(m, dtype=np.float64)
             diag_l[:-1] += w_smooth
             diag_l[1:] += w_smooth
@@ -1908,6 +1950,554 @@ def refine_frame_coplanar_xy_shifts(
             frame_dxy_canon[s0:s1, ax] = solve_banded((1, 1), ab, rhs)
 
     return frame_dxy_canon
+
+
+def refine_submap_local_tangent_tilt_xy(
+    t_v: np.ndarray,
+    v_idx: np.ndarray,
+    xy_canon: np.ndarray,
+    rxy_canon: np.ndarray,
+    ray_z: np.ndarray,
+    w_m_tilt: np.ndarray,
+    s_xy: float,
+    pause_thresh: float | None = None,
+) -> tuple[np.ndarray, int]:
+    """Refines per-submap horizontal XY drift caused by upward-pitch wrist-arc flare.
+
+    Operates independently within each continuous (pause-delimited) submap in the
+    gravity-leveled canonical Manhattan basis. For each wall side ``(ax, sgn)``, a
+    lower-plumb reference point bank is built from un-flared vertical wall hits
+    (``r_z in [-0.35, +0.20]``). Each frame is then compared against the local-tangent
+    neighborhood (``|o - o_med| <= 0.16 * s_xy``) of that bank, gating out clutter,
+    fixtures, and architectural L-steps via local-tangent IQR (``<= 0.060 * s_xy``).
+    Upward-tilted frames (``median(r_z) > +0.20``) receive a residual toward the local
+    plumb wall while level frames (``median(r_z) in [-0.35, +0.20]``) serve as
+    zero-shift anchors, solved per segment and axis via a tridiagonal banded system.
+
+    Args:
+        t_v: 1D array of VIO frame timestamps in seconds (sorted non-decreasing).
+        v_idx: 1D integer array mapping each LiDAR point to a VIO frame index.
+        xy_canon: ``(M, 2)`` array of LiDAR hit XY coordinates in canonical frame.
+        rxy_canon: ``(M, 2)`` array of horizontal unit ray directions in canonical frame.
+        ray_z: 1D array of vertical ray pitch components ``r_z`` in canonical frame.
+        w_m_tilt: 1D boolean mask selecting valid vertical wall points.
+        s_xy: Characteristic room horizontal scale (meters, must be finite and ``> 0``).
+        pause_thresh: Optional pause gap threshold in seconds. When ``None`` or
+            non-positive/non-finite, defaults to ``max(5.0 * dt_med, 0.30)``.
+
+    Returns:
+        Tuple ``(dxy_tilt, n_tilt)`` where ``dxy_tilt`` is an ``(N_frames, 2)``
+        ``float64`` array of per-frame XY corrections in the canonical frame, and
+        ``n_tilt`` is the count of tilted frames that received active constraints in
+        solved segments.
+    """
+    from scipy.linalg import solve_banded
+
+    t_v_arr = np.asarray(t_v, dtype=np.float64)
+    if t_v_arr.ndim != 1:
+        return np.zeros((0, 2), dtype=np.float64), 0
+    n_frames = len(t_v_arr)
+    dxy_tilt = np.zeros((n_frames, 2), dtype=np.float64)
+
+    v_idx_arr = np.asarray(v_idx, dtype=np.int64)
+    xy_arr = np.asarray(xy_canon, dtype=np.float64)
+    rxy_arr = np.asarray(rxy_canon, dtype=np.float64)
+    rz_arr = np.asarray(ray_z, dtype=np.float64)
+    w_mask = np.asarray(w_m_tilt, dtype=bool)
+
+    if (
+        n_frames < 2
+        or not np.isfinite(s_xy)
+        or s_xy <= 0.0
+        or v_idx_arr.ndim != 1
+        or rz_arr.ndim != 1
+        or w_mask.ndim != 1
+        or xy_arr.ndim != 2
+        or xy_arr.shape[1] != 2
+        or rxy_arr.ndim != 2
+        or rxy_arr.shape[1] != 2
+    ):
+        return dxy_tilt, 0
+
+    n_pts = len(v_idx_arr)
+    if (
+        n_pts == 0
+        or len(xy_arr) != n_pts
+        or len(rxy_arr) != n_pts
+        or len(rz_arr) != n_pts
+        or len(w_mask) != n_pts
+    ):
+        return dxy_tilt, 0
+
+    fin_tv = np.isfinite(t_v_arr)
+    if int(np.count_nonzero(fin_tv)) < 2:
+        return dxy_tilt, 0
+
+    dt_v = np.full(n_frames, np.nan, dtype=np.float64)
+    dt_v[0] = 0.0
+    pair_fin = fin_tv[1:] & fin_tv[:-1]
+    dt_v[1:][pair_fin] = t_v_arr[1:][pair_fin] - t_v_arr[:-1][pair_fin]
+    pos_dt = dt_v[np.isfinite(dt_v) & (dt_v > 0.0)]
+    dt_med = float(np.median(pos_dt)) if len(pos_dt) else 0.067
+    p_thr = (
+        float(pause_thresh)
+        if (pause_thresh is not None and np.isfinite(pause_thresh) and pause_thresh > 0.0)
+        else max(5.0 * dt_med, 0.30)
+    )
+    is_break = (~fin_tv) | (~np.isfinite(dt_v)) | (np.where(np.isfinite(dt_v), dt_v, 0.0) > p_thr)
+    is_break[0] = False
+    sm = np.cumsum(is_break)
+    n_sub = int(sm[-1]) + 1
+    s_xy_f = max(float(s_xy), 1e-6)
+
+    v_safe = np.clip(v_idx_arr, 0, n_frames - 1)
+    valid_pts = (
+        w_mask
+        & (v_idx_arr >= 0)
+        & (v_idx_arr < n_frames)
+        & fin_tv[v_safe]
+        & np.isfinite(rz_arr)
+        & np.all(np.isfinite(xy_arr), axis=1)
+        & np.all(np.isfinite(rxy_arr), axis=1)
+    )
+    if not np.any(valid_pts):
+        return dxy_tilt, 0
+
+    v_sub = v_idx_arr[valid_pts]
+    xy_sub = xy_arr[valid_pts]
+    rxy_sub = rxy_arr[valid_pts]
+    rz_sub = rz_arr[valid_pts]
+    sm_sub = sm[v_sub]
+
+    # Contiguous pitch bands (rz_hi == tilt_thr == +0.20, zero dead-band gap)
+    rz_lo = -0.35
+    rz_hi = 0.20
+    tilt_thr = 0.20
+
+    o_win = 0.16 * s_xy_f
+    frame_iqr_max = 0.045 * s_xy_f
+    loc_iqr_max = 0.060 * s_xy_f
+    max_obs_diff = 0.25 * s_xy_f
+    clip_shift = 0.18 * s_xy_f
+
+    low_band = (rz_sub >= rz_lo) & (rz_sub <= rz_hi)
+    low_bank: dict[tuple[int, int, float], tuple[np.ndarray, np.ndarray]] = {}
+    for s in range(n_sub):
+        in_s_low = low_band & (sm_sub == s)
+        if int(np.count_nonzero(in_s_low)) < 40:
+            continue
+        for ax in (0, 1):
+            oa = 1 - ax
+            for sgn in (1.0, -1.0):
+                m_bank = in_s_low & ((sgn * rxy_sub[:, ax]) > 0.78)
+                if int(np.count_nonzero(m_bank)) < 40:
+                    continue
+                low_bank[(s, ax, sgn)] = (sgn * xy_sub[m_bank, ax], xy_sub[m_bank, oa])
+
+    if not low_bank:
+        return dxy_tilt, 0
+
+    obs_val = np.zeros((n_frames, 2), dtype=np.float64)
+    w_obs = np.zeros((n_frames, 2), dtype=np.float64)
+    is_tilt = np.zeros((n_frames, 2), dtype=bool)
+    best_n = np.zeros((n_frames, 2), dtype=np.int64)
+
+    f_order = np.argsort(v_sub, kind="mergesort")
+    v_sorted = v_sub[f_order]
+    xy_sorted = xy_sub[f_order]
+    rxy_sorted = rxy_sub[f_order]
+    rz_sorted = rz_sub[f_order]
+    u_frames, f_starts, f_counts = np.unique(v_sorted, return_index=True, return_counts=True)
+
+    for f_id, start_i, cnt_i in zip(u_frames, f_starts, f_counts):
+        if int(cnt_i) < 12:
+            continue
+        sl = slice(int(start_i), int(start_i + cnt_i))
+        xy_f = xy_sorted[sl]
+        rxy_f = rxy_sorted[sl]
+        rz_f = rz_sorted[sl]
+        f_int = int(f_id)
+        s_idx = int(sm[f_int])
+
+        for ax in (0, 1):
+            oa = 1 - ax
+            for sgn in (1.0, -1.0):
+                bank = low_bank.get((s_idx, ax, sgn))
+                if bank is None:
+                    continue
+                m_side = (sgn * rxy_f[:, ax]) > 0.78
+                n_side = int(np.count_nonzero(m_side))
+                if n_side < 12 or n_side <= int(best_n[f_int, ax]):
+                    continue
+                u_f = sgn * xy_f[m_side, ax]
+                frame_iqr = float(np.percentile(u_f, 75.0) - np.percentile(u_f, 25.0))
+                if frame_iqr > frame_iqr_max:
+                    continue
+                u_med = float(np.median(u_f))
+                o_med = float(np.median(xy_f[m_side, oa]))
+
+                u_b, o_b = bank
+                mloc = np.abs(o_b - o_med) <= o_win
+                if int(np.count_nonzero(mloc)) < 30:
+                    continue
+                u_loc = u_b[mloc]
+                loc_iqr = float(np.percentile(u_loc, 75.0) - np.percentile(u_loc, 25.0))
+                if loc_iqr > loc_iqr_max:
+                    continue
+                u_ref = float(np.median(u_loc))
+                if abs(u_med - u_ref) > max_obs_diff:
+                    continue
+
+                best_n[f_int, ax] = n_side
+                rz_med = float(np.median(rz_f[m_side]))
+                if rz_med > tilt_thr:
+                    obs_val[f_int, ax] = float(np.clip(sgn * (u_ref - u_med), -clip_shift, clip_shift))
+                    w_obs[f_int, ax] = 3.0
+                    is_tilt[f_int, ax] = True
+                elif rz_med >= rz_lo:
+                    obs_val[f_int, ax] = 0.0
+                    w_obs[f_int, ax] = 4.0
+                    is_tilt[f_int, ax] = False
+
+    split_idx = np.where(is_break)[0]
+    seg_bounds = [0] + [int(i) for i in split_idx if 0 < int(i) < n_frames] + [n_frames]
+    w_zero = 0.05
+    applied_tilt = np.zeros(n_frames, dtype=bool)
+
+    for s0, s1 in zip(seg_bounds[:-1], seg_bounds[1:]):
+        m = s1 - s0
+        if m <= 1 or not np.all(fin_tv[s0:s1]):
+            continue
+        dt_seg = dt_v[s0:s1]
+        dt_step = np.where(np.isfinite(dt_seg[1:]) & (dt_seg[1:] > 0.0), dt_seg[1:], dt_med)
+        ws_ = 0.15 / np.maximum(dt_step, 1e-2)
+        diag_l = np.zeros(m, dtype=np.float64)
+        diag_l[:-1] += ws_
+        diag_l[1:] += ws_
+        for ax in (0, 1):
+            if not np.any(is_tilt[s0:s1, ax]):
+                continue
+            w_seg = w_obs[s0:s1, ax]
+            obs_seg = obs_val[s0:s1, ax]
+            ab = np.zeros((3, m), dtype=np.float64)
+            ab[0, 1:] = -ws_
+            ab[1, :] = w_seg + w_zero + diag_l
+            ab[2, :-1] = -ws_
+            dxy_tilt[s0:s1, ax] = solve_banded((1, 1), ab, w_seg * obs_seg)
+            applied_tilt[s0:s1] |= is_tilt[s0:s1, ax]
+
+    n_tilt = int(np.count_nonzero(applied_tilt))
+    return dxy_tilt, n_tilt
+
+
+def solve_pause_delimited_submap_coplanar_xy(
+    submap_id: np.ndarray,
+    v_idx: np.ndarray,
+    xy_canon: np.ndarray,
+    rxy_canon: np.ndarray,
+    ray_z: np.ndarray,
+    z_lvl: np.ndarray,
+    pv_canon: np.ndarray,
+    s_xy: float,
+    s_z: float,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Aligns pause-delimited submaps in canonical XY via significance-gated Huber coplanar PGO.
+
+    Extracts mid-height vertical wall slabs per pause-delimited submap, forms
+    overlapping coplanar pairs (excluding large doorway/L-recess steps) plus
+    adjacent continuous-wall anchors, and solves for per-submap 2D translations
+    with gauge pinning on submap 0 only when a statistically significant split
+    is detected.
+
+    Args:
+        submap_id: 1D array of integer submap labels for each VIO frame, shape `(N,)`.
+        v_idx: 1D array of VIO frame indices per LiDAR point, shape `(M,)`.
+        xy_canon: 2D canonical XY point coordinates in meters, shape `(M, 2)`.
+        rxy_canon: 2D canonical XY unit/horizontal ray directions, shape `(M, 2)`.
+        ray_z: 1D vertical ray direction component per point, shape `(M,)`.
+        z_lvl: 1D gravity-leveled point height in meters, shape `(M,)`.
+        pv_canon: 2D canonical XY VIO frame positions in meters, shape `(N, 2)`.
+        s_xy: Adaptive horizontal room scale in meters (`> 0`).
+        s_z: Adaptive vertical room scale in meters (`> 0`).
+
+    Returns:
+        Tuple `(dxy_frame, diag)` where `dxy_frame` has shape `(N, 2)` in meters
+        and `diag` summarizes submap count, pair count, split gate, max shift,
+        and solver runtime.
+    """
+    diag: dict[str, Any] = {
+        "applied": False,
+        "n_submaps": 0,
+        "n_pairs": 0,
+        "has_sig_split": False,
+        "max_shift_m": 0.0,
+        "solve_ms": 0.0,
+    }
+
+    def _coerce_int_1d(val: np.ndarray) -> np.ndarray | None:
+        arr = np.asarray(val)
+        if arr.ndim != 1:
+            return None
+        if arr.dtype.kind in ("i", "u"):
+            return arr.astype(np.int64)
+        if arr.dtype.kind == "f":
+            if not np.all(np.isfinite(arr)) or not np.array_equal(arr, np.trunc(arr)):
+                return None
+            return arr.astype(np.int64)
+        return None
+
+    sm_raw = np.asarray(submap_id)
+    if sm_raw.ndim != 1:
+        return np.zeros((0, 2), dtype=np.float64), diag
+    n_frames = len(sm_raw)
+    dxy_frame = np.zeros((n_frames, 2), dtype=np.float64)
+    if n_frames < 2:
+        return dxy_frame, diag
+
+    sm_arr = _coerce_int_1d(sm_raw)
+    if sm_arr is None:
+        return dxy_frame, diag
+
+    u_sm, sm_inv = np.unique(sm_arr, return_inverse=True)
+    n_sub = int(len(u_sm))
+    diag["n_submaps"] = n_sub
+    if n_sub < 2:
+        return dxy_frame, diag
+
+    s_xy_val = float(s_xy)
+    s_z_val = float(s_z)
+    if not (np.isfinite(s_xy_val) and s_xy_val > 0.0 and np.isfinite(s_z_val) and s_z_val > 0.0):
+        return dxy_frame, diag
+
+    v_idx_arr = _coerce_int_1d(v_idx)
+    if v_idx_arr is None:
+        return dxy_frame, diag
+
+    pv_arr = np.asarray(pv_canon, dtype=np.float64)
+    xy_arr = np.asarray(xy_canon, dtype=np.float64)
+    rxy_arr = np.asarray(rxy_canon, dtype=np.float64)
+    rz_arr = np.asarray(ray_z, dtype=np.float64)
+    zl_arr = np.asarray(z_lvl, dtype=np.float64)
+
+    if (
+        pv_arr.shape != (n_frames, 2)
+        or rz_arr.ndim != 1
+        or zl_arr.ndim != 1
+        or xy_arr.ndim != 2
+        or xy_arr.shape[1] != 2
+        or rxy_arr.ndim != 2
+        or rxy_arr.shape[1] != 2
+    ):
+        return dxy_frame, diag
+
+    n_pts = len(v_idx_arr)
+    if (
+        n_pts == 0
+        or len(xy_arr) != n_pts
+        or len(rxy_arr) != n_pts
+        or len(rz_arr) != n_pts
+        or len(zl_arr) != n_pts
+    ):
+        return dxy_frame, diag
+
+    s_xy_f = max(s_xy_val, 1e-6)
+    s_z_f = max(s_z_val, 1e-6)
+
+    valid_pts = (
+        (v_idx_arr >= 0)
+        & (v_idx_arr < n_frames)
+        & np.all(np.isfinite(xy_arr), axis=1)
+        & np.all(np.isfinite(rxy_arr), axis=1)
+        & np.isfinite(rz_arr)
+        & np.isfinite(zl_arr)
+    )
+    wm_b = (
+        valid_pts
+        & (zl_arr >= 0.25 * s_z_f)
+        & (zl_arr <= 0.86 * s_z_f)
+        & (rz_arr >= -0.35)
+        & (rz_arr <= 0.45)
+    )
+    if not np.any(wm_b):
+        return dxy_frame, diag
+
+    v_sub = v_idx_arr[wm_b]
+    xy_b = xy_arr[wm_b]
+    rxy_b = rxy_arr[wm_b]
+    sm_pts = sm_inv[v_sub]
+
+    sm_walls: dict[tuple[int, int, float], dict[str, Any]] = {}
+    for s in range(n_sub):
+        in_s = sm_pts == s
+        if int(np.count_nonzero(in_s)) < 250:
+            continue
+        for ax in (0, 1):
+            oa = 1 - ax
+            for sgn in (1.0, -1.0):
+                m = in_s & ((sgn * rxy_b[:, ax]) > 0.75)
+                if int(np.count_nonzero(m)) < 250:
+                    continue
+                u = sgn * xy_b[m, ax]
+                o = xy_b[m, oa]
+                o_lo = float(np.percentile(o, 5.0))
+                o_hi = float(np.percentile(o, 95.0))
+                if (o_hi - o_lo) < 0.25 * s_xy_f:
+                    continue
+                iqr = float(np.percentile(u, 75.0) - np.percentile(u, 25.0))
+                sm_walls[(s, ax, sgn)] = {
+                    "u_med": float(np.median(u)),
+                    "iqr": iqr,
+                    "o_lo": o_lo,
+                    "o_hi": o_hi,
+                    "u": u,
+                    "o": o,
+                }
+
+    pairs: list[tuple[int, int, int, float, float, float]] = []
+    has_sig_split = False
+    for s1 in range(n_sub):
+        for s2 in range(s1 + 1, n_sub):
+            for ax in (0, 1):
+                for sgn in (1.0, -1.0):
+                    w1 = sm_walls.get((s1, ax, sgn))
+                    w2 = sm_walls.get((s2, ax, sgn))
+                    if w1 is None or w2 is None:
+                        continue
+                    max_iqr = max(w1["iqr"], w2["iqr"])
+                    if max_iqr > 0.12 * s_xy_f:
+                        continue
+                    ov_lo = max(w1["o_lo"], w2["o_lo"])
+                    ov_hi = min(w1["o_hi"], w2["o_hi"])
+                    ov = ov_hi - ov_lo
+                    is_overlap = ov >= 0.02 * s_xy_f
+                    is_adj_cont = (s2 == s1 + 1) and (ov >= -0.06 * s_xy_f)
+                    if not (is_overlap or is_adj_cont):
+                        continue
+                    if is_overlap:
+                        m1 = (w1["o"] >= ov_lo) & (w1["o"] <= ov_hi)
+                        m2 = (w2["o"] >= ov_lo) & (w2["o"] <= ov_hi)
+                        if int(np.count_nonzero(m1)) < 30 or int(np.count_nonzero(m2)) < 30:
+                            continue
+                        du = float(np.median(w2["u"][m2]) - np.median(w1["u"][m1]))
+                        if abs(du) > 0.12 * s_xy_f:
+                            continue
+                        if abs(du) > max(1.5 * max_iqr, 0.05 * s_xy_f):
+                            has_sig_split = True
+                    else:
+                        du = float(w2["u_med"] - w1["u_med"])
+                        if abs(du) > 0.03 * s_xy_f:
+                            continue
+                    sig = max(0.015 * s_xy_f, 0.5 * (w1["iqr"] + w2["iqr"]))
+                    pairs.append((s1, s2, ax, sgn, du, sig))
+
+    diag["n_pairs"] = len(pairs)
+    diag["has_sig_split"] = bool(has_sig_split)
+    if not (pairs and has_sig_split):
+        return dxy_frame, diag
+
+    t0 = time.perf_counter()
+    loop_closed = False
+    sig_loop = 0.08 * s_xy_f
+    if np.all(np.isfinite(pv_arr[[0, -1]])):
+        loop_d = float(np.linalg.norm(pv_arr[-1] - pv_arr[0]))
+        if loop_d < 0.30 * s_xy_f:
+            loop_closed = True
+            sig_loop = max(0.08 * s_xy_f, loop_d)
+
+    s_first = int(sm_inv[0])
+    s_last = int(sm_inv[-1])
+    sig_pin = 1e-4 * s_xy_f
+    sig_adj = 0.10 * s_xy_f
+
+    def _res_xy(x: np.ndarray) -> np.ndarray:
+        d = x.reshape(n_sub, 2)
+        r: list[float] = [
+            float(d[s_first, 0] / sig_pin),
+            float(d[s_first, 1] / sig_pin),
+        ]
+        if loop_closed and s_last != s_first:
+            r.append(float((d[s_last, 0] - d[s_first, 0]) / sig_loop))
+            r.append(float((d[s_last, 1] - d[s_first, 1]) / sig_loop))
+        for s in range(n_sub - 1):
+            r.append(float((d[s + 1, 0] - d[s, 0]) / sig_adj))
+            r.append(float((d[s + 1, 1] - d[s, 1]) / sig_adj))
+        for s1, s2, ax, sgn, du, sig in pairs:
+            r.append(float((du + sgn * (d[s2, ax] - d[s1, ax])) / sig))
+        return np.asarray(r, dtype=np.float64)
+
+    sol = least_squares(
+        _res_xy,
+        np.zeros(2 * n_sub, dtype=np.float64),
+        loss="huber",
+        f_scale=2.0,
+    )
+    diag["solve_ms"] = float((time.perf_counter() - t0) * 1000.0)
+
+    if not np.all(np.isfinite(sol.x)):
+        return dxy_frame, diag
+
+    dxy_sm = sol.x.reshape(n_sub, 2)
+    dxy_frame = dxy_sm[sm_inv]
+    diag["max_shift_m"] = float(np.max(np.linalg.norm(dxy_sm, axis=1)))
+    diag["applied"] = True
+    return dxy_frame, diag
+
+
+def _match_lidar_to_vio_nearest_within_gap(
+    t_v: np.ndarray,
+    lidar_ts: np.ndarray,
+    max_dt_s: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Associates each LiDAR timestamp to its nearest VIO timestamp within a pause-gap bound.
+
+    Assumes finite entries in `t_v` are sorted in non-decreasing order and both
+    `t_v` and `lidar_ts` are expressed in seconds.
+
+    Args:
+        t_v: 1D array of VIO frame timestamps in seconds (sorted non-decreasing).
+        lidar_ts: 1D array of LiDAR packet timestamps in seconds.
+        max_dt_s: Maximum allowed absolute timestamp discrepancy in seconds.
+            If `None` (default), uses `max(2.0 * median_positive_dt, 0.12)`
+            computed from `t_v` (falling back to `0.067 s` when no positive
+            `dt` exists). `max_dt_s == 0.0` matches exact timestamps only;
+            `max_dt_s < 0.0` or non-finite values reject all matches.
+
+    Returns:
+        Tuple `(f_indices, v_indices)` of 1D `int64` index arrays into
+        `lidar_ts` and `t_v` respectively, containing only finite pairs within
+        `max_dt_s` and inside the finite span `[t_v_fin[0], t_v_fin[-1]]`.
+    """
+    empty = np.empty(0, dtype=np.int64)
+    if len(t_v) == 0 or len(lidar_ts) == 0:
+        return empty, empty.copy()
+
+    if max_dt_s is not None:
+        max_dt_val = float(max_dt_s)
+        if not np.isfinite(max_dt_val) or max_dt_val < 0.0:
+            return empty, empty.copy()
+
+    v_fin = np.flatnonzero(np.isfinite(t_v))
+    if len(v_fin) == 0:
+        return empty, empty.copy()
+    t_v_fin = t_v[v_fin]
+
+    dt_v = np.diff(t_v_fin)
+    pos_dt = dt_v[dt_v > 0.0]
+    dt_med = float(np.median(pos_dt)) if len(pos_dt) else 0.067
+    max_dt = float(max_dt_s) if max_dt_s is not None else max(2.0 * dt_med, 0.12)
+
+    in_time = np.isfinite(lidar_ts) & (lidar_ts >= t_v_fin[0]) & (lidar_ts <= t_v_fin[-1])
+    f_cand = np.where(in_time)[0]
+    if len(f_cand) == 0:
+        return empty, empty.copy()
+
+    t_cand = lidar_ts[f_cand]
+    idx_r = np.searchsorted(t_v_fin, t_cand)
+    idx_hi = np.minimum(idx_r, len(t_v_fin) - 1)
+    idx_lo = np.maximum(idx_r - 1, 0)
+    v_cand = np.where(np.abs(t_cand - t_v_fin[idx_lo]) < np.abs(t_cand - t_v_fin[idx_hi]), idx_lo, idx_hi)
+    within = np.abs(t_cand - t_v_fin[v_cand]) <= max_dt
+    return f_cand[within].astype(np.int64), v_fin[v_cand[within]].astype(np.int64)
 
 
 def compute_subwindow_dxy_from_raw(
@@ -1932,15 +2522,20 @@ def compute_subwindow_dxy_from_raw(
     from app.services.plane_segmentation import align_rotation
 
     vio_df.attrs.pop("_last_pgo_frame_dxy_m", None)
+    vio_df.attrs.pop("_last_pgo_step5_diag", None)
 
     t_v = (
         vio_df["device_timestamp_ns"].to_numpy(dtype=np.float64) * 1e-9
         if "device_timestamp_ns" in vio_df.columns
         else vio_df["timestamp"].to_numpy(dtype=np.float64) * 1e-9
     )
+    if len(t_v) < 10 or lidar_df is None or len(lidar_df) == 0:
+        return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
+    if not (np.isfinite(t_v[0]) and np.isfinite(t_v[-1])):
+        return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
     t_rel = t_v - t_v[0]
-    T = float(t_rel[-1]) if len(t_rel) else 0.0
-    if len(t_v) < 10 or T <= 1.0 or lidar_df is None or len(lidar_df) == 0:
+    T = float(t_rel[-1])
+    if not np.isfinite(T) or T <= 1.0:
         return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
 
     p_v = vio_df[["x", "y", "z"]].to_numpy(dtype=np.float64) * s_scale
@@ -1979,38 +2574,58 @@ def compute_subwindow_dxy_from_raw(
     rays_cam_p = (R_cl @ rays_pinhole.T).T
     rays_cam_u = (R_cl @ rays_unit.T).T
 
-    in_time = (lidar_ts >= t_v[0]) & (lidar_ts <= t_v[-1])
-    f_indices = np.where(in_time)[0]
-    if len(f_indices) == 0:
-        return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
-    v_indices = np.minimum(np.searchsorted(t_v, lidar_ts[f_indices]), len(t_v) - 1)
     R_wc_eff = np.einsum("fij,jk->fik", R_wc_all, session_R_dc)
     R_grav_cam = np.einsum("ij,fjk->fik", r_align, R_wc_eff)
 
-    pts_list, ray_list, vidx_list, norm_list, norm_weight_list = [], [], [], [], []
-    for fi, idx in zip(f_indices, v_indices):
-        d = d_arr[fi]
-        s = s_arr[fi]
-        valid = (s == 5) & (d > 0.03 * s_unit) & (d < 6.0 * s_unit)
-        nv = int(np.count_nonzero(valid))
-        if nv == 0:
-            continue
-        R_gc = R_grav_cam[idx]
-        pts_c = rays_cam_p[valid] * d[valid, None] + t_cl
-        pts_grav = (R_gc @ pts_c.T).T + p_v_g[idx]
-        ray_grav = (R_gc @ rays_cam_u[valid].T).T
-        pts_list.append(pts_grav)
-        ray_list.append(ray_grav)
-        vidx_list.append(np.full(nv, idx, dtype=np.int32))
-        if nv >= 24:
-            c_p = pts_grav - np.mean(pts_grav, axis=0)
-            _, s_val, vh = np.linalg.svd(c_p, full_matrices=False)
-            n_f = vh[2]
-            if np.dot(n_f, ray_grav[0]) < 0.0:
-                n_f = -n_f
-            if abs(n_f[2]) < 0.18 and s_val[2] < 0.12 * s_val[1]:
-                norm_list.append(n_f[:2] / np.linalg.norm(n_f[:2]))
-                norm_weight_list.append(float(nv) / max(float(s_val[2] / max(s_val[1], 1e-6)), 0.01))
+    in_time = np.isfinite(lidar_ts) & (lidar_ts >= t_v[0]) & (lidar_ts <= t_v[-1])
+    f_indices = np.where(in_time)[0]
+    if len(f_indices) == 0:
+        return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
+    v_fin = np.flatnonzero(np.isfinite(t_v))
+    if len(v_fin) < 2:
+        return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
+    t_v_fin = t_v[v_fin]
+    v_indices = v_fin[np.minimum(np.searchsorted(t_v_fin, lidar_ts[f_indices]), len(t_v_fin) - 1)]
+
+    def _project_lidar_pairs(
+        f_arr: np.ndarray,
+        v_arr: np.ndarray,
+        *,
+        collect_norms: bool = False,
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[float]]:
+        pts_out: list[np.ndarray] = []
+        ray_out: list[np.ndarray] = []
+        vidx_out: list[np.ndarray] = []
+        norm_out: list[np.ndarray] = []
+        norm_w_out: list[float] = []
+        for fi, idx in zip(f_arr, v_arr):
+            d = d_arr[fi]
+            s = s_arr[fi]
+            valid = (s == 5) & (d > 0.03 * s_unit) & (d < 6.0 * s_unit)
+            nv = int(np.count_nonzero(valid))
+            if nv == 0:
+                continue
+            R_gc = R_grav_cam[idx]
+            pts_c = rays_cam_p[valid] * d[valid, None] + t_cl
+            pts_grav = (R_gc @ pts_c.T).T + p_v_g[idx]
+            ray_grav = (R_gc @ rays_cam_u[valid].T).T
+            pts_out.append(pts_grav)
+            ray_out.append(ray_grav)
+            vidx_out.append(np.full(nv, idx, dtype=np.int32))
+            if collect_norms and nv >= 24:
+                c_p = pts_grav - np.mean(pts_grav, axis=0)
+                _, s_val, vh = np.linalg.svd(c_p, full_matrices=False)
+                n_f = vh[2]
+                if np.dot(n_f, ray_grav[0]) < 0.0:
+                    n_f = -n_f
+                if abs(n_f[2]) < 0.18 and s_val[2] < 0.12 * s_val[1]:
+                    norm_out.append(n_f[:2] / np.linalg.norm(n_f[:2]))
+                    norm_w_out.append(float(nv) / max(float(s_val[2] / max(s_val[1], 1e-6)), 0.01))
+        return pts_out, ray_out, vidx_out, norm_out, norm_w_out
+
+    pts_list, ray_list, vidx_list, norm_list, norm_weight_list = _project_lidar_pairs(
+        f_indices, v_indices, collect_norms=True
+    )
 
     if not pts_list or not norm_list:
         return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
@@ -2022,13 +2637,24 @@ def compute_subwindow_dxy_from_raw(
     s_z = _resolve_vertical_scale(wb_g[:, 2], ray_g[:, 2], rel_z=rel_z, v_idx=v_idx, n_frames=len(t_v), s_fallback=1.60 * s_unit)
     down_m = (ray_g[:, 2] <= -0.75) & (rel_z <= -0.20 * s_z)
     z_fl = float(np.percentile(wb_g[down_m, 2], 5.0)) if np.any(down_m) else float(np.percentile(wb_g[:, 2], 2.0))
+
+    def _compute_wall_masks(
+        z_lvl_in: np.ndarray,
+        ray_g_in: np.ndarray,
+        pts_pf: list[np.ndarray],
+        ray_pf: list[np.ndarray],
+        s_z_in: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        s_z_p = s_z if s_z_in is None else float(s_z_in)
+        low_m = (z_lvl_in >= 0.35 * s_z_p) & (z_lvl_in <= 0.86 * s_z_p) & (np.abs(ray_g_in[:, 2]) <= 0.45)
+        if np.count_nonzero(low_m) < 60:
+            low_m = (z_lvl_in >= 0.16 * s_z_p) & (z_lvl_in <= 0.86 * s_z_p) & (np.abs(ray_g_in[:, 2]) <= 0.45)
+        vw_m = extract_vertical_wall_frame_mask(pts_pf, ray_pf, s_unit)
+        high_m = vw_m & (z_lvl_in >= 0.12 * s_z_p) & (z_lvl_in <= 0.94 * s_z_p) & (np.abs(ray_g_in[:, 2]) <= 0.82)
+        return low_m, (low_m | high_m)
+
     z_lvl = wb_g[:, 2] - z_fl
-    w_m_low = (z_lvl >= 0.35 * s_z) & (z_lvl <= 0.86 * s_z) & (np.abs(ray_g[:, 2]) <= 0.45)
-    if np.count_nonzero(w_m_low) < 60:
-        w_m_low = (z_lvl >= 0.16 * s_z) & (z_lvl <= 0.86 * s_z) & (np.abs(ray_g[:, 2]) <= 0.45)
-    vert_wall_mask = extract_vertical_wall_frame_mask(pts_list, ray_list, s_unit)
-    w_m_high = vert_wall_mask & (z_lvl >= 0.12 * s_z) & (z_lvl <= 0.94 * s_z) & (np.abs(ray_g[:, 2]) <= 0.82)
-    w_m_vert = w_m_low | w_m_high
+    w_m_low, w_m_vert = _compute_wall_masks(z_lvl, ray_g, pts_list, ray_list)
     if np.count_nonzero(w_m_vert) < 60:
         return np.zeros((1, 2), dtype=np.float64), np.eye(2, dtype=np.float64)
 
@@ -2039,7 +2665,7 @@ def compute_subwindow_dxy_from_raw(
     bc = 0.5 * (edges[:-1] + edges[1:])
     pk = float(bc[int(np.argmax(gaussian_filter1d(counts.astype(float), sigma=15.0, mode="wrap")))])
 
-    init_m = (t_rel[v_idx] <= 18.0) & (np.abs(ray_g[:, 2]) <= 0.45)
+    init_m = np.isfinite(t_rel[v_idx]) & (t_rel[v_idx] <= 18.0) & (np.abs(ray_g[:, 2]) <= 0.45)
     f_init = np.mean(ray_g[init_m, :2], axis=0) if np.any(init_m) else np.mean(ray_g[:, :2], axis=0)
     if np.linalg.norm(f_init) < 1e-6:
         f_init = np.array([0.0, 1.0], dtype=np.float64)
@@ -2064,418 +2690,635 @@ def compute_subwindow_dxy_from_raw(
     rxy_m = ray_g[:, :2] @ R_canon.T
     pv_m = p_v_g[:, :2] @ R_canon.T
     dt_v = np.diff(t_v, prepend=t_v[0])
+    dt_diff = np.diff(t_v)
+    pos_dt = dt_diff[np.isfinite(dt_diff) & (dt_diff > 0.0)]
+    dt_med = float(np.median(pos_dt)) if len(pos_dt) else 0.0
+    pause_thresh = max(5.0 * dt_med, 0.30)
+    submap_id = np.concatenate([[0], np.cumsum((dt_diff > pause_thresh).astype(np.int64))])
     s_xy = min(0.75 * float(s_z), 0.95 * float(s_unit))
 
     win_dt = max(6.0, float(T) / 120.0) if T > 0.0 else 6.0
     n_win = min(120, max(1, int(np.ceil(T / win_dt))))
-    pv_win = np.zeros((n_win, 2), dtype=np.float64)
     pz_win = np.zeros(n_win, dtype=np.float64)
-    submap_id = np.cumsum(dt_v > 0.30)
     win_submap = np.zeros(n_win, dtype=int)
     for w in range(n_win):
         t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
         vm = (t_rel >= t0) & (t_rel < t1)
         if np.any(vm):
-            pv_win[w] = np.median(pv_m[vm], axis=0)
             pz_win[w] = float(np.median(p_v_g[vm, 2]))
             win_submap[w] = int(np.median(submap_id[vm]))
         elif w > 0:
-            pv_win[w] = pv_win[w - 1]
             pz_win[w] = pz_win[w - 1]
             win_submap[w] = win_submap[w - 1]
 
     sigma_drift_val = 0.035 * s_unit
     sigma_wall = 0.026 * s_xy
-    axis_obs_windows = [0, 0]
-    wall_obs_4dof: list[dict] = []
-    plane_clusters: list[dict] = []
-    em_merged_planes_total = 0
     has_submap_breaks = bool(n_win > 0 and win_submap[-1] > 0)
 
-    for ax in (0, 1):
-        oa = 1 - ax
-        for sign in (+1.0, -1.0):
-            alpha_nom = (0.0 if sign > 0 else float(np.pi)) if ax == 0 else (0.5 * float(np.pi) if sign > 0 else -0.5 * float(np.pi))
-            t_sign = float(sign) if ax == 0 else -float(sign)
-            w_obs = {}
-            w_meta = {}
-            for w in range(n_win):
-                t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
-                in_win_dir = (t_rel[v_idx] >= t0) & (t_rel[v_idx] < t1) & ((sign * rxy_m[:, ax]) > 0.75)
-                pm_low_w = w_m_low & in_win_dir
-                n_low_w = int(np.count_nonzero(pm_low_w))
-                if n_low_w >= 60:
-                    pm = pm_low_w
-                    pm_anchor = pm_low_w
-                    is_low_pm = np.ones(n_low_w, dtype=bool)
-                else:
-                    pm_vert_w = w_m_vert & in_win_dir
-                    if int(np.count_nonzero(pm_vert_w)) < 60:
-                        continue
-                    pm = pm_vert_w
-                    pm_anchor = pm_low_w if n_low_w >= 25 else pm_vert_w
-                    is_low_pm = np.abs(ray_g[pm, 2]) <= 0.45
-
-                u_pts = sign * xy_m[pm, ax]
-                o_pts = xy_m[pm, oa]
-                o0 = float(np.percentile(o_pts, 15.0))
-                o1 = float(np.percentile(o_pts, 85.0))
-                t_pts = t_sign * o_pts
-                t_lo = float(np.percentile(t_pts, 15.0))
-                t_hi = float(np.percentile(t_pts, 85.0))
-                span_t = (min(t_lo, t_hi), max(t_lo, t_hi))
-                w_obs[w] = (u_pts, o_pts, o0, o1, is_low_pm)
-
-                v_pm = v_idx[pm]
-                v_pm_anc = v_idx[pm_anchor]
-                u_pts_anc = sign * xy_m[pm_anchor, ax]
-                o_pts_anc = xy_m[pm_anchor, oa]
-                sub_idx = np.linspace(0, len(u_pts_anc) - 1, min(len(u_pts_anc), 128), dtype=np.int64)
-                orig_sub = pv_m[v_pm_anc][sub_idx]
-                hits_sub = xy_m[pm_anchor][sub_idx]
-                frame_angles = []
-                for f_id in np.unique(v_pm):
-                    fm = v_pm == f_id
-                    if int(np.count_nonzero(fm)) < 12:
-                        continue
-                    tf = t_pts[fm]
-                    uf = u_pts[fm]
-                    if float(np.ptp(tf)) <= 0.15 * s_xy:
-                        continue
-                    tc = tf - float(np.mean(tf))
-                    uc = uf - float(np.mean(uf))
-                    var_t = float(np.dot(tc, tc))
-                    if var_t <= 1e-9:
-                        continue
-                    slope_f = float(np.dot(tc, uc) / var_t)
-                    res_f = uc - slope_f * tc
-                    mad_f = 1.4826 * float(np.median(np.abs(res_f - np.median(res_f))))
-                    if mad_f <= 0.008 * s_xy:
-                        frame_angles.append(-float(np.arctan(slope_f)))
-                delta_alpha_w = 0.0
-                if len(frame_angles) >= 5:
-                    med_ang = float(np.median(frame_angles))
-                    if abs(med_ang) >= 0.015:
-                        delta_alpha_w = med_ang
-
-                alpha_obs = float(_wrap_angle(alpha_nom + delta_alpha_w))
-                n_obs = np.array([np.cos(alpha_obs), np.sin(alpha_obs)], dtype=np.float64)
-                p_med_xy = np.array(
-                    [float(np.median(xy_m[pm_anchor, 0])), float(np.median(xy_m[pm_anchor, 1]))],
-                    dtype=np.float64,
+    def _build_floor_obs_4dof(
+        rel_z_in: np.ndarray, ray_g_in: np.ndarray, v_idx_in: np.ndarray
+    ) -> list[dict]:
+        down_m_in = (ray_g_in[:, 2] <= -0.70) & (rel_z_in <= -0.15 * s_unit)
+        obs: list[dict] = []
+        for w in range(n_win):
+            t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
+            fm_w = down_m_in & (t_rel[v_idx_in] >= t0) & (t_rel[v_idx_in] < t1)
+            if int(np.count_nonzero(fm_w)) >= 15:
+                obs.append(
+                    {
+                        "pose_idx": int(w),
+                        "z_floor_cam": float(np.median(rel_z_in[fm_w])),
+                        "sigma_z": 0.015 * s_unit,
+                    }
                 )
-                d_obs = float(n_obs @ p_med_xy)
-                o_med_anc = float(np.median(o_pts_anc))
-                u_perp = u_pts_anc + float(np.tan(delta_alpha_w)) * t_sign * (o_pts_anc - o_med_anc)
-                iqr_perp = float(np.percentile(u_perp, 75.0) - np.percentile(u_perp, 25.0))
-                sig_mad = max(1.4826 * float(np.median(np.abs(u_perp - np.median(u_perp)))), 0.008 * s_xy)
-                w_meta[w] = {
-                    "d_obs": d_obs,
-                    "alpha_obs": alpha_obs,
-                    "n_obs": n_obs,
-                    "p_med_xy": p_med_xy,
-                    "proj_n": xy_m[pm] @ n_obs,
-                    "sigma_mad": sig_mad,
-                    "iqr_perp": iqr_perp,
-                    "o0": o0,
-                    "o1": o1,
-                    "span_t": span_t,
-                    "orig_sub": orig_sub,
-                    "hits_sub": hits_sub,
-                    "count": int(len(u_pts)),
-                }
+        return obs
 
-            axis_obs_windows[ax] += len(w_obs)
-            ws = sorted(w_obs.keys())
-            if not ws:
-                continue
+    rel_z_all = wb_g[:, 2] - p_v_g[v_idx, 2]
+    floor_obs_4dof = _build_floor_obs_4dof(rel_z_all, ray_g, v_idx)
 
-            raw_to_merged_pid: dict[str, str] = {f"p_{ax}_{int(sign)}_{w}": f"p_{ax}_{int(sign)}_{w}" for w in ws}
-            flat_ws = [w for w in ws if w_meta[w]["iqr_perp"] <= (sigma_wall if n_win > 4 else 0.055 * s_xy)]
-            if len(flat_ws) >= 2 and (n_win <= 4 or not has_submap_breaks):
-                cand_planes = []
-                for w in flat_ws:
+    def _solve_4dof_subwindow_pass(
+        pv_cur: np.ndarray,
+        xy_cur: np.ndarray,
+        rxy_cur: np.ndarray,
+        *,
+        v_idx_cur: np.ndarray | None = None,
+        w_m_vert_cur: np.ndarray | None = None,
+        w_m_low_cur: np.ndarray | None = None,
+        ray_g_cur: np.ndarray | None = None,
+        rel_z_cur: np.ndarray | None = None,
+        s_xy_cur: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, float]:
+        """Runs one 4-DoF subwindow PGO + Step 4 frame refinement pass in the canonical `R_canon` frame.
+
+        Kept nested inside `compute_subwindow_dxy_from_raw` so AST/source inspection tests
+        in `test_pose_graph_optimizer.py` and `test_no_vggt_neuro_symbolic_regression.py`
+        continue to observe direct calls to `collapse_double_wall_planes_em` and
+        `optimize_joint_4dof_planar_pgo`. Returns `(dxy_win, dpsi_win, frame_dxy, merged_count, solve_ms)`
+        expressed as incremental deltas relative to `(pv_cur, xy_cur, rxy_cur)`.
+        """
+        v_idx_p = v_idx if v_idx_cur is None else v_idx_cur
+        w_m_vert_p = w_m_vert if w_m_vert_cur is None else w_m_vert_cur
+        ray_g_p = ray_g if ray_g_cur is None else ray_g_cur
+        s_xy_p = s_xy if s_xy_cur is None else float(s_xy_cur)
+        sigma_wall_p = 0.026 * s_xy_p
+        if w_m_low_cur is not None:
+            w_m_low_p = w_m_low_cur
+        elif w_m_vert_cur is not None or ray_g_cur is not None:
+            w_m_low_p = w_m_vert_p & (np.abs(ray_g_p[:, 2]) <= 0.45)
+        else:
+            w_m_low_p = w_m_low
+        floor_obs_p = (
+            _build_floor_obs_4dof(rel_z_cur, ray_g_p, v_idx_p)
+            if rel_z_cur is not None
+            else floor_obs_4dof
+        )
+
+        pv_win = np.zeros((n_win, 2), dtype=np.float64)
+        for w in range(n_win):
+            t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
+            vm = (t_rel >= t0) & (t_rel < t1)
+            if np.any(vm):
+                pv_win[w] = np.median(pv_cur[vm], axis=0)
+            elif w > 0:
+                pv_win[w] = pv_win[w - 1]
+
+        axis_obs_windows = [0, 0]
+        wall_obs_4dof: list[dict] = []
+        plane_clusters: list[dict] = []
+        em_merged_planes_total = 0
+
+        for ax in (0, 1):
+            oa = 1 - ax
+            for sign in (+1.0, -1.0):
+                alpha_nom = (0.0 if sign > 0 else float(np.pi)) if ax == 0 else (0.5 * float(np.pi) if sign > 0 else -0.5 * float(np.pi))
+                t_sign = float(sign) if ax == 0 else -float(sign)
+                w_obs = {}
+                w_meta = {}
+                for w in range(n_win):
+                    t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
+                    in_win_dir = (t_rel[v_idx_p] >= t0) & (t_rel[v_idx_p] < t1) & ((sign * rxy_cur[:, ax]) > 0.75)
+                    pm_low_w = w_m_low_p & in_win_dir
+                    n_low_w = int(np.count_nonzero(pm_low_w))
+                    if n_low_w >= 60:
+                        pm = pm_low_w
+                        pm_anchor = pm_low_w
+                        is_low_pm = np.ones(n_low_w, dtype=bool)
+                    else:
+                        pm_vert_w = w_m_vert_p & in_win_dir
+                        if int(np.count_nonzero(pm_vert_w)) < 60:
+                            continue
+                        pm = pm_vert_w
+                        pm_anchor = pm_low_w if n_low_w >= 25 else pm_vert_w
+                        is_low_pm = np.abs(ray_g_p[pm, 2]) <= 0.45
+
+                    u_pts = sign * xy_cur[pm, ax]
+                    o_pts = xy_cur[pm, oa]
+                    o0 = float(np.percentile(o_pts, 15.0))
+                    o1 = float(np.percentile(o_pts, 85.0))
+                    t_pts = t_sign * o_pts
+                    t_lo = float(np.percentile(t_pts, 15.0))
+                    t_hi = float(np.percentile(t_pts, 85.0))
+                    span_t = (min(t_lo, t_hi), max(t_lo, t_hi))
+                    w_obs[w] = (u_pts, o_pts, o0, o1, is_low_pm)
+
+                    v_pm = v_idx_p[pm]
+                    v_pm_anc = v_idx_p[pm_anchor]
+                    u_pts_anc = sign * xy_cur[pm_anchor, ax]
+                    o_pts_anc = xy_cur[pm_anchor, oa]
+                    sub_idx = np.linspace(0, len(u_pts_anc) - 1, min(len(u_pts_anc), 128), dtype=np.int64)
+                    orig_sub = pv_cur[v_pm_anc][sub_idx]
+                    hits_sub = xy_cur[pm_anchor][sub_idx]
+                    frame_angles = []
+                    for f_id in np.unique(v_pm):
+                        fm = v_pm == f_id
+                        if int(np.count_nonzero(fm)) < 12:
+                            continue
+                        tf = t_pts[fm]
+                        uf = u_pts[fm]
+                        if float(np.ptp(tf)) <= 0.15 * s_xy_p:
+                            continue
+                        tc = tf - float(np.mean(tf))
+                        uc = uf - float(np.mean(uf))
+                        var_t = float(np.dot(tc, tc))
+                        if var_t <= 1e-9:
+                            continue
+                        slope_f = float(np.dot(tc, uc) / var_t)
+                        res_f = uc - slope_f * tc
+                        mad_f = 1.4826 * float(np.median(np.abs(res_f - np.median(res_f))))
+                        if mad_f <= 0.008 * s_xy_p:
+                            frame_angles.append(-float(np.arctan(slope_f)))
+                    delta_alpha_w = 0.0
+                    if len(frame_angles) >= 5:
+                        med_ang = float(np.median(frame_angles))
+                        if abs(med_ang) >= 0.015:
+                            delta_alpha_w = med_ang
+
+                    alpha_obs = float(_wrap_angle(alpha_nom + delta_alpha_w))
+                    n_obs = np.array([np.cos(alpha_obs), np.sin(alpha_obs)], dtype=np.float64)
+                    p_med_xy = np.array(
+                        [float(np.median(xy_cur[pm_anchor, 0])), float(np.median(xy_cur[pm_anchor, 1]))],
+                        dtype=np.float64,
+                    )
+                    d_obs = float(n_obs @ p_med_xy)
+                    o_med_anc = float(np.median(o_pts_anc))
+                    u_perp = u_pts_anc + float(np.tan(delta_alpha_w)) * t_sign * (o_pts_anc - o_med_anc)
+                    iqr_perp = float(np.percentile(u_perp, 75.0) - np.percentile(u_perp, 25.0))
+                    sig_mad = max(1.4826 * float(np.median(np.abs(u_perp - np.median(u_perp)))), 0.008 * s_xy_p)
+                    w_meta[w] = {
+                        "d_obs": d_obs,
+                        "alpha_obs": alpha_obs,
+                        "n_obs": n_obs,
+                        "p_med_xy": p_med_xy,
+                        "proj_n": xy_cur[pm] @ n_obs,
+                        "sigma_mad": sig_mad,
+                        "iqr_perp": iqr_perp,
+                        "o0": o0,
+                        "o1": o1,
+                        "span_t": span_t,
+                        "orig_sub": orig_sub,
+                        "hits_sub": hits_sub,
+                        "count": int(len(u_pts)),
+                    }
+
+                axis_obs_windows[ax] += len(w_obs)
+                ws = sorted(w_obs.keys())
+                if not ws:
+                    continue
+
+                raw_to_merged_pid: dict[str, str] = {f"p_{ax}_{int(sign)}_{w}": f"p_{ax}_{int(sign)}_{w}" for w in ws}
+                flat_ws = [w for w in ws if w_meta[w]["iqr_perp"] <= (sigma_wall_p if n_win > 4 else 0.055 * s_xy_p)]
+                if len(flat_ws) >= 2 and (n_win <= 4 or not has_submap_breaks):
+                    cand_planes = []
+                    for w in flat_ws:
+                        mw = w_meta[w]
+                        cand_planes.append(
+                            {
+                                "plane_id": f"p_{ax}_{int(sign)}_{w}",
+                                "alpha": mw["alpha_obs"],
+                                "d": mw["d_obs"],
+                                "tangent_span": mw["span_t"],
+                                "sigma_mad": mw["sigma_mad"],
+                                "sigma_drift": sigma_drift_val,
+                                "fisher_info": float(mw["count"]) / max(mw["sigma_mad"] ** 2, 1e-9),
+                                "has_visibility_violation": False,
+                                "ray_origins_xy": mw["orig_sub"],
+                                "ray_hits_xy": mw["hits_sub"],
+                                "s5_count": mw["count"],
+                            }
+                        )
+                    merged_planes = collapse_double_wall_planes_em(cand_planes, max_angle_diff_deg=10.0, num_em_iters=3)
+                    for mp in merged_planes:
+                        mp_id = str(mp["plane_id"])
+                        for orig_id in mp.get("merged_plane_ids", [mp_id]):
+                            raw_to_merged_pid[str(orig_id)] = mp_id
+
+                uf_parent: dict[str, str] = {pid_v: pid_v for pid_v in raw_to_merged_pid.values()}
+
+                def _uf_find(x_id: str) -> str:
+                    while uf_parent.get(x_id, x_id) != x_id:
+                        uf_parent[x_id] = uf_parent.get(uf_parent[x_id], uf_parent[x_id])
+                        x_id = uf_parent[x_id]
+                    return x_id
+
+                def _uf_union(a_id: str, b_id: str) -> None:
+                    ra, rb = _uf_find(a_id), _uf_find(b_id)
+                    if ra != rb:
+                        if ra < rb:
+                            uf_parent[rb] = ra
+                        else:
+                            uf_parent[ra] = rb
+
+                win_verified_mask: dict[int, np.ndarray] = {}
+                min_win_gap = 4 if (has_submap_breaks and n_win >= 8) else MIN_LOOP_WIN_GAP
+                for i in range(len(ws)):
+                    for j in range(i + 1, len(ws)):
+                        wi, wj = ws[i], ws[j]
+                        ui, oi, o0_i, o1_i, low_i = w_obs[wi]
+                        uj, oj, o0_j, o1_j, low_j = w_obs[wj]
+                        ov_lo = max(o0_i, o0_j)
+                        ov_hi = min(o1_i, o1_j)
+                        if ov_hi - ov_lo < 0.08 * s_xy_p:
+                            continue
+                        mi = (oi >= ov_lo) & (oi <= ov_hi)
+                        mj = (oj >= ov_lo) & (oj <= ov_hi)
+                        if int(np.count_nonzero(mi)) < 25 or int(np.count_nonzero(mj)) < 25:
+                            continue
+                        mi_low = mi & low_i
+                        mj_low = mj & low_j
+                        mi_use = mi_low if int(np.count_nonzero(mi_low)) >= 25 else mi
+                        mj_use = mj_low if int(np.count_nonzero(mj_low)) >= 25 else mj
+                        iqr_i = float(np.percentile(ui[mi_use], 75.0) - np.percentile(ui[mi_use], 25.0))
+                        iqr_j = float(np.percentile(uj[mj_use], 75.0) - np.percentile(uj[mj_use], 25.0))
+                        if abs(wj - wi) < min_win_gap:
+                            d_alpha_ij = abs(float(_wrap_angle(w_meta[wi]["alpha_obs"] - w_meta[wj]["alpha_obs"])))
+                            coplanar_tol = max(w_meta[wi]["sigma_mad"] + w_meta[wj]["sigma_mad"], 0.022 * s_xy_p)
+                            du_adj = float(np.median(ui[mi_use]) - np.median(uj[mj_use]))
+                            if (
+                                win_submap[wi] == win_submap[wj]
+                                and max(iqr_i, iqr_j) <= sigma_wall_p
+                                and d_alpha_ij < float(np.radians(10.0))
+                                and abs(du_adj) <= coplanar_tol
+                                and _tangent_span_iou_1d(w_meta[wi]["span_t"], w_meta[wj]["span_t"]) > 0.50
+                            ):
+                                _uf_union(raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wi}"], raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wj}"])
+                            continue
+                        du_jump = abs(float(np.median(ui[mi_use]) - np.median(uj[mj_use])))
+                        is_coplanar_jump = (
+                            du_jump > max(2.5 * (w_meta[wi]["sigma_mad"] + w_meta[wj]["sigma_mad"]), 0.030 * s_xy_p)
+                            and max(iqr_i, iqr_j) <= sigma_wall_p
+                        )
+                        if (
+                            win_submap[wi] == win_submap[wj]
+                            and abs(wj - wi) < 6
+                            and float(np.linalg.norm(pv_win[wj] - pv_win[wi])) < 0.08 * s_xy_p
+                            and not is_coplanar_jump
+                        ):
+                            continue
+                        if abs(wj - wi) >= 6 and (
+                            min(iqr_i, iqr_j) > (sigma_wall_p if has_submap_breaks else 0.065 * s_xy_p)
+                            or max(iqr_i, iqr_j) > 0.080 * s_xy_p
+                        ):
+                            continue
+                        if has_submap_breaks and max(iqr_i, iqr_j) > 0.042 * s_xy_p:
+                            continue
+                        submap_consistent = True
+                        for w_chk, u_chk_med in ((wi, float(np.median(ui[mi_use]))), (wj, float(np.median(uj[mj_use])))):
+                            sm_chk = win_submap[w_chk]
+                            for w_adj in (w_chk - 1, w_chk + 1):
+                                if w_adj in w_obs and win_submap[w_adj] == sm_chk:
+                                    u_adj, o_adj, _, _, low_adj = w_obs[w_adj]
+                                    m_adj = (o_adj >= ov_lo) & (o_adj <= ov_hi)
+                                    if np.count_nonzero(m_adj) >= 25:
+                                        m_adj_low = m_adj & low_adj
+                                        m_adj_use = m_adj_low if int(np.count_nonzero(m_adj_low)) >= 25 else m_adj
+                                        iqr_adj = float(np.percentile(u_adj[m_adj_use], 75.0) - np.percentile(u_adj[m_adj_use], 25.0))
+                                        u_ref = float(np.median(u_adj[m_adj_use]))
+                                        if iqr_adj <= sigma_wall_p and abs(u_chk_med - u_ref) > 0.055 * s_xy_p:
+                                            submap_consistent = False
+                                            break
+                            if not submap_consistent:
+                                break
+                        if not submap_consistent:
+                            continue
+                        du = float(np.median(ui[mi_use]) - np.median(uj[mj_use]))
+                        if abs(du) <= 0.18 * s_xy_p:
+                            _uf_union(raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wi}"], raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wj}"])
+                            win_verified_mask[wi] = (win_verified_mask[wi] | mi_use) if wi in win_verified_mask else mi_use.copy()
+                            win_verified_mask[wj] = (win_verified_mask[wj] | mj_use) if wj in win_verified_mask else mj_use.copy()
+
+                side_pids: set[str] = set()
+                pid_windows: dict[str, set[int]] = {}
+                for w in ws:
                     mw = w_meta[w]
-                    cand_planes.append(
+                    raw_pid = f"p_{ax}_{int(sign)}_{w}"
+                    merged_pid = _uf_find(raw_to_merged_pid[raw_pid])
+                    side_pids.add(merged_pid)
+                    pid_windows.setdefault(merged_pid, set()).add(int(w))
+                    if w in win_verified_mask and int(np.count_nonzero(win_verified_mask[w])) >= 25:
+                        proj_use = mw["proj_n"][win_verified_mask[w]]
+                        d_use = float(np.median(proj_use))
+                        sig_use = max(1.4826 * float(np.median(np.abs(proj_use - d_use))), 0.008 * s_xy_p)
+                    else:
+                        d_use = mw["d_obs"]
+                        sig_use = mw["sigma_mad"]
+                    dist_cam_w = float(d_use - float(mw["n_obs"] @ pv_win[w]))
+                    wall_obs_4dof.append(
                         {
-                            "plane_id": f"p_{ax}_{int(sign)}_{w}",
-                            "alpha": mw["alpha_obs"],
-                            "d": mw["d_obs"],
-                            "tangent_span": mw["span_t"],
-                            "sigma_mad": mw["sigma_mad"],
+                            "pose_idx": int(w),
+                            "plane_id": merged_pid,
+                            "alpha_cam": mw["alpha_obs"],
+                            "dist_cam": dist_cam_w,
+                            "sigma_mad": sig_use,
                             "sigma_drift": sigma_drift_val,
-                            "fisher_info": float(mw["count"]) / max(mw["sigma_mad"] ** 2, 1e-9),
+                            "span_parallel": max(mw["o1"] - mw["o0"], 0.25 * s_xy_p),
+                            "tangent_span": mw["span_t"],
                             "has_visibility_violation": False,
                             "ray_origins_xy": mw["orig_sub"],
                             "ray_hits_xy": mw["hits_sub"],
                             "s5_count": mw["count"],
                         }
                     )
-                merged_planes = collapse_double_wall_planes_em(cand_planes, max_angle_diff_deg=10.0, num_em_iters=3)
-                for mp in merged_planes:
-                    mp_id = str(mp["plane_id"])
-                    for orig_id in mp.get("merged_plane_ids", [mp_id]):
-                        raw_to_merged_pid[str(orig_id)] = mp_id
-
-            uf_parent: dict[str, str] = {pid_v: pid_v for pid_v in raw_to_merged_pid.values()}
-
-            def _uf_find(x_id: str) -> str:
-                while uf_parent.get(x_id, x_id) != x_id:
-                    uf_parent[x_id] = uf_parent.get(uf_parent[x_id], uf_parent[x_id])
-                    x_id = uf_parent[x_id]
-                return x_id
-
-            def _uf_union(a_id: str, b_id: str) -> None:
-                ra, rb = _uf_find(a_id), _uf_find(b_id)
-                if ra != rb:
-                    if ra < rb:
-                        uf_parent[rb] = ra
-                    else:
-                        uf_parent[ra] = rb
-
-            win_verified_mask: dict[int, np.ndarray] = {}
-            min_win_gap = 4 if (has_submap_breaks and n_win >= 8) else MIN_LOOP_WIN_GAP
-            for i in range(len(ws)):
-                for j in range(i + 1, len(ws)):
-                    wi, wj = ws[i], ws[j]
-                    ui, oi, o0_i, o1_i, low_i = w_obs[wi]
-                    uj, oj, o0_j, o1_j, low_j = w_obs[wj]
-                    ov_lo = max(o0_i, o0_j)
-                    ov_hi = min(o1_i, o1_j)
-                    if ov_hi - ov_lo < 0.08 * s_xy:
+                for pid_k, w_set in pid_windows.items():
+                    if n_win > 4 and has_submap_breaks and len(w_set) < 2:
                         continue
-                    mi = (oi >= ov_lo) & (oi <= ov_hi)
-                    mj = (oj >= ov_lo) & (oj <= ov_hi)
-                    if int(np.count_nonzero(mi)) < 25 or int(np.count_nonzero(mj)) < 25:
-                        continue
-                    mi_low = mi & low_i
-                    mj_low = mj & low_j
-                    mi_use = mi_low if int(np.count_nonzero(mi_low)) >= 25 else mi
-                    mj_use = mj_low if int(np.count_nonzero(mj_low)) >= 25 else mj
-                    iqr_i = float(np.percentile(ui[mi_use], 75.0) - np.percentile(ui[mi_use], 25.0))
-                    iqr_j = float(np.percentile(uj[mj_use], 75.0) - np.percentile(uj[mj_use], 25.0))
-                    if abs(wj - wi) < min_win_gap:
-                        d_alpha_ij = abs(float(_wrap_angle(w_meta[wi]["alpha_obs"] - w_meta[wj]["alpha_obs"])))
-                        coplanar_tol = max(w_meta[wi]["sigma_mad"] + w_meta[wj]["sigma_mad"], 0.022 * s_xy)
-                        du_adj = float(np.median(ui[mi_use]) - np.median(uj[mj_use]))
-                        if (
-                            win_submap[wi] == win_submap[wj]
-                            and max(iqr_i, iqr_j) <= sigma_wall
-                            and d_alpha_ij < float(np.radians(10.0))
-                            and abs(du_adj) <= coplanar_tol
-                            and _tangent_span_iou_1d(w_meta[wi]["span_t"], w_meta[wj]["span_t"]) > 0.50
-                        ):
-                            _uf_union(raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wi}"], raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wj}"])
-                        continue
-                    du_jump = abs(float(np.median(ui[mi_use]) - np.median(uj[mj_use])))
-                    is_coplanar_jump = (
-                        du_jump > max(2.5 * (w_meta[wi]["sigma_mad"] + w_meta[wj]["sigma_mad"]), 0.030 * s_xy)
-                        and max(iqr_i, iqr_j) <= sigma_wall
+                    plane_clusters.append(
+                        {
+                            "plane_id": pid_k,
+                            "ax": int(ax),
+                            "sign": float(sign),
+                            "win_indices": sorted(w_set),
+                        }
                     )
-                    if (
-                        win_submap[wi] == win_submap[wj]
-                        and abs(wj - wi) < 6
-                        and float(np.linalg.norm(pv_win[wj] - pv_win[wi])) < 0.08 * s_xy
-                        and not is_coplanar_jump
-                    ):
-                        continue
-                    if abs(wj - wi) >= 6 and (
-                        min(iqr_i, iqr_j) > (sigma_wall if has_submap_breaks else 0.065 * s_xy)
-                        or max(iqr_i, iqr_j) > 0.080 * s_xy
-                    ):
-                        continue
-                    if has_submap_breaks and max(iqr_i, iqr_j) > 0.042 * s_xy:
-                        continue
-                    submap_consistent = True
-                    for w_chk, u_chk_med in ((wi, float(np.median(ui[mi_use]))), (wj, float(np.median(uj[mj_use])))):
-                        sm_chk = win_submap[w_chk]
-                        for w_adj in (w_chk - 1, w_chk + 1):
-                            if w_adj in w_obs and win_submap[w_adj] == sm_chk:
-                                u_adj, o_adj, _, _, low_adj = w_obs[w_adj]
-                                m_adj = (o_adj >= ov_lo) & (o_adj <= ov_hi)
-                                if np.count_nonzero(m_adj) >= 25:
-                                    m_adj_low = m_adj & low_adj
-                                    m_adj_use = m_adj_low if int(np.count_nonzero(m_adj_low)) >= 25 else m_adj
-                                    iqr_adj = float(np.percentile(u_adj[m_adj_use], 75.0) - np.percentile(u_adj[m_adj_use], 25.0))
-                                    u_ref = float(np.median(u_adj[m_adj_use]))
-                                    if iqr_adj <= sigma_wall and abs(u_chk_med - u_ref) > 0.055 * s_xy:
-                                        submap_consistent = False
-                                        break
-                        if not submap_consistent:
-                            break
-                    if not submap_consistent:
-                        continue
-                    du = float(np.median(ui[mi_use]) - np.median(uj[mj_use]))
-                    if abs(du) <= 0.18 * s_xy:
-                        _uf_union(raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wi}"], raw_to_merged_pid[f"p_{ax}_{int(sign)}_{wj}"])
-                        win_verified_mask[wi] = (win_verified_mask[wi] | mi_use) if wi in win_verified_mask else mi_use.copy()
-                        win_verified_mask[wj] = (win_verified_mask[wj] | mj_use) if wj in win_verified_mask else mj_use.copy()
+                em_merged_planes_total += len(side_pids)
 
-            side_pids: set[str] = set()
-            pid_windows: dict[str, set[int]] = {}
-            for w in ws:
-                mw = w_meta[w]
-                raw_pid = f"p_{ax}_{int(sign)}_{w}"
-                merged_pid = _uf_find(raw_to_merged_pid[raw_pid])
-                side_pids.add(merged_pid)
-                pid_windows.setdefault(merged_pid, set()).add(int(w))
-                if w in win_verified_mask and int(np.count_nonzero(win_verified_mask[w])) >= 25:
-                    proj_use = mw["proj_n"][win_verified_mask[w]]
-                    d_use = float(np.median(proj_use))
-                    sig_use = max(1.4826 * float(np.median(np.abs(proj_use - d_use))), 0.008 * s_xy)
-                else:
-                    d_use = mw["d_obs"]
-                    sig_use = mw["sigma_mad"]
-                dist_cam_w = float(d_use - float(mw["n_obs"] @ pv_win[w]))
-                wall_obs_4dof.append(
-                    {
-                        "pose_idx": int(w),
-                        "plane_id": merged_pid,
-                        "alpha_cam": mw["alpha_obs"],
-                        "dist_cam": dist_cam_w,
-                        "sigma_mad": sig_use,
-                        "sigma_drift": sigma_drift_val,
-                        "span_parallel": max(mw["o1"] - mw["o0"], 0.25 * s_xy),
-                        "tangent_span": mw["span_t"],
-                        "has_visibility_violation": False,
-                        "ray_origins_xy": mw["orig_sub"],
-                        "ray_hits_xy": mw["hits_sub"],
-                        "s5_count": mw["count"],
-                    }
-                )
-            for pid_k, w_set in pid_windows.items():
-                if n_win > 4 and has_submap_breaks and len(w_set) < 2:
+        pid_pose_sets: dict[str, set[int]] = {}
+        for wo in wall_obs_4dof:
+            pid_pose_sets.setdefault(str(wo["plane_id"]), set()).add(int(wo["pose_idx"]))
+        wall_obs_4dof_joint = [wo for wo in wall_obs_4dof if len(pid_pose_sets.get(str(wo["plane_id"]), ())) >= 2]
+
+        p_init_xy = pv_win.copy()
+        psi_init = np.zeros(n_win, dtype=np.float64)
+        has_two_axis_wall_obs = bool(axis_obs_windows[0] > 0 and axis_obs_windows[1] > 0)
+        coherent_yaw_drift = False
+        if wall_obs_4dof_joint:
+            by_pid: dict[str, list[dict]] = {}
+            for o in wall_obs_4dof_joint:
+                by_pid.setdefault(str(o["plane_id"]), []).append(o)
+            psi_ests: dict[int, list[float]] = {}
+            for obs_list in by_pid.values():
+                if len(obs_list) < 2:
                     continue
-                plane_clusters.append(
-                    {
-                        "plane_id": pid_k,
-                        "ax": int(ax),
-                        "sign": float(sign),
-                        "win_indices": sorted(w_set),
-                    }
-                )
-            em_merged_planes_total += len(side_pids)
+                obs_sorted = sorted(obs_list, key=lambda item: int(item["pose_idx"]))
+                a_ref, i_ref = float(obs_sorted[0]["alpha_cam"]), int(obs_sorted[0]["pose_idx"])
+                for item in obs_sorted[1:]:
+                    iw = int(item["pose_idx"])
+                    if iw > i_ref:
+                        psi_ests.setdefault(iw, []).append(float(_wrap_angle(a_ref - float(item["alpha_cam"]))))
+            for iw in range(1, n_win):
+                vals = psi_ests.get(iw, [])
+                if vals:
+                    med_v = float(np.median(vals))
+                    mad_v = float(np.median(np.abs(np.asarray(vals) - med_v)))
+                    if (len(vals) >= 2 and abs(med_v) >= 0.035 and mad_v <= 0.025) or (
+                        not has_two_axis_wall_obs and len(vals) >= 1 and abs(med_v) >= 0.035
+                    ):
+                        psi_init[iw] = med_v
+                        coherent_yaw_drift = True
 
-    pid_pose_sets: dict[str, set[int]] = {}
-    for wo in wall_obs_4dof:
-        pid_pose_sets.setdefault(str(wo["plane_id"]), set()).add(int(wo["pose_idx"]))
-    wall_obs_4dof_joint = [wo for wo in wall_obs_4dof if len(pid_pose_sets.get(str(wo["plane_id"]), ())) >= 2]
+        poses_4dof = np.column_stack([p_init_xy[:, 0], p_init_xy[:, 1], pz_win, psi_init])
+        odo_edges_4dof: list[dict] = []
+        mean_step_4dof = max(float(np.mean(np.linalg.norm(np.diff(p_init_xy, axis=0), axis=1))) if n_win > 1 else s_xy_p, 0.15 * s_xy_p)
+        sigma_psi_odo = 0.15 if coherent_yaw_drift else 0.005
+        for i_w in range(n_win - 1):
+            dt_xy_w = p_init_xy[i_w + 1] - p_init_xy[i_w]
+            dz_w = float(pz_win[i_w + 1] - pz_win[i_w])
+            step_w = max(float(np.linalg.norm(dt_xy_w)), 0.25 * mean_step_4dof)
+            is_gap_edge = bool(win_submap[i_w + 1] != win_submap[i_w])
+            if coherent_yaw_drift or n_win <= 4:
+                sig_xy_edge = max(1.0 * step_w, 0.20 * s_unit) if is_gap_edge else max(0.50 * step_w, 0.06 * s_unit)
+            else:
+                sig_xy_edge = max(0.40 * step_w, 0.035 * s_unit) if is_gap_edge else (0.30 * step_w)
+            odo_edges_4dof.append(
+                {
+                    "i": i_w,
+                    "j": i_w + 1,
+                    "dt_xy": dt_xy_w,
+                    "dz": dz_w,
+                    "dpsi": 0.0,
+                    "sigma_xy": sig_xy_edge,
+                    "sigma_z": 0.15 * step_w,
+                    "sigma_psi": sigma_psi_odo,
+                }
+            )
 
-    rel_z_all = wb_g[:, 2] - p_v_g[v_idx, 2]
-    down_m_all = (ray_g[:, 2] <= -0.70) & (rel_z_all <= -0.15 * s_unit)
-    floor_obs_4dof: list[dict] = []
-    for w in range(n_win):
-        t0, t1 = w * win_dt, (w + 1) * win_dt if w < n_win - 1 else (T + 1e-6)
-        fm_w = down_m_all & (t_rel[v_idx] >= t0) & (t_rel[v_idx] < t1)
-        if int(np.count_nonzero(fm_w)) >= 15:
-            floor_obs_4dof.append({"pose_idx": int(w), "z_floor_cam": float(np.median(rel_z_all[fm_w])), "sigma_z": 0.015 * s_unit})
-
-    p_init_xy = pv_win.copy()
-    psi_init = np.zeros(n_win, dtype=np.float64)
-    has_two_axis_wall_obs = bool(axis_obs_windows[0] > 0 and axis_obs_windows[1] > 0)
-    coherent_yaw_drift = False
-    if wall_obs_4dof_joint:
-        by_pid: dict[str, list[dict]] = {}
-        for o in wall_obs_4dof_joint:
-            by_pid.setdefault(str(o["plane_id"]), []).append(o)
-        psi_ests: dict[int, list[float]] = {}
-        for obs_list in by_pid.values():
-            if len(obs_list) < 2:
-                continue
-            obs_sorted = sorted(obs_list, key=lambda item: int(item["pose_idx"]))
-            a_ref, i_ref = float(obs_sorted[0]["alpha_cam"]), int(obs_sorted[0]["pose_idx"])
-            for item in obs_sorted[1:]:
-                iw = int(item["pose_idx"])
-                if iw > i_ref:
-                    psi_ests.setdefault(iw, []).append(float(_wrap_angle(a_ref - float(item["alpha_cam"]))))
-        for iw in range(1, n_win):
-            vals = psi_ests.get(iw, [])
-            if vals:
-                med_v = float(np.median(vals))
-                mad_v = float(np.median(np.abs(np.asarray(vals) - med_v)))
-                if (len(vals) >= 2 and abs(med_v) >= 0.035 and mad_v <= 0.025) or (
-                    not has_two_axis_wall_obs and len(vals) >= 1 and abs(med_v) >= 0.035
-                ):
-                    psi_init[iw] = med_v
-                    coherent_yaw_drift = True
-
-    poses_4dof = np.column_stack([p_init_xy[:, 0], p_init_xy[:, 1], pz_win, psi_init])
-    odo_edges_4dof: list[dict] = []
-    mean_step_4dof = max(float(np.mean(np.linalg.norm(np.diff(p_init_xy, axis=0), axis=1))) if n_win > 1 else s_xy, 0.15 * s_xy)
-    sigma_psi_odo = 0.15 if coherent_yaw_drift else 0.005
-    for i_w in range(n_win - 1):
-        dt_xy_w = p_init_xy[i_w + 1] - p_init_xy[i_w]
-        dz_w = float(pz_win[i_w + 1] - pz_win[i_w])
-        step_w = max(float(np.linalg.norm(dt_xy_w)), 0.25 * mean_step_4dof)
-        is_gap_edge = bool(win_submap[i_w + 1] != win_submap[i_w])
-        if coherent_yaw_drift or n_win <= 4:
-            sig_xy_edge = max(1.0 * step_w, 0.20 * s_unit) if is_gap_edge else max(0.50 * step_w, 0.06 * s_unit)
+        t_4dof_start = time.perf_counter()
+        if n_win >= 2 and wall_obs_4dof_joint:
+            wall_obs_coarse = [
+                {**wo, "sigma_mad": max(float(wo["sigma_mad"]), 0.5 * sigma_drift_val)}
+                for wo in wall_obs_4dof_joint
+            ]
+            warm_poses_4dof, _, _ = optimize_joint_4dof_planar_pgo(
+                poses_4dof,
+                wall_obs_coarse,
+                floor_observations=floor_obs_p if floor_obs_p else None,
+                odometry_edges=odo_edges_4dof,
+                num_em_iters=1,
+                max_nfev=40,
+            )
+            opt_poses_4dof, opt_planes_4dof, _ = optimize_joint_4dof_planar_pgo(
+                warm_poses_4dof,
+                wall_obs_4dof_joint,
+                floor_observations=floor_obs_p if floor_obs_p else None,
+                odometry_edges=odo_edges_4dof,
+                num_em_iters=1,
+                max_nfev=80,
+            )
+            dxy_win_p = (opt_poses_4dof[:, :2] - pv_win).astype(np.float64)
         else:
-            sig_xy_edge = max(0.40 * step_w, 0.035 * s_unit) if is_gap_edge else (0.30 * step_w)
-        odo_edges_4dof.append(
-            {
-                "i": i_w,
-                "j": i_w + 1,
-                "dt_xy": dt_xy_w,
-                "dz": dz_w,
-                "dpsi": 0.0,
-                "sigma_xy": sig_xy_edge,
-                "sigma_z": 0.15 * step_w,
-                "sigma_psi": sigma_psi_odo,
-            }
+            opt_poses_4dof, opt_planes_4dof = poses_4dof.copy(), []
+            dxy_win_p = np.zeros((n_win, 2), dtype=np.float64)
+        solve_ms_p = (time.perf_counter() - t_4dof_start) * 1000.0
+        dpsi_win_p = opt_poses_4dof[:, 3] - opt_poses_4dof[0, 3] if len(opt_poses_4dof) > 0 else np.zeros(n_win, dtype=np.float64)
+
+        frame_dxy_p = refine_frame_coplanar_xy_shifts(
+            t_rel=t_rel,
+            dt_v=dt_v,
+            v_idx=v_idx_p,
+            xy_m=xy_cur,
+            rxy_m=rxy_cur,
+            ray_z=ray_g_p[:, 2],
+            w_m_vert=w_m_vert_p,
+            pv_m=pv_cur,
+            dxy_win_canon=dxy_win_p,
+            dpsi_win=dpsi_win_p,
+            win_dt=win_dt,
+            plane_clusters=plane_clusters,
+            s_xy=s_xy_p,
+            s_unit=s_unit,
+        )
+        merged_count_p = int(max(len(opt_planes_4dof), em_merged_planes_total))
+        return dxy_win_p, dpsi_win_p, frame_dxy_p, merged_count_p, solve_ms_p
+
+    def _apply_canon_pass(
+        pv_in: np.ndarray,
+        xy_in: np.ndarray,
+        rxy_in: np.ndarray,
+        dxy_win_in: np.ndarray,
+        dpsi_win_in: np.ndarray,
+        frame_dxy_in: np.ndarray,
+        v_idx_in: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Applies canonical-frame window/frame XY deltas and unwrapped yaw deltas to `(pv_in, xy_in, rxy_in)`."""
+        v_idx_p = v_idx if v_idx_in is None else v_idx_in
+        dxy_interp, dpsi_interp = _interp_window_xy_yaw(
+            t_rel, len(dxy_win_in), dxy_win_in, dpsi_win_in, win_dt=float(win_dt)
+        )
+        pv_out = pv_in + dxy_interp + frame_dxy_in
+        psi_h = dpsi_interp[v_idx_p]
+        c_h = np.cos(psi_h)
+        s_h = np.sin(psi_h)
+        rel = xy_in - pv_in[v_idx_p]
+        rel_rot = np.column_stack([c_h * rel[:, 0] - s_h * rel[:, 1], s_h * rel[:, 0] + c_h * rel[:, 1]])
+        xy_out = pv_out[v_idx_p] + rel_rot
+        rxy_out = np.column_stack([c_h * rxy_in[:, 0] - s_h * rxy_in[:, 1], s_h * rxy_in[:, 0] + c_h * rxy_in[:, 1]])
+        return pv_out, xy_out, rxy_out
+
+    # Initial 4-DoF subwindow PGO + Step 4 per-frame refinement in canonical Manhattan frame
+    dxy_win_1, dpsi_win_1, frame_dxy_1, merged_1, solve_ms_1 = _solve_4dof_subwindow_pass(pv_m, xy_m, rxy_m)
+
+    # Step 5 operates on pause-safe nearest-neighbor matches so pause-straddling packets cannot
+    # corrupt Stage 1 tilt leveling, Stage 2 cross-submap coplanarity, or Pass 2 refinement.
+    f_safe, v_safe = _match_lidar_to_vio_nearest_within_gap(t_v, lidar_ts)
+    pts_safe, ray_safe, vidx_safe, _, _ = (
+        _project_lidar_pairs(f_safe, v_safe, collect_norms=False)
+        if len(f_safe) > 0
+        else ([], [], [], [], [])
+    )
+
+    step4_already_refined = bool(len(frame_dxy_1) > 0 and float(np.max(np.abs(frame_dxy_1))) > 1e-4 * s_xy)
+    tilt_dxy_canon = np.zeros((len(t_v), 2), dtype=np.float64)
+    n_tilt_frames = 0
+    if pts_safe:
+        wb_g_s = np.vstack(pts_safe)
+        ray_g_s = np.vstack(ray_safe)
+        v_idx_s = np.concatenate(vidx_safe)
+        rel_z_s = wb_g_s[:, 2] - p_v_g[v_idx_s, 2]
+        s_z_s = _resolve_vertical_scale(
+            wb_g_s[:, 2], ray_g_s[:, 2], rel_z=rel_z_s, v_idx=v_idx_s, n_frames=len(t_v), s_fallback=1.60 * s_unit
+        )
+        down_m_s = (ray_g_s[:, 2] <= -0.75) & (rel_z_s <= -0.20 * s_z_s)
+        z_fl_s = (
+            float(np.percentile(wb_g_s[down_m_s, 2], 5.0))
+            if np.any(down_m_s)
+            else float(np.percentile(wb_g_s[:, 2], 2.0))
+        )
+        z_lvl_s = wb_g_s[:, 2] - z_fl_s
+        s_xy_s = min(0.75 * float(s_z_s), 0.95 * float(s_unit))
+        w_m_low_s: np.ndarray | None = None
+        w_m_vert_s: np.ndarray | None = None
+        xy_s0 = wb_g_s[:, :2] @ R_canon.T
+        rxy_s0 = ray_g_s[:, :2] @ R_canon.T
+        # When Step 4 abstained and pause-straddling packets were removed, re-initialize Pass 1 cleanly
+        # on the pause-safe cloud so stationary-pause outliers cannot perturb subwindow 4-DoF priors.
+        if (not step4_already_refined) and (len(f_safe) < len(f_indices)):
+            w_m_low_s, w_m_vert_s = _compute_wall_masks(z_lvl_s, ray_g_s, pts_safe, ray_safe, s_z_in=s_z_s)
+            if int(np.count_nonzero(w_m_vert_s)) >= 60:
+                dxy_win_1, dpsi_win_1, frame_dxy_1, merged_1, solve_ms_1 = _solve_4dof_subwindow_pass(
+                    pv_m,
+                    xy_s0,
+                    rxy_s0,
+                    v_idx_cur=v_idx_s,
+                    w_m_vert_cur=w_m_vert_s,
+                    w_m_low_cur=w_m_low_s,
+                    ray_g_cur=ray_g_s,
+                    rel_z_cur=rel_z_s,
+                    s_xy_cur=s_xy_s,
+                )
+                step4_already_refined = bool(
+                    len(frame_dxy_1) > 0 and float(np.max(np.abs(frame_dxy_1))) > 1e-4 * s_xy_s
+                )
+        pv_1, xy_s1, rxy_s1 = _apply_canon_pass(
+            pv_m, xy_s0, rxy_s0, dxy_win_1, dpsi_win_1, frame_dxy_1, v_idx_in=v_idx_s
         )
 
-    t_4dof_start = time.perf_counter()
-    if n_win >= 2 and wall_obs_4dof_joint:
-        wall_obs_coarse = [
-            {**wo, "sigma_mad": max(float(wo["sigma_mad"]), 0.5 * sigma_drift_val)}
-            for wo in wall_obs_4dof_joint
-        ]
-        warm_poses_4dof, _, _ = optimize_joint_4dof_planar_pgo(
-            poses_4dof,
-            wall_obs_coarse,
-            floor_observations=floor_obs_4dof if floor_obs_4dof else None,
-            odometry_edges=odo_edges_4dof,
-            num_em_iters=1,
-            max_nfev=40,
+        # Step 5 Stage 1: Per-submap local-tangent upward-tilt plumb fallback (when Step 4 made zero adjustments)
+        if not step4_already_refined:
+            w_m_tilt_s = (z_lvl_s >= 0.14 * s_z_s) & (z_lvl_s <= 0.94 * s_z_s) & (np.abs(ray_g_s[:, 2]) <= 0.80)
+            tilt_dxy_canon, n_tilt_frames = refine_submap_local_tangent_tilt_xy(
+                t_v=t_v,
+                v_idx=v_idx_s,
+                xy_canon=xy_s1,
+                rxy_canon=rxy_s1,
+                ray_z=ray_g_s[:, 2],
+                w_m_tilt=w_m_tilt_s,
+                s_xy=s_xy_s,
+                pause_thresh=pause_thresh,
+            )
+            if n_tilt_frames > 0:
+                pv_1 = pv_1 + tilt_dxy_canon
+                xy_s1 = xy_s1 + tilt_dxy_canon[v_idx_s]
+
+        # Step 5 Stage 2: Significance-gated pause-delimited cross-submap coplanar PGO + single 4-DoF re-pass
+        pause_dxy_canon, pause_diag = solve_pause_delimited_submap_coplanar_xy(
+            submap_id=submap_id,
+            v_idx=v_idx_s,
+            xy_canon=xy_s1,
+            rxy_canon=rxy_s1,
+            ray_z=ray_g_s[:, 2],
+            z_lvl=z_lvl_s,
+            pv_canon=pv_1,
+            s_xy=s_xy_s,
+            s_z=s_z_s,
         )
-        opt_poses_4dof, opt_planes_4dof, _ = optimize_joint_4dof_planar_pgo(
-            warm_poses_4dof,
-            wall_obs_4dof_joint,
-            floor_observations=floor_obs_4dof if floor_obs_4dof else None,
-            odometry_edges=odo_edges_4dof,
-            num_em_iters=1,
-            max_nfev=80,
-        )
-        dxy_win = (opt_poses_4dof[:, :2] - pv_win).astype(np.float64)
     else:
-        opt_poses_4dof, opt_planes_4dof = poses_4dof.copy(), []
-        dxy_win = np.zeros((n_win, 2), dtype=np.float64)
-    solve_4dof_ms = (time.perf_counter() - t_4dof_start) * 1000.0
-    dpsi_win = opt_poses_4dof[:, 3] - opt_poses_4dof[0, 3] if len(opt_poses_4dof) > 0 else np.zeros(n_win, dtype=np.float64)
+        pause_dxy_canon = np.zeros((len(t_v), 2), dtype=np.float64)
+        pause_diag = {
+            "applied": False,
+            "n_submaps": int(submap_id[-1]) + 1 if len(submap_id) else 0,
+            "n_pairs": 0,
+            "max_shift_m": 0.0,
+        }
+
+    if pause_diag.get("applied"):
+        if w_m_low_s is None or w_m_vert_s is None:
+            w_m_low_s, w_m_vert_s = _compute_wall_masks(z_lvl_s, ray_g_s, pts_safe, ray_safe, s_z_in=s_z_s)
+        pv_2 = pv_1 + pause_dxy_canon
+        xy_s2 = xy_s1 + pause_dxy_canon[v_idx_s]
+        dxy_win_2, dpsi_win_2, frame_dxy_2, merged_2, solve_ms_2 = _solve_4dof_subwindow_pass(
+            pv_2,
+            xy_s2,
+            rxy_s1,
+            v_idx_cur=v_idx_s,
+            w_m_vert_cur=w_m_vert_s,
+            w_m_low_cur=w_m_low_s,
+            ray_g_cur=ray_g_s,
+            rel_z_cur=rel_z_s,
+            s_xy_cur=s_xy_s,
+        )
+        dxy_win = dxy_win_1 + dxy_win_2
+        dpsi_win = dpsi_win_1 + dpsi_win_2
+        frame_dxy_canon = frame_dxy_1 + tilt_dxy_canon + pause_dxy_canon + frame_dxy_2
+        merged_planes_total = merged_2
+        solve_4dof_ms = solve_ms_1 + solve_ms_2
+    else:
+        dxy_win = dxy_win_1
+        dpsi_win = dpsi_win_1
+        frame_dxy_canon = frame_dxy_1 + tilt_dxy_canon
+        merged_planes_total = merged_1
+        solve_4dof_ms = solve_ms_1
 
     vio_df.attrs["_last_pgo_dpsi_win"] = dpsi_win
     vio_df.attrs["_last_pgo_win_dt"] = float(win_dt)
     vio_df.attrs["pgo_num_submaps"] = int(n_win)
     vio_df.attrs["pgo_4dof_solve_ms"] = float(solve_4dof_ms)
-    vio_df.attrs["_last_pgo_merged_planes_count"] = int(max(len(opt_planes_4dof), em_merged_planes_total))
-
-    frame_dxy_canon = refine_frame_coplanar_xy_shifts(
-        t_rel=t_rel,
-        dt_v=dt_v,
-        v_idx=v_idx,
-        xy_m=xy_m,
-        rxy_m=rxy_m,
-        ray_z=ray_g[:, 2],
-        w_m_vert=w_m_vert,
-        pv_m=pv_m,
-        dxy_win_canon=dxy_win,
-        dpsi_win=dpsi_win,
-        win_dt=win_dt,
-        plane_clusters=plane_clusters,
-        s_xy=s_xy,
-        s_unit=s_unit,
-    )
+    vio_df.attrs["_last_pgo_merged_planes_count"] = int(merged_planes_total)
+    vio_df.attrs["_last_pgo_step5_diag"] = {
+        "step5_tilt_frames": int(n_tilt_frames),
+        "step5_pause_applied": bool(pause_diag.get("applied", False)),
+        "step5_pause_submaps": int(pause_diag.get("n_submaps", 0)),
+        "step5_pause_pairs": int(pause_diag.get("n_pairs", 0)),
+        "step5_pause_max_shift_mm": round(float(pause_diag.get("max_shift_m", 0.0)) * 1000.0, 3),
+    }
 
     if cardinal_rot_k is not None:
         Q_canon_to_m = R_canon @ R_m.T
@@ -2515,8 +3358,17 @@ def compute_vertical_z_submap_alignment(
         ts_raw = vio_df["timestamp"].to_numpy(dtype=np.float64)
         t_v = ts_raw * 1e-9 if (len(ts_raw) > 0 and float(np.max(np.abs(ts_raw))) > 1e6) else ts_raw
     n_frames = len(t_v)
-    if n_frames < 10:
+    if (
+        n_frames < 10
+        or lidar_df is None
+        or len(lidar_df) == 0
+        or not (np.isfinite(t_v[0]) and np.isfinite(t_v[-1]))
+    ):
         return np.zeros(n_frames, dtype=np.float64)
+    v_fin = np.flatnonzero(np.isfinite(t_v))
+    if len(v_fin) < 2:
+        return np.zeros(n_frames, dtype=np.float64)
+    t_v_fin = t_v[v_fin]
 
     p_v = vio_df[["x", "y", "z"]].to_numpy(dtype=np.float64) * s_scale
     q_v = vio_df[["qx", "qy", "qz", "qw"]].to_numpy(dtype=np.float64)
@@ -2568,11 +3420,11 @@ def compute_vertical_z_submap_alignment(
     rays_cam_p = (R_cl @ rays_pinhole.T).T
     rays_cam_u = (R_cl @ rays_unit.T).T
 
-    in_time = (lidar_ts >= t_v[0]) & (lidar_ts <= t_v[-1])
+    in_time = np.isfinite(lidar_ts) & (lidar_ts >= t_v[0]) & (lidar_ts <= t_v[-1])
     f_indices = np.where(in_time)[0]
     if len(f_indices) == 0:
         return np.zeros(n_frames, dtype=np.float64)
-    v_indices = np.minimum(np.searchsorted(t_v, lidar_ts[f_indices]), n_frames - 1)
+    v_indices = v_fin[np.minimum(np.searchsorted(t_v_fin, lidar_ts[f_indices]), len(t_v_fin) - 1)]
     R_wc_eff = np.einsum("fij,jk->fik", R_wc_all, session_R_dc)
     R_grav_cam = np.einsum("ij,fjk->fik", r_align, R_wc_eff)
 
@@ -2604,13 +3456,13 @@ def compute_vertical_z_submap_alignment(
     up_m = (ray_g[:, 2] >= 0.70) & (rel_z >= 0.20 * s_z)
 
     dt_v = np.diff(t_v, prepend=t_v[0])
-    pause_idxs = list(np.where(dt_v > 0.30)[0])
+    pause_idxs = list(np.where(np.isfinite(dt_v) & (dt_v > 0.30))[0])
     seg_bounds = [0] + pause_idxs + [n_frames]
     sub_segs = []
     for s_i in range(len(seg_bounds) - 1):
         i0, i1 = seg_bounds[s_i], seg_bounds[s_i + 1]
         dur = float(t_v[i1 - 1] - t_v[i0]) if i1 > i0 else 0.0
-        if (s_i > 0 or not pause_idxs) and dur > 20.0:
+        if (s_i > 0 or not pause_idxs) and np.isfinite(dur) and dur > 20.0:
             n_sp = int(np.ceil(dur / 12.0))
             edges = np.linspace(i0, i1, n_sp + 1, dtype=int)
             for k_s in range(n_sp):
@@ -2683,6 +3535,7 @@ def _atomic_write_csv_and_pgo_metadata(
     *,
     num_planes: int = 0,
     write_raw_backup: bool = False,
+    step5_diag: dict[str, Any] | None = None,
 ) -> None:
     """Atomically writes processed_vio.csv and pgo_metadata.json before TSDF integration (R3-2)."""
     import json
@@ -2703,12 +3556,20 @@ def _atomic_write_csv_and_pgo_metadata(
     vio_df.to_csv(proc_tmp, index=False)
     os.replace(proc_tmp, proc_path)
 
+    s5_raw = step5_diag if step5_diag is not None else getattr(vio_df, "attrs", {}).get("_last_pgo_step5_diag")
+    s5 = s5_raw if isinstance(s5_raw, dict) else {}
+
     meta_path = os.path.join(session_dir, "pgo_metadata.json")
     meta_tmp = meta_path + ".tmp"
     payload = {
         "pgo_applied": True,
         "stage": "pre_tsdf_joint_4dof_pgo",
         "num_planes": int(num_planes),
+        "step5_tilt_frames": int(s5.get("step5_tilt_frames", 0)),
+        "step5_pause_applied": bool(s5.get("step5_pause_applied", False)),
+        "step5_pause_submaps": int(s5.get("step5_pause_submaps", 0)),
+        "step5_pause_pairs": int(s5.get("step5_pause_pairs", 0)),
+        "step5_pause_max_shift_mm": float(s5.get("step5_pause_max_shift_mm", 0.0)),
     }
     with open(meta_tmp, "w", encoding="utf-8") as mf:
         json.dump(payload, mf)
@@ -2757,6 +3618,10 @@ def optimize_vio_submap_coplanar_pgo(
         except Exception:
             pass
 
+    if vio_df is not None and hasattr(vio_df, "attrs"):
+        vio_df.attrs.pop("_last_pgo_frame_dxy_m", None)
+        vio_df.attrs.pop("_last_pgo_step5_diag", None)
+
     if vio_df is None or len(vio_df) < 30:
         return vio_df
 
@@ -2800,6 +3665,7 @@ def optimize_vio_submap_coplanar_pgo(
                         pass
 
         vio_df.attrs.pop("_last_pgo_frame_dxy_m", None)
+        vio_df.attrs.pop("_last_pgo_step5_diag", None)
         dxy_win, R_m = compute_subwindow_dxy_from_raw(
             vio_df, lidar_df, odo_df, tof_pack, grav, session_dir=session_dir, s_scale=1.0
         )
@@ -2811,33 +3677,19 @@ def optimize_vio_submap_coplanar_pgo(
         else:
             ts_raw = vio_df["timestamp"].to_numpy(dtype=np.float64)
             t_v = ts_raw * 1e-9 if (len(ts_raw) > 0 and float(np.max(np.abs(ts_raw))) > 1e6) else ts_raw
-        t_rel = t_v - t_v[0]
+        t_rel = (
+            t_v - t_v[0]
+            if (len(t_v) > 0 and np.isfinite(t_v[0]))
+            else np.full(len(t_v), np.nan, dtype=np.float64)
+        )
         win_dt = float(vio_df.attrs.get("_last_pgo_win_dt", 6.0))
         dpsi_win = np.asarray(
             vio_df.attrs.get("_last_pgo_dpsi_win", np.zeros(len(dxy_win), dtype=np.float64)),
             dtype=np.float64,
         )
-        if len(dxy_win) <= 1:
-            dxy_interp = (
-                np.repeat(dxy_win, len(t_rel), axis=0)
-                if len(dxy_win) == 1
-                else np.zeros((len(t_rel), 2), dtype=np.float64)
-            )
-            dpsi_interp = (
-                np.full(len(t_rel), float(dpsi_win[0]), dtype=np.float64)
-                if len(dpsi_win) == 1
-                else np.zeros(len(t_rel), dtype=np.float64)
-            )
-        else:
-            t_centers = (np.arange(len(dxy_win), dtype=np.float64) + 0.5) * win_dt
-            dxy_interp = np.column_stack(
-                [
-                    np.interp(t_rel, t_centers, dxy_win[:, 0]),
-                    np.interp(t_rel, t_centers, dxy_win[:, 1]),
-                ]
-            )
-            dpsi_unwrapped = np.unwrap(dpsi_win)
-            dpsi_interp = np.interp(t_rel, t_centers, dpsi_unwrapped)
+        dxy_interp, dpsi_interp = _interp_window_xy_yaw(
+            t_rel, len(dxy_win), dxy_win, dpsi_win, win_dt=win_dt
+        )
         dxy_grav = dxy_interp @ R_m
         frame_dxy_m = vio_df.attrs.get("_last_pgo_frame_dxy_m", None)
         if frame_dxy_m is not None:
@@ -2853,6 +3705,7 @@ def optimize_vio_submap_coplanar_pgo(
         p_v_opt = (r_align.T @ p_v_g.T).T
 
         vio_out = vio_df.copy()
+        vio_out.attrs.pop("_last_pgo_frame_dxy_m", None)
         vio_out["x"] = p_v_opt[:, 0]
         vio_out["y"] = p_v_opt[:, 1]
         vio_out["z"] = p_v_opt[:, 2]
@@ -2882,15 +3735,21 @@ def optimize_vio_submap_coplanar_pgo(
         vio_out.attrs["pgo_num_planes"] = int(vio_df.attrs.get("_last_pgo_merged_planes_count", 4))
         vio_out.attrs["pgo_num_submaps"] = int(vio_df.attrs.get("pgo_num_submaps", len(dxy_win)))
         vio_out.attrs["pgo_4dof_solve_ms"] = float(vio_df.attrs.get("pgo_4dof_solve_ms", 0.0))
+        step5_diag = dict(vio_df.attrs.get("_last_pgo_step5_diag") or {})
+        vio_out.attrs["_last_pgo_step5_diag"] = step5_diag
         _atomic_write_csv_and_pgo_metadata(
             session_dir,
             vio_out,
             num_planes=vio_out.attrs["pgo_num_planes"],
             write_raw_backup=False,
+            step5_diag=step5_diag,
         )
         return vio_out
     except Exception as exc:
         logger.warning("optimize_vio_submap_coplanar_pgo failed: %s", exc)
+        if vio_df is not None and hasattr(vio_df, "attrs"):
+            vio_df.attrs.pop("_last_pgo_frame_dxy_m", None)
+            vio_df.attrs.pop("_last_pgo_step5_diag", None)
         return vio_df
 
 

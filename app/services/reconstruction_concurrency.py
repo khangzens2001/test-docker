@@ -11,6 +11,7 @@ import logging
 import multiprocessing as mp
 import os
 import subprocess
+import sys
 import time
 from typing import Any, Optional, Tuple
 
@@ -57,9 +58,7 @@ def get_parallel_reconstruction_timeout_s() -> float:
     return float(getattr(settings, "PARALLEL_RECONSTRUCTION_TIMEOUT_S", 300.0))
 
 
-def get_gpu_vram_gb(device_id: int = 0) -> float:
-    """Return total VRAM in gigabytes (GiB) for device_id, or 0.0 if unavailable."""
-    # 1. Try PyTorch CUDA properties
+def _query_torch_vram_gb(device_id: int) -> Optional[float]:
     try:
         import torch
 
@@ -68,8 +67,10 @@ def get_gpu_vram_gb(device_id: int = 0) -> float:
             return float(total_bytes / (1024**3))
     except Exception:
         pass
+    return None
 
-    # 2. Fallback to nvidia-smi query
+
+def _query_nvidia_smi_vram_gb(device_id: int) -> Optional[float]:
     try:
         res = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,nounits,noheader"],
@@ -81,7 +82,27 @@ def get_gpu_vram_gb(device_id: int = 0) -> float:
             return float(mb / 1024.0)
     except Exception:
         pass
+    return None
 
+
+def get_gpu_vram_gb(device_id: int = 0) -> float:
+    """Return total VRAM in gigabytes (GiB) for device_id, or 0.0 if unavailable."""
+    if sys.modules.get("torch") is not None:
+        torch_vram = _query_torch_vram_gb(device_id)
+        if torch_vram is not None:
+            return torch_vram
+        smi_vram = _query_nvidia_smi_vram_gb(device_id)
+        if smi_vram is not None:
+            return smi_vram
+        return 0.0
+
+    # Avoid importing torch (~1.2s) when nvidia-smi already reports GPU memory cleanly.
+    smi_vram = _query_nvidia_smi_vram_gb(device_id)
+    if smi_vram is not None:
+        return smi_vram
+    torch_vram = _query_torch_vram_gb(device_id)
+    if torch_vram is not None:
+        return torch_vram
     return 0.0
 
 
@@ -139,6 +160,7 @@ def _vggt_worker_entrypoint(
     force_recompute: bool,
     result_queue: Any,
     device_id: Optional[int] = None,
+    prefer_server_vio: Optional[bool] = None,
 ) -> None:
     """Worker entrypoint executed in an isolated spawned child process."""
     import time
@@ -157,7 +179,14 @@ def _vggt_worker_entrypoint(
 
         from app.services.vggt_runner import run_vggt_inference
 
-        success = run_vggt_inference(session_dir, force_recompute=force_recompute)
+        if prefer_server_vio is None:
+            success = run_vggt_inference(session_dir, force_recompute=force_recompute)
+        else:
+            success = run_vggt_inference(
+                session_dir,
+                force_recompute=force_recompute,
+                prefer_server_vio=prefer_server_vio,
+            )
         dur = time.time() - t0
         err = None if success else "run_vggt_inference returned False"
         result_queue.put({"success": bool(success), "duration_s": dur, "error": err})
@@ -186,6 +215,7 @@ class ParallelVGGTWorker:
         force_recompute: bool = False,
         timeout_s: Optional[float] = None,
         device_id: Optional[int] = None,
+        prefer_server_vio: Optional[bool] = None,
     ):
         self.session_dir = session_dir
         self.force_recompute = force_recompute
@@ -193,6 +223,7 @@ class ParallelVGGTWorker:
             timeout_s if timeout_s is not None else get_parallel_reconstruction_timeout_s()
         )
         self.device_id = device_id if device_id is not None else getattr(settings, "CUDA_DEVICE_ID", 0)
+        self.prefer_server_vio = prefer_server_vio
         self._ctx = mp.get_context("spawn")
         self._queue: Optional[Any] = None
         self._proc: Optional[mp.Process] = None
@@ -206,9 +237,15 @@ class ParallelVGGTWorker:
         if self._started:
             return
         self._queue = self._ctx.Queue()
+        process_kwargs = (
+            {"prefer_server_vio": self.prefer_server_vio}
+            if self.prefer_server_vio is not None
+            else {}
+        )
         self._proc = self._ctx.Process(
             target=_vggt_worker_entrypoint,
             args=(self.session_dir, self.force_recompute, self._queue, self.device_id),
+            kwargs=process_kwargs,
             name="ParallelVGGTWorker",
         )
         self._proc.start()

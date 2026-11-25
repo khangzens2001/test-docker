@@ -7,6 +7,12 @@ from app.services.vio_core.math_utils import skew_symmetric
 from app.services.vio_core.spad_depth_fusion import compute_vl53l8cx_rays
 
 
+SPAD_FACTORY_SCALE_SIGMA: float = 0.025  # VL53L8CX datasheet factory scale 1-sigma (matches 0.02 + 0.03*d)
+SPAD_SCALE_CORR_TIME_S: float = 1.0      # Continuous-time correlation horizon (seconds)
+SPAD_SCALE_DT_MIN_S: float = 0.015       # Upper camera rate cap (~67 Hz)
+SPAD_SCALE_DT_MAX_S: float = 0.10        # Lower rate cap (~10 Hz) to prevent variance collapse across pauses
+
+
 def compute_adaptive_ray_noise(depth: float, alpha_deg: float = 1.0) -> float:
     """Compute adaptive ray noise model R_lidar(alpha, d) = sigma_range^2 + (d * tan(alpha))^2.
 
@@ -155,6 +161,50 @@ def build_spad_lidar_constraint(
     r_var = compute_adaptive_ray_noise(d_spad, alpha_deg)
     R_cov = np.array([[r_var]], dtype=np.float64)
 
+    return y, H, R_cov
+
+
+def build_spad_scale_prior_constraint(
+    state: NominalState,
+    dt_cam: float,
+    *,
+    target_scale: float = 1.0,
+    sigma_factory: float = SPAD_FACTORY_SCALE_SIGMA,
+    tau_corr_s: float = SPAD_SCALE_CORR_TIME_S,
+    dt_min_s: float = SPAD_SCALE_DT_MIN_S,
+    dt_max_s: float = SPAD_SCALE_DT_MAX_S,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build pause-clamped continuous-time factory scale prior constraint for SPAD LiDAR state.sl.
+
+    Enforces an FPS-invariant information rate 1 / (sigma_factory^2 * tau_corr_s) per second
+    within dt_cam in [dt_min_s, dt_max_s], preventing multi-second tracking pauses from
+    collapsing measurement variance and kicking position via Cov(p, sl).
+
+    Args:
+        state (NominalState): Current 23D ESKF nominal state.
+        dt_cam (float): Camera frame interval in seconds.
+        target_scale (float): Factory nominal SPAD scale target (default: 1.0).
+        sigma_factory (float): 1-sigma factory scale uncertainty over tau_corr_s.
+        tau_corr_s (float): Continuous-time correlation horizon in seconds.
+        dt_min_s (float): Lower bound clamp on camera frame interval in seconds.
+        dt_max_s (float): Upper bound clamp on camera frame interval in seconds.
+
+    Returns:
+        Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            - y: Residual (1,) = target_scale - state.sl
+            - H: Jacobian (1, 23) with H[0, I.SL] = 1.0
+            - R_cov: Covariance matrix (1, 1)
+    """
+    dt_lo = max(float(dt_min_s), 1e-6)
+    dt_hi = max(float(dt_max_s), dt_lo)
+    dt_raw = float(dt_cam) if np.isfinite(dt_cam) and dt_cam > 0.0 else dt_lo
+    dt_eff = min(max(dt_raw, dt_lo), dt_hi)
+
+    sigma_frame = float(sigma_factory) * float(np.sqrt(max(float(tau_corr_s), 1e-9) / dt_eff))
+    y = np.array([float(target_scale) - float(state.sl)], dtype=np.float64)
+    H = np.zeros((1, I.DIM), dtype=np.float64)
+    H[0, I.SL] = 1.0
+    R_cov = np.array([[sigma_frame ** 2]], dtype=np.float64)
     return y, H, R_cov
 
 

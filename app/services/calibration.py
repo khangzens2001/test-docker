@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 import json
 import logging
+import math
 import os
 import threading
 import warnings
@@ -2178,6 +2180,9 @@ EM_SIGMA0_M = 0.012
 EM_SIGMA_SLOPE = 0.008
 EM_TRUST_T_M = 0.05
 EM_TRUST_R_DEG = 5.0
+EM_MKF_MAX_RESIDUAL_RMS_M = 0.035
+EM_MKF_MAX_REPROJ_PX = 8.0
+EM_MKF_MIN_REL_IMPROVEMENT = 0.05
 EM_RANSAC_DIST_M = 0.025
 EM_DEPTH_SAMPLE_STRIDE = 4
 EM_MIN_TOF_HITS = 40
@@ -2463,6 +2468,48 @@ def planes_are_observable(planes: list[dict]) -> bool:
     return True
 
 
+def _has_diverse_plane_pair(
+    planes: list[dict],
+    counts: list[int] | None = None,
+    *,
+    min_count: int = EM_MIN_INLIERS_PER_PLANE,
+    max_normal_dot: float = EM_MAX_NORMAL_DOT,
+) -> bool:
+    """Return True if at least two planes meeting min_count have |dot(n_i, n_j)| <= max_normal_dot."""
+    if counts is None:
+        counts = [int(p.get("inlier_count", 0)) for p in planes]
+    normals: list[np.ndarray] = []
+    for plane, count in zip(planes, counts):
+        if int(count) < int(min_count):
+            continue
+        n = np.asarray(plane.get("n", []), dtype=np.float64)
+        if n.shape != (3,) or not np.all(np.isfinite(n)):
+            continue
+        n_norm = float(np.linalg.norm(n))
+        if n_norm < 1e-12:
+            continue
+        normals.append(n / n_norm)
+    if len(normals) < 2:
+        return False
+    dot_limit = float(max_normal_dot)
+    for i in range(len(normals)):
+        for j in range(i + 1, len(normals)):
+            if abs(float(np.dot(normals[i], normals[j]))) <= dot_limit:
+                return True
+    return False
+
+
+def planes_have_rotational_diversity(
+    planes: list[dict], max_normal_dot: float = EM_MAX_NORMAL_DOT
+) -> bool:
+    """Return True if at least two well-supported planes constrain the 3-DoF rotational subspace."""
+    return _has_diverse_plane_pair(
+        planes,
+        min_count=EM_MIN_INLIERS_PER_PLANE,
+        max_normal_dot=max_normal_dot,
+    )
+
+
 def _deterministic_segment_plane(
     pts: np.ndarray,
     distance_threshold: float,
@@ -2653,10 +2700,46 @@ def _compute_reprojection_error_px(
         return None
 
 
+def _scaled_hessian_cond(J_geom: np.ndarray) -> float:
+    """Return condition number of diagonally scaled normal matrix J^T J."""
+    if J_geom.ndim != 2 or J_geom.shape[0] == 0 or J_geom.shape[1] == 0:
+        return float("inf")
+    M = J_geom.T @ J_geom
+    diag_M = np.diag(M)
+    if not np.all(np.isfinite(diag_M)) or float(np.min(diag_M)) <= 1e-12:
+        return float("inf")
+    d = np.sqrt(diag_M)
+    D = np.diag(1.0 / d)
+    M_scaled = D @ M @ D
+    w_eigs = np.linalg.eigvalsh(M_scaled)
+    lam_max = float(np.max(np.abs(w_eigs)))
+    lam_min = float(np.min(np.abs(w_eigs)))
+    return lam_max / max(lam_min, 1e-12)
+
+
+def _huber_pseudo_residual(
+    r: np.ndarray, delta: float = EM_HUBER_DELTA_M
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return IRLS-equivalent Huber pseudo-residual and Jacobian scale factors."""
+    abs_r = np.abs(r)
+    e_r = np.where(
+        abs_r <= delta,
+        r,
+        np.sign(r) * np.sqrt(np.maximum(0.0, 2.0 * delta * abs_r - delta**2)),
+    )
+    scale = np.where(
+        abs_r <= delta,
+        1.0,
+        delta / np.maximum(np.abs(e_r), 1e-12),
+    )
+    return e_r, scale
+
+
 def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None = None) -> dict:
     T0 = np.asarray(T0, dtype=np.float64)
     R = _svd_so3(T0[:3, :3].copy())
     t = T0[:3, 3].copy()
+    t0_init = T0[:3, 3].copy()
     base = {
         "T": T0.copy(),
         "accepted": False,
@@ -2664,12 +2747,14 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None =
         "residual_rms": None,
         "residual_rms_T0": None,
         "cond_M": None,
+        "cond_M_rot": None,
+        "rotational_subspace_only": False,
         "iterations": 0,
         "inliers_per_plane": [int(p.get("inlier_count", 0)) for p in planes],
         "delta_t_m": 0.0,
         "delta_r_deg": 0.0,
     }
-    if not planes_are_observable(planes) or len(X) < EM_MIN_TOF_HITS:
+    if not planes_have_rotational_diversity(planes) or len(X) < EM_MIN_TOF_HITS:
         base["reason"] = "unobservable"
         return base
     idx0, r0, w0, keep0, _ = _assign(X, ray_dirs, distances, planes, R, t)
@@ -2686,84 +2771,143 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None =
         return T
 
     ds = np.array([p["d"] for p in planes], dtype=np.float64)
-    last_cond = None
+    last_cond: float | None = None
+    last_cond_rot: float | None = None
+    trihedral_ok = planes_are_observable(planes)
+    rotational_subspace_only = not trihedral_ok
+    max_rot_pair_dot = max(EM_MAX_NORMAL_DOT, 0.85)
+    reg_t_em = 1.0
+
     for it in range(EM_MAX_ITERS):
         idx, r, w, keep, n_asg = _assign(X, ray_dirs, distances, planes, R, t)
         if int(np.count_nonzero(keep)) < EM_MIN_TOF_HITS:
             base["reason"] = "too_few_tof"
+            base["cond_M"] = last_cond
+            base["cond_M_rot"] = last_cond_rot
+            base["rotational_subspace_only"] = bool(rotational_subspace_only)
             base["T"] = T0.copy()
             base["iterations"] = it
             return base
         Xk, wk, nk = X[keep], w[keep], n_asg[keep]
+        sqrt_wk = np.sqrt(wk)
         RX = Xk @ R.T
         d_asg = ds[idx[keep]]
-        t0_init = T0[:3, 3]
-        reg_t_em = 1.0
 
-        def fun(x):
-            tau, omega = x[:3], x[3:]
-            Rd = Rotation.from_rotvec(omega).as_matrix() @ R
-            td = t + tau
-            p = Xk @ Rd.T + td
-            r = np.sum(nk * p, axis=1) - d_asg
-            abs_r = np.abs(r)
-            e_r = np.where(
-                abs_r <= EM_HUBER_DELTA_M,
-                r,
-                np.sign(r) * np.sqrt(np.maximum(0.0, 2.0 * EM_HUBER_DELTA_M * abs_r - EM_HUBER_DELTA_M**2)),
-            )
-            res_data = e_r * np.sqrt(wk)
-            res_reg = (td - t0_init) * np.sqrt(reg_t_em)
-            return np.concatenate([res_data, res_reg])
+        def _eval_6dof_geom_jac(R_cur: np.ndarray, t_cur: np.ndarray) -> np.ndarray:
+            RX_cur = Xk @ R_cur.T
+            p_cur = RX_cur + t_cur
+            r_cur = np.sum(nk * p_cur, axis=1) - d_asg
+            _, scale_cur = _huber_pseudo_residual(r_cur)
+            w_scale = (sqrt_wk * scale_cur)[:, None]
+            J_geom = np.zeros((len(Xk), 6), dtype=np.float64)
+            J_geom[:, :3] = nk * w_scale
+            J_geom[:, 3:] = np.cross(RX_cur, nk) * w_scale
+            return J_geom
 
-        def jac(x):
-            tau, omega = x[:3], x[3:]
-            Rd = Rotation.from_rotvec(omega).as_matrix() @ R
-            td = t + tau
-            p = Xk @ Rd.T + td
-            r = np.sum(nk * p, axis=1) - d_asg
-            abs_r = np.abs(r)
-            e_r = np.where(
-                abs_r <= EM_HUBER_DELTA_M,
-                r,
-                np.sign(r) * np.sqrt(np.maximum(0.0, 2.0 * EM_HUBER_DELTA_M * abs_r - EM_HUBER_DELTA_M**2)),
-            )
-            scale = np.where(
-                abs_r <= EM_HUBER_DELTA_M,
-                1.0,
-                EM_HUBER_DELTA_M / np.maximum(np.abs(e_r), 1e-12),
-            )
-            J = np.zeros((len(Xk) + 3, 6))
-            J[:len(Xk), :3] = nk * (np.sqrt(wk) * scale)[:, None]
-            J[:len(Xk), 3:] = np.cross(RX, nk) * (np.sqrt(wk) * scale)[:, None]
-            J[len(Xk):, :3] = np.eye(3) * np.sqrt(reg_t_em)
-            return J
+        J0_geom = _eval_6dof_geom_jac(R, t)
 
-        J0_geom = jac(np.zeros(6))[:len(Xk)]
-        M = J0_geom.T @ J0_geom
-        d = np.sqrt(np.maximum(np.diag(M), 1e-12))
-        D = np.diag(1.0 / d)
-        M_scaled = D @ M @ D
-        w_eigs = np.linalg.eigvalsh(M_scaled)
-        lam_max = float(np.max(np.abs(w_eigs)))
-        lam_min = float(np.min(np.abs(w_eigs)))
-        last_cond = lam_max / max(lam_min, 1e-12)
-        if not np.isfinite(last_cond) or last_cond >= EM_MAX_COND:
+        if not rotational_subspace_only and trihedral_ok:
+            last_cond = _scaled_hessian_cond(J0_geom)
+            if np.isfinite(last_cond) and last_cond < EM_MAX_COND:
+                def fun_6dof(x):
+                    tau, omega = x[:3], x[3:]
+                    Rd = Rotation.from_rotvec(omega).as_matrix() @ R
+                    td = t + tau
+                    p = Xk @ Rd.T + td
+                    r_loc = np.sum(nk * p, axis=1) - d_asg
+                    e_r, _ = _huber_pseudo_residual(r_loc)
+                    res_data = e_r * sqrt_wk
+                    res_reg = (td - t0_init) * np.sqrt(reg_t_em)
+                    return np.concatenate([res_data, res_reg])
+
+                def jac_6dof(x):
+                    tau, omega = x[:3], x[3:]
+                    Rd = Rotation.from_rotvec(omega).as_matrix() @ R
+                    td = t + tau
+                    J = np.zeros((len(Xk) + 3, 6), dtype=np.float64)
+                    J[:len(Xk), :] = _eval_6dof_geom_jac(Rd, td)
+                    J[len(Xk):, :3] = np.eye(3) * np.sqrt(reg_t_em)
+                    return J
+
+                sol = least_squares(
+                    fun_6dof, np.zeros(6), jac=jac_6dof, loss="linear", max_nfev=40
+                )
+                tau = sol.x[:3]
+                omega = sol.x[3:]
+                R = Rotation.from_rotvec(omega).as_matrix() @ R
+                t = t + tau
+                base["iterations"] = it + 1
+                if np.linalg.norm(tau) < 1e-3 and np.degrees(np.linalg.norm(omega)) < 0.05:
+                    break
+                continue
+
+            # 6-DoF ill-conditioned: reset translation to prior and lock 3-DoF rotational subspace
+            rotational_subspace_only = True
+            if not np.allclose(t, t0_init, atol=0.0, rtol=0.0):
+                t = t0_init.copy()
+                idx, r, w, keep, n_asg = _assign(X, ray_dirs, distances, planes, R, t)
+                if int(np.count_nonzero(keep)) < EM_MIN_TOF_HITS:
+                    base["reason"] = "too_few_tof"
+                    base["cond_M"] = last_cond
+                    base["cond_M_rot"] = last_cond_rot
+                    base["rotational_subspace_only"] = True
+                    base["T"] = T0.copy()
+                    base["iterations"] = it
+                    return base
+                Xk, wk, nk = X[keep], w[keep], n_asg[keep]
+                sqrt_wk = np.sqrt(wk)
+                RX = Xk @ R.T
+                d_asg = ds[idx[keep]]
+                J0_geom = _eval_6dof_geom_jac(R, t)
+            else:
+                t = t0_init.copy()
+
+        # 3-DoF rotational subspace optimization (translation locked strictly to t0_init)
+        t = t0_init.copy()
+        active_counts = [int(np.sum((idx == i) & keep)) for i in range(len(planes))]
+        if not _has_diverse_plane_pair(
+            planes, active_counts, min_count=1, max_normal_dot=max_rot_pair_dot
+        ):
             base["reason"] = "ill_conditioned"
             base["cond_M"] = last_cond
+            base["cond_M_rot"] = last_cond_rot
+            base["rotational_subspace_only"] = True
             base["iterations"] = it
             base["T"] = T0.copy()
             return base
-        sol = least_squares(
-            fun, np.zeros(6), jac=jac, loss="linear", max_nfev=40
+
+        last_cond_rot = _scaled_hessian_cond(J0_geom[:, 3:6])
+        if not np.isfinite(last_cond_rot) or last_cond_rot >= EM_MAX_COND:
+            base["reason"] = "ill_conditioned"
+            base["cond_M"] = last_cond
+            base["cond_M_rot"] = last_cond_rot
+            base["rotational_subspace_only"] = True
+            base["iterations"] = it
+            base["T"] = T0.copy()
+            return base
+
+        def fun_rot(omega):
+            Rd = Rotation.from_rotvec(omega).as_matrix() @ R
+            p = Xk @ Rd.T + t
+            r_loc = np.sum(nk * p, axis=1) - d_asg
+            e_r, _ = _huber_pseudo_residual(r_loc)
+            return e_r * sqrt_wk
+
+        def jac_rot(omega):
+            Rd = Rotation.from_rotvec(omega).as_matrix() @ R
+            p = Xk @ Rd.T + t
+            r_loc = np.sum(nk * p, axis=1) - d_asg
+            _, scale_cur = _huber_pseudo_residual(r_loc)
+            return np.cross(Xk @ Rd.T, nk) * (sqrt_wk * scale_cur)[:, None]
+
+        sol_rot = least_squares(
+            fun_rot, np.zeros(3), jac=jac_rot, loss="linear", max_nfev=40
         )
-        tau = sol.x[:3]
-        omega = sol.x[3:]
-        Rd = Rotation.from_rotvec(omega).as_matrix() @ R
-        R = Rd
-        t = t + tau
+        omega = sol_rot.x
+        R = Rotation.from_rotvec(omega).as_matrix() @ R
+        t = t0_init.copy()
         base["iterations"] = it + 1
-        if np.linalg.norm(tau) < 1e-3 and np.degrees(np.linalg.norm(omega)) < 0.05:
+        if np.degrees(np.linalg.norm(omega)) < 0.05:
             break
 
     T_star = pack(R, t)
@@ -2788,6 +2932,8 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None =
         "reprojection_error_px_Tstar": reproj_Tstar,
         "reprojection_residual_px": reproj_Tstar,
         "cond_M": last_cond,
+        "cond_M_rot": last_cond_rot,
+        "rotational_subspace_only": bool(rotational_subspace_only),
         "inliers_per_plane": counts,
         "delta_t_m": dt,
         "delta_r_deg": dr,
@@ -2796,7 +2942,17 @@ def em_point_to_plane(X, ray_dirs, distances, planes, T0, K: np.ndarray | None =
         base["reason"] = "trust_or_residual"
         base["T"] = T0.copy()
         return base
-    if min(counts) < EM_MIN_TOF_INLIERS_PER_PLANE or sum(counts) < EM_MIN_TOF_HITS:
+    if rotational_subspace_only:
+        if sum(counts) < EM_MIN_TOF_HITS or not _has_diverse_plane_pair(
+            planes,
+            counts,
+            min_count=EM_MIN_TOF_INLIERS_PER_PLANE,
+            max_normal_dot=max_rot_pair_dot,
+        ):
+            base["reason"] = "inliers"
+            base["T"] = T0.copy()
+            return base
+    elif min(counts) < EM_MIN_TOF_INLIERS_PER_PLANE or sum(counts) < EM_MIN_TOF_HITS:
         base["reason"] = "inliers"
         base["T"] = T0.copy()
         return base
@@ -2953,17 +3109,161 @@ def extract_camera_planes_from_trihedral_depth(
     if len(raw_planes) <= 1:
         return raw_planes
     selected: list[dict] = [raw_planes[0]]
+    selected_ids: set[int] = {id(raw_planes[0])}
     for cand in raw_planes[1:]:
         n_c = np.asarray(cand["n"], dtype=np.float64)
         if all(abs(float(np.dot(n_c, np.asarray(p["n"], dtype=np.float64)))) <= 0.65 for p in selected):
             selected.append(cand)
+            selected_ids.add(id(cand))
         if len(selected) >= EM_MAX_PLANES:
             break
-    if len(selected) < len(raw_planes):
+    if len(selected) < EM_MAX_PLANES:
         for cand in raw_planes:
-            if cand not in selected and len(selected) < EM_MAX_PLANES:
+            if id(cand) in selected_ids:
+                continue
+            n_c = np.asarray(cand["n"], dtype=np.float64)
+            d_c = float(cand["d"])
+            parallel_ok = True
+            for p in selected:
+                dot = float(np.dot(n_c, np.asarray(p["n"], dtype=np.float64)))
+                if abs(dot) > 0.65:
+                    if abs(d_c - math.copysign(1.0, dot) * float(p["d"])) < 0.06:
+                        parallel_ok = False
+                        break
+            if parallel_ok:
                 selected.append(cand)
+                selected_ids.add(id(cand))
+            if len(selected) >= EM_MAX_PLANES:
+                break
     return selected
+
+
+def _reset_depth_service_transient_kf_state(depth_service: object | None) -> None:
+    """Clear transient per-keyframe anchor/semantic state on depth_service without touching _rel_depth_cache."""
+    if depth_service is None:
+        return
+    lock_fn = getattr(depth_service, "_get_cache_lock", None)
+    lock = lock_fn() if callable(lock_fn) else None
+    ctx = lock if lock is not None else nullcontext()
+    with ctx:
+        if hasattr(depth_service, "_last_anchored_kf"):
+            depth_service._last_anchored_kf = None
+        if hasattr(depth_service, "_anchored_kfs"):
+            if isinstance(depth_service._anchored_kfs, list):
+                depth_service._anchored_kfs.clear()
+            else:
+                depth_service._anchored_kfs = []
+        if hasattr(depth_service, "_last_semantic_kf"):
+            depth_service._last_semantic_kf = None
+    set_fb = getattr(depth_service, "_set_unanchored_fallback", None)
+    if callable(set_fb):
+        set_fb(False)
+
+
+def _clear_depth_cache_on_accept(depth_service: object | None) -> None:
+    """Clear pre-calibration DepthOR caches cleanly once refined extrinsics are accepted."""
+    if depth_service is None:
+        return
+    clear_fn = getattr(depth_service, "clear_cache", None)
+    if not callable(clear_fn):
+        return
+    try:
+        clear_fn(keep_rel_depth=False)
+    except TypeError:
+        clear_fn()
+
+
+def _run_unwarped_depth_for_calibration(
+    depth_service: object,
+    rgb_img: np.ndarray,
+    sparse_tof: np.ndarray,
+    K: np.ndarray,
+    *,
+    g_cam: np.ndarray | None = None,
+    z_max_ghost: float | None = None,
+    sparse_status: np.ndarray | None = None,
+    rgb_path: str | None = None,
+) -> np.ndarray | None:
+    """Call depth_service.run_depthor_plus without bilateral warping, planar inpainting, or cache leakage."""
+    call_variants = (
+        {
+            "g_cam": g_cam,
+            "z_max_ghost": z_max_ghost,
+            "sparse_status": sparse_status,
+            "rgb_path": rgb_path,
+            "apply_bilateral_scale_field": False,
+            "apply_planar_inpaint": False,
+        },
+        {
+            "g_cam": g_cam,
+            "z_max_ghost": z_max_ghost,
+            "sparse_status": sparse_status,
+            "rgb_path": rgb_path,
+            "apply_bilateral_scale_field": False,
+        },
+        {
+            "g_cam": g_cam,
+            "z_max_ghost": z_max_ghost,
+            "sparse_status": sparse_status,
+            "rgb_path": rgb_path,
+        },
+        {
+            "g_cam": g_cam,
+            "z_max_ghost": z_max_ghost,
+            "rgb_path": rgb_path,
+        },
+    )
+    for kw in call_variants:
+        try:
+            return depth_service.run_depthor_plus(rgb_img, sparse_tof, K, **kw)
+        except TypeError:
+            continue
+    return depth_service.run_depthor_plus(rgb_img, sparse_tof, K)
+
+
+def _format_mkf_fallback_diag(
+    mkf: dict | None,
+    *,
+    mkf_observable_accepted: bool,
+    kept_dwell_rot: bool = False,
+) -> dict:
+    """Format multi-keyframe fallback diagnostics, preserving candidate rejection telemetry."""
+    if mkf is None:
+        return {
+            "attempted": True,
+            "accepted": False,
+            "reason": "insufficient_keyframes_or_points",
+            "delta_r_deg": None,
+            "delta_t_m": None,
+            "candidate_delta_r_deg": None,
+            "candidate_delta_t_m": None,
+            "candidate_rms": None,
+            "residual_rms_T0": None,
+            "residual_rms_Tstar": None,
+            "cond_M_geom": None,
+            "cond_M_rot": None,
+        }
+    reason = "kept_dwell_rotational_subspace" if kept_dwell_rot else mkf.get("reason")
+    if not kept_dwell_rot and not mkf_observable_accepted and reason is None:
+        reason = "unobservable_geometry"
+    cand_dr = mkf.get("candidate_delta_r_deg")
+    cand_dt = mkf.get("candidate_delta_t_m")
+    dr_val = cand_dr if (not mkf_observable_accepted and cand_dr is not None) else mkf.get("delta_r_deg")
+    dt_val = cand_dt if (not mkf_observable_accepted and cand_dt is not None) else mkf.get("delta_t_m")
+    return {
+        "attempted": True,
+        "accepted": bool(mkf_observable_accepted),
+        "reason": reason,
+        "delta_r_deg": dr_val,
+        "delta_t_m": dt_val,
+        "candidate_delta_r_deg": cand_dr if cand_dr is not None else mkf.get("delta_r_deg"),
+        "candidate_delta_t_m": cand_dt if cand_dt is not None else mkf.get("delta_t_m"),
+        "candidate_rms": mkf.get("candidate_rms"),
+        "residual_rms_T0": mkf.get("residual_rms_T0"),
+        "residual_rms_Tstar": mkf.get("residual_rms_Tstar"),
+        "cond_M_geom": mkf.get("cond_M_geom"),
+        "cond_M_rot": mkf.get("cond_M_rot"),
+    }
 
 
 def clamp_extrinsics_translation_ball(
@@ -3118,160 +3418,149 @@ class MultiKeyframePlaneCalibration:
         R_prior = _svd_so3(self.T_prior[:3, :3].copy())
         t_prior = self.T_prior[:3, 3].copy()
 
-        for kf in sampled_kfs:
-            rgb_path = kf.get("_rgb_path") or kf.get("rgb_path")
-            rgb_img = cv2.imread(rgb_path) if (rgb_path and cv2 is not None) else None
-            if rgb_img is not None:
-                rgb_img = cv2.cvtColor(rgb_img, cv2.COLOR_BGR2RGB)
+        try:
+            for kf in sampled_kfs:
+                rgb_path = kf.get("_rgb_path") or kf.get("rgb_path")
+                rgb_img = cv2.imread(rgb_path) if (rgb_path and cv2 is not None) else None
+                if rgb_img is not None:
+                    rgb_img = cv2.cvtColor(rgb_img, cv2.COLOR_BGR2RGB)
 
-            row = lookup_lidar_row(
-                lidar_df, kf.get("frame"), kf.get("device_timestamp_ns"), frame_index=frame_index
-            )
-            if row is None:
-                continue
-            li = lidar_df.index.get_loc(row.name)
-            if not isinstance(li, (int, np.integer)):
-                li = int(np.min(np.atleast_1d(li)))
-            X_k, dist_k, rdir_k = gather_dwell_tof_points(
-                lidar_df, [int(li)], rays_arr, flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
-            )
-            if len(X_k) < 12:
-                continue
+                row = lookup_lidar_row(
+                    lidar_df, kf.get("frame"), kf.get("device_timestamp_ns"), frame_index=frame_index
+                )
+                if row is None:
+                    continue
+                li = lidar_df.index.get_loc(row.name)
+                if not isinstance(li, (int, np.integer)):
+                    li = int(np.min(np.atleast_1d(li)))
+                X_k, dist_k, rdir_k = gather_dwell_tof_points(
+                    lidar_df, [int(li)], rays_arr, flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                )
+                if len(X_k) < 12:
+                    continue
 
-            T_wc_k = self._pose_matrix_from_dict(kf)
-            if T_wc_k is not None and not np.allclose(session_R_dc, np.eye(3)):
-                T_wc_k = T_wc_k.copy()
-                T_wc_k[:3, :3] = T_wc_k[:3, :3] @ session_R_dc
-            window_frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
-                (np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), X_k, dist_k, rdir_k)
-            ]
+                T_wc_k = self._pose_matrix_from_dict(kf)
+                if T_wc_k is not None and not np.allclose(session_R_dc, np.eye(3)):
+                    T_wc_k = T_wc_k.copy()
+                    T_wc_k[:3, :3] = T_wc_k[:3, :3] @ session_R_dc
+                window_frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+                    (np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), X_k, dist_k, rdir_k)
+                ]
 
-            # Gather nearby frames within +/- 800 ms using relative camera pose T_{c_k c_m}
-            kf_ts = kf.get("device_timestamp_ns")
-            if T_wc_k is not None and kf_ts is not None and len(pose_ts_arr) > 1:
-                T_ck_w = np.linalg.inv(T_wc_k)
-                dt_ns = np.abs(pose_ts_arr - int(float(kf_ts)))
-                near_idx = np.flatnonzero((dt_ns > 20_000_000) & (dt_ns <= 800_000_000))
-                if len(near_idx) > 6:
-                    sel = np.linspace(0, len(near_idx) - 1, 6, dtype=int)
-                    near_idx = near_idx[sel]
-                used_li = {int(li)}
-                for ni in near_idx:
-                    ts_m, T_wc_m, frm_m = pose_records[int(ni)]
-                    row_m = lookup_lidar_row(lidar_df, frm_m, ts_m, frame_index=frame_index)
-                    if row_m is None:
-                        continue
-                    li_m = lidar_df.index.get_loc(row_m.name)
-                    if not isinstance(li_m, (int, np.integer)):
-                        li_m = int(np.min(np.atleast_1d(li_m)))
-                    if int(li_m) in used_li:
-                        continue
-                    used_li.add(int(li_m))
-                    X_m, dist_m, rdir_m = gather_dwell_tof_points(
-                        lidar_df, [int(li_m)], rays_arr, flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
-                    )
-                    if len(X_m) < 12:
-                        continue
-                    T_ck_cm = T_ck_w @ T_wc_m
-                    R_ck_cm = T_ck_cm[:3, :3]
-                    t_ck_cm = T_ck_cm[:3, 3]
-                    if float(np.linalg.norm(t_ck_cm)) <= 0.50:
-                        window_frames.append((R_ck_cm, t_ck_cm, X_m, dist_m, rdir_m))
-
-            planes_k = []
-            if rgb_img is not None and depth_service is not None and hasattr(depth_service, "run_depthor_plus"):
-                try:
-                    h, w = rgb_img.shape[:2]
-                    dists_raw = np.array([float(row.get(f"distance_{i}", np.nan)) for i in range(64)], dtype=np.float64)
-                    sparse_status = None
-                    if all(f"status_{i}" in row.index for i in range(64)):
-                        stats_raw = np.array([float(row.get(f"status_{i}", 0.0)) for i in range(64)], dtype=np.float64)
-                        sparse_tof, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
-                            dists_raw, stats_raw, rays_arr, self.T_prior, K, h, w,
-                            flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                # Gather nearby frames within +/- 800 ms using relative camera pose T_{c_k c_m}
+                kf_ts = kf.get("device_timestamp_ns")
+                if T_wc_k is not None and kf_ts is not None and len(pose_ts_arr) > 1:
+                    T_ck_w = np.linalg.inv(T_wc_k)
+                    dt_ns = np.abs(pose_ts_arr - int(float(kf_ts)))
+                    near_idx = np.flatnonzero((dt_ns > 20_000_000) & (dt_ns <= 800_000_000))
+                    if len(near_idx) > 6:
+                        sel = np.linspace(0, len(near_idx) - 1, 6, dtype=int)
+                        near_idx = near_idx[sel]
+                    used_li = {int(li)}
+                    for ni in near_idx:
+                        ts_m, T_wc_m, frm_m = pose_records[int(ni)]
+                        row_m = lookup_lidar_row(lidar_df, frm_m, ts_m, frame_index=frame_index)
+                        if row_m is None:
+                            continue
+                        li_m = lidar_df.index.get_loc(row_m.name)
+                        if not isinstance(li_m, (int, np.integer)):
+                            li_m = int(np.min(np.atleast_1d(li_m)))
+                        if int(li_m) in used_li:
+                            continue
+                        used_li.add(int(li_m))
+                        X_m, dist_m, rdir_m = gather_dwell_tof_points(
+                            lidar_df, [int(li_m)], rays_arr, flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
                         )
-                    else:
-                        sparse_tof = project_lidar_frame_to_sparse_tof(
-                            dists_raw, rays_arr, self.T_prior, K, h, w,
-                            flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
-                        )
-                    g_cam = None
-                    if g_world is not None and all(k in kf for k in ("qx", "qy", "qz", "qw")):
-                        R_wc = Rotation.from_quat([kf["qx"], kf["qy"], kf["qz"], kf["qw"]]).as_matrix() @ session_R_dc
-                        g_cam = R_wc.T @ np.asarray(g_world, dtype=float)
-                    kf_rgb_path = (
-                        kf.get("_rgb_path")
-                        or kf.get("rgb_path")
-                        or kf.get("image_path")
-                        or kf.get("filename")
-                    )
+                        if len(X_m) < 12:
+                            continue
+                        T_ck_cm = T_ck_w @ T_wc_m
+                        R_ck_cm = T_ck_cm[:3, :3]
+                        t_ck_cm = T_ck_cm[:3, 3]
+                        if float(np.linalg.norm(t_ck_cm)) <= 0.50:
+                            window_frames.append((R_ck_cm, t_ck_cm, X_m, dist_m, rdir_m))
+
+                planes_k = []
+                if rgb_img is not None and depth_service is not None and hasattr(depth_service, "run_depthor_plus"):
                     try:
-                        dense = depth_service.run_depthor_plus(
+                        h, w = rgb_img.shape[:2]
+                        dists_raw = np.array([float(row.get(f"distance_{i}", np.nan)) for i in range(64)], dtype=np.float64)
+                        sparse_status = None
+                        if all(f"status_{i}" in row.index for i in range(64)):
+                            stats_raw = np.array([float(row.get(f"status_{i}", 0.0)) for i in range(64)], dtype=np.float64)
+                            sparse_tof, sparse_status = project_lidar_frame_to_sparse_tof_with_status(
+                                dists_raw, stats_raw, rays_arr, self.T_prior, K, h, w,
+                                flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                            )
+                        else:
+                            sparse_tof = project_lidar_frame_to_sparse_tof(
+                                dists_raw, rays_arr, self.T_prior, K, h, w,
+                                flip_h=self.flip_h, flip_v=self.flip_v, rot_deg=self.rot_deg
+                            )
+                        g_cam = None
+                        if g_world is not None and all(k in kf for k in ("qx", "qy", "qz", "qw")):
+                            R_wc = Rotation.from_quat([kf["qx"], kf["qy"], kf["qz"], kf["qw"]]).as_matrix() @ session_R_dc
+                            g_cam = R_wc.T @ np.asarray(g_world, dtype=float)
+                        _reset_depth_service_transient_kf_state(depth_service)
+                        dense = _run_unwarped_depth_for_calibration(
+                            depth_service,
                             rgb_img,
                             sparse_tof,
                             K,
                             g_cam=g_cam,
                             z_max_ghost=z_max_ghost,
                             sparse_status=sparse_status,
-                            rgb_path=kf_rgb_path,
+                            rgb_path=None,
                         )
-                    except TypeError:
-                        dense = depth_service.run_depthor_plus(
-                            rgb_img,
-                            sparse_tof,
-                            K,
-                            g_cam=g_cam,
-                            z_max_ghost=z_max_ghost,
-                            rgb_path=kf_rgb_path,
-                        )
-                    if dense is not None:
-                        planes_k = extract_camera_planes_from_trihedral_depth(dense, K)
-                except Exception:
-                    planes_k = []
+                        if dense is not None:
+                            planes_k = extract_camera_planes_from_trihedral_depth(dense, K)
+                    except Exception:
+                        planes_k = []
 
-            if not planes_k:
-                # Extract planes from the multi-frame accumulated dToF cloud in keyframe c_k
-                pts_ck_list = []
-                for R_rel, t_rel, X_m, _, _ in window_frames:
-                    p_cm = X_m @ R_prior.T + t_prior
-                    p_ck = p_cm @ R_rel.T + t_rel
-                    pts_ck_list.append(p_ck)
-                p_cam_window = np.vstack(pts_ck_list)
-                planes_k = extract_planes_from_sparse_tof_points(p_cam_window)
-            if not planes_k:
-                continue
+                if not planes_k:
+                    # Extract planes from the multi-frame accumulated dToF cloud in keyframe c_k
+                    pts_ck_list = []
+                    for R_rel, t_rel, X_m, _, _ in window_frames:
+                        p_cm = X_m @ R_prior.T + t_prior
+                        p_ck = p_cm @ R_rel.T + t_rel
+                        pts_ck_list.append(p_ck)
+                    p_cam_window = np.vstack(pts_ck_list)
+                    planes_k = extract_planes_from_sparse_tof_points(p_cam_window)
+                if not planes_k:
+                    continue
 
-            for pl in planes_k:
-                all_planes.append(pl)
-
-            # Pull planes (n_k, d_k) in c_k back to each frame c_m in window_frames:
-            # n'_{k,m} = R_{c_k c_m}^T n_k, d'_{k,m} = d_k - n_k^T t_{c_k c_m}
-            for R_rel, t_rel, X_m, dist_m, rdir_m in window_frames:
-                planes_m = []
                 for pl in planes_k:
-                    n_k = np.asarray(pl["n"], dtype=np.float64)
-                    d_k = float(pl["d"])
-                    n_m = R_rel.T @ n_k
-                    d_m = d_k - float(np.dot(n_k, t_rel))
-                    if d_m < 0.0:
-                        n_m = -n_m
-                        d_m = -d_m
-                    if d_m > 0.10:
-                        planes_m.append({"n": n_m, "d": d_m, "inlier_count": pl.get("inlier_count", 0)})
-                if not planes_m:
-                    continue
-                idx_m, r_m, w_m, keep_m, n_asg_m = _assign(
-                    X_m, rdir_m, dist_m, planes_m, R_prior, t_prior
-                )
-                total_candidates += int(len(X_m))
-                total_inliers += int(np.count_nonzero(keep_m))
-                if np.count_nonzero(keep_m) < 8:
-                    continue
-                ds_m = np.array([p["d"] for p in planes_m], dtype=np.float64)
-                all_X.append(X_m[keep_m])
-                all_n.append(n_asg_m[keep_m])
-                all_d.append(ds_m[idx_m[keep_m]])
-                all_w.append(w_m[keep_m])
+                    all_planes.append(pl)
+
+                # Pull planes (n_k, d_k) in c_k back to each frame c_m in window_frames:
+                # n'_{k,m} = R_{c_k c_m}^T n_k, d'_{k,m} = d_k - n_k^T t_{c_k c_m}
+                for R_rel, t_rel, X_m, dist_m, rdir_m in window_frames:
+                    planes_m = []
+                    for pl in planes_k:
+                        n_k = np.asarray(pl["n"], dtype=np.float64)
+                        d_k = float(pl["d"])
+                        n_m = R_rel.T @ n_k
+                        d_m = d_k - float(np.dot(n_k, t_rel))
+                        if d_m < 0.0:
+                            n_m = -n_m
+                            d_m = -d_m
+                        if d_m > 0.10:
+                            planes_m.append({"n": n_m, "d": d_m, "inlier_count": pl.get("inlier_count", 0)})
+                    if not planes_m:
+                        continue
+                    idx_m, r_m, w_m, keep_m, n_asg_m = _assign(
+                        X_m, rdir_m, dist_m, planes_m, R_prior, t_prior
+                    )
+                    total_candidates += int(len(X_m))
+                    total_inliers += int(np.count_nonzero(keep_m))
+                    if np.count_nonzero(keep_m) < 8:
+                        continue
+                    ds_m = np.array([p["d"] for p in planes_m], dtype=np.float64)
+                    all_X.append(X_m[keep_m])
+                    all_n.append(n_asg_m[keep_m])
+                    all_d.append(ds_m[idx_m[keep_m]])
+                    all_w.append(w_m[keep_m])
+        finally:
+            _reset_depth_service_transient_kf_state(depth_service)
 
         if not all_X:
             return None
@@ -3287,35 +3576,38 @@ class MultiKeyframePlaneCalibration:
         r0 = np.sum(n_pool * p0, axis=1) - d_pool
         rms_prior = float(np.sqrt(np.average(r0 ** 2, weights=w_pool)))
 
-        # Tikhonov-regularized 6-DoF Gauss-Newton refinement around T_prior
+        # Evaluate 6-DoF and 3-DoF rotational subspace conditioning before solving so
+        # rotation-only pools optimize solely over so(3) with zero translation drift.
         reg_t = 1.0 / (0.025 ** 2)
         reg_r = 1.0 / (np.radians(2.0) ** 2)
         RX = X_pool @ R_prior.T
+        _, scale0_mkf = _huber_pseudo_residual(r0)
+        J0_geom_mkf = np.hstack([n_pool, np.cross(RX, n_pool)]) * (np.sqrt(w_pool) * scale0_mkf)[:, None]
+        cond_M_geom = _scaled_hessian_cond(J0_geom_mkf)
+        cond_M_rot = _scaled_hessian_cond(J0_geom_mkf[:, 3:6])
+        mkf_full_6dof_obs = bool(np.isfinite(cond_M_geom) and cond_M_geom < EM_MAX_COND)
+        mkf_rot_obs = bool((not mkf_full_6dof_obs) and np.isfinite(cond_M_rot) and cond_M_rot < EM_MAX_COND)
+        obs_ok = bool(mkf_full_6dof_obs or mkf_rot_obs)
+
+        def _huber_data_residual(R_mat: np.ndarray, t_vec: np.ndarray) -> np.ndarray:
+            p = X_pool @ R_mat.T + t_vec
+            r = np.sum(n_pool * p, axis=1) - d_pool
+            e_r, _ = _huber_pseudo_residual(r)
+            return e_r * np.sqrt(w_pool)
 
         def fun_reg(x):
-            tau, omega = x[:3], x[3:]
-            Rd = Rotation.from_rotvec(omega).as_matrix() @ R_prior
-            td = t_prior + tau
-            p = X_pool @ Rd.T + td
-            r = np.sum(n_pool * p, axis=1) - d_pool
-            abs_r = np.abs(r)
-            e_r = np.where(
-                abs_r <= EM_HUBER_DELTA_M,
-                r,
-                np.sign(r) * np.sqrt(np.maximum(0.0, 2.0 * EM_HUBER_DELTA_M * abs_r - EM_HUBER_DELTA_M ** 2)),
-            )
-            res_data = e_r * np.sqrt(w_pool)
-            res_prior = np.concatenate([tau * np.sqrt(reg_t), omega * np.sqrt(reg_r)])
+            tau_v, omega_v = x[:3], x[3:]
+            Rd = Rotation.from_rotvec(omega_v).as_matrix() @ R_prior
+            td = t_prior + tau_v
+            res_data = _huber_data_residual(Rd, td)
+            res_prior = np.concatenate([tau_v * np.sqrt(reg_t), omega_v * np.sqrt(reg_r)])
             return np.concatenate([res_data, res_prior])
 
-        inlier_ratio = float(total_inliers) / float(max(total_candidates, 1))
-        sol = least_squares(fun_reg, np.zeros(6), loss="linear", max_nfev=35)
-        tau = sol.x[:3]
-        omega = sol.x[3:]
-        R_cand = _svd_so3(Rotation.from_rotvec(omega).as_matrix() @ R_prior)
-        t_cand_raw = t_prior + tau
-        dt_raw = float(np.linalg.norm(tau))
-        dr = float(np.degrees(np.linalg.norm(omega)))
+        def fun_rot_reg(omega_v):
+            Rd = Rotation.from_rotvec(omega_v).as_matrix() @ R_prior
+            res_data = _huber_data_residual(Rd, t_prior)
+            res_prior = omega_v * np.sqrt(reg_r)
+            return np.concatenate([res_data, res_prior])
 
         # Reference baseline for total drift relative to T0 (accounting for inverted 180-deg bootstrap if uncalibrated)
         R0_raw = self.T0[:3, :3]
@@ -3327,43 +3619,124 @@ class MultiKeyframePlaneCalibration:
         else:
             R_ref_t0 = _svd_so3(self.T0[:3, :3])
             t_ref_t0 = self.T0[:3, 3]
+        dt_prior_t0 = float(np.linalg.norm(t_prior - t_ref_t0))
 
-        dt_total_raw = float(np.linalg.norm(t_cand_raw - t_ref_t0))
-        dr_total_cand = _geodesic_deg(R_cand, R_ref_t0)
-
-        trust_ok = (
-            (dt_raw <= EM_TRUST_T_M)
-            and (dr <= EM_TRUST_R_DEG)
-            and (dt_total_raw <= EM_TRUST_T_M)
-            and (dr_total_cand <= EM_TRUST_R_DEG)
-        )
-        T_cand = np.eye(4, dtype=np.float64)
-        T_cand[:3, :3] = R_cand
-        T_cand[:3, 3] = t_cand_raw
-        T_clamped = clamp_extrinsics_translation_ball(
-            T_cand,
-            self.T_prior,
-            inlier_ratio=inlier_ratio,
-            max_radius_m=0.005,
-            min_inlier_ratio=0.35,
-        )
-        R_cand = T_clamped[:3, :3]
-        t_cand = T_clamped[:3, 3]
-        translation_clamped = bool(
-            inlier_ratio >= 0.35 and float(np.linalg.norm(t_cand_raw - t_prior)) > 0.005 + 1e-12
-        )
-        dt = float(np.linalg.norm(t_cand - t_prior))
-        dt_total_cand = float(np.linalg.norm(t_cand - t_ref_t0))
-
-        if trust_ok and inlier_ratio >= 0.35:
-            p_cand = X_pool @ R_cand.T + t_cand
-            r_cand = np.sum(n_pool * p_cand, axis=1) - d_pool
-            rms_cand = float(np.sqrt(np.average(r_cand ** 2, weights=w_pool)))
-            improved = rms_cand < rms_prior - 1e-6
+        inlier_ratio = float(total_inliers) / float(max(total_candidates, 1))
+        sol_rot2 = None
+        phase2_ran = False
+        if mkf_rot_obs:
+            sol = least_squares(fun_rot_reg, np.zeros(3), loss="linear", max_nfev=35)
+            tau = np.zeros(3, dtype=np.float64)
+            omega = sol.x
+            R_cand = _svd_so3(Rotation.from_rotvec(omega).as_matrix() @ R_prior)
+            t_cand = t_prior.copy()
+            translation_clamped = False
+            dt_raw = 0.0
+            dt_total_raw = dt_prior_t0
+            dt = 0.0
+            dt_total_cand = dt_prior_t0
+            dr = float(np.degrees(np.linalg.norm(omega)))
+            dr_total_cand = _geodesic_deg(R_cand, R_ref_t0)
+            trust_ok = (
+                (dt_prior_t0 <= EM_TRUST_T_M)
+                and (dr <= EM_TRUST_R_DEG)
+                and (dr_total_cand <= EM_TRUST_R_DEG)
+            )
         else:
-            improved = False
+            sol = least_squares(fun_reg, np.zeros(6), loss="linear", max_nfev=35)
+            tau_raw = sol.x[:3]
+            omega_raw = sol.x[3:]
+            R_cand = _svd_so3(Rotation.from_rotvec(omega_raw).as_matrix() @ R_prior)
+            t_cand_raw = t_prior + tau_raw
+            dt_raw = float(np.linalg.norm(tau_raw))
+            dr = float(np.degrees(np.linalg.norm(omega_raw)))
+            dt_total_raw = float(np.linalg.norm(t_cand_raw - t_ref_t0))
+            dr_total_cand = _geodesic_deg(R_cand, R_ref_t0)
 
-        if trust_ok and inlier_ratio >= 0.35 and improved:
+            T_cand = np.eye(4, dtype=np.float64)
+            T_cand[:3, :3] = R_cand
+            T_cand[:3, 3] = t_cand_raw
+            T_clamped = clamp_extrinsics_translation_ball(
+                T_cand,
+                self.T_prior,
+                inlier_ratio=inlier_ratio,
+                max_radius_m=0.005,
+                min_inlier_ratio=0.35,
+            )
+            R_cand = T_clamped[:3, :3]
+            t_cand = T_clamped[:3, 3]
+            translation_clamped = bool(inlier_ratio >= 0.35 and dt_raw > 0.005 + 1e-12)
+            dt = float(np.linalg.norm(t_cand - t_prior))
+            dt_total_cand = float(np.linalg.norm(t_cand - t_ref_t0))
+
+            if (
+                mkf_full_6dof_obs
+                and np.isfinite(cond_M_rot)
+                and cond_M_rot < EM_MAX_COND
+                and inlier_ratio >= 0.35
+                and dt_prior_t0 <= EM_TRUST_T_M
+                and translation_clamped
+            ):
+                def fun_rot_clamped(omega_v):
+                    Rd = Rotation.from_rotvec(omega_v).as_matrix() @ R_prior
+                    res_data = _huber_data_residual(Rd, t_cand)
+                    res_prior = omega_v * np.sqrt(reg_r)
+                    return np.concatenate([res_data, res_prior])
+
+                omega_init = (
+                    omega_raw
+                    if (dt_raw <= EM_TRUST_T_M and dr <= 2.0 * EM_TRUST_R_DEG)
+                    else np.zeros(3, dtype=np.float64)
+                )
+                sol_rot2 = least_squares(fun_rot_clamped, omega_init, loss="linear", max_nfev=35)
+                phase2_ran = True
+                omega = sol_rot2.x
+                R_cand = _svd_so3(Rotation.from_rotvec(omega).as_matrix() @ R_prior)
+                dr = float(np.degrees(np.linalg.norm(omega)))
+                dr_total_cand = _geodesic_deg(R_cand, R_ref_t0)
+                trust_ok = (
+                    (dt_total_cand <= EM_TRUST_T_M)
+                    and (dr <= EM_TRUST_R_DEG)
+                    and (dr_total_cand <= EM_TRUST_R_DEG)
+                )
+            else:
+                trust_ok = (
+                    (dt_raw <= EM_TRUST_T_M)
+                    and (dr <= EM_TRUST_R_DEG)
+                    and (dt_total_raw <= EM_TRUST_T_M)
+                    and (dr_total_cand <= EM_TRUST_R_DEG)
+                )
+
+        p_cand = X_pool @ R_cand.T + t_cand
+        r_cand = np.sum(n_pool * p_cand, axis=1) - d_pool
+        rms_cand = float(np.sqrt(np.average(r_cand ** 2, weights=w_pool)))
+        reproj_px_cand = _compute_reprojection_error_px(
+            X_pool, n_pool, d_pool, w_pool, R_cand, t_cand, K
+        )
+        candidate_dr_deg = float(dr_total_cand if dr_total_cand > 0 else dr)
+        candidate_dt_m = float(0.0 if mkf_rot_obs else (dt_total_cand if phase2_ran else dt_total_raw))
+
+        reproj_ok = (
+            reproj_px_cand is None
+            or not np.isfinite(float(reproj_px_cand))
+            or float(reproj_px_cand) <= EM_MKF_MAX_REPROJ_PX
+        )
+        residual_ok = bool(
+            np.isfinite(rms_cand)
+            and rms_cand <= EM_MKF_MAX_RESIDUAL_RMS_M
+            and reproj_ok
+        )
+        min_rel_needed = (
+            EM_MKF_MIN_REL_IMPROVEMENT
+            if (bool(self.extrinsics_calibrated) and candidate_dr_deg > 0.5)
+            else 0.0
+        )
+        improved = bool(
+            rms_cand < rms_prior - 1e-6
+            and rms_cand <= rms_prior * (1.0 - min_rel_needed) + 1e-9
+        )
+
+        if trust_ok and obs_ok and inlier_ratio >= 0.35 and residual_ok and improved:
             R_star = R_cand
             t_star = t_cand
             rms_star = rms_cand
@@ -3382,10 +3755,18 @@ class MultiKeyframePlaneCalibration:
             accepted = False
             if not trust_ok:
                 reason = "trust_region_exceeded"
+            elif not obs_ok:
+                reason = "ill_conditioned"
             elif inlier_ratio < 0.35:
                 reason = "low_inlier_ratio"
+            elif not residual_ok:
+                reason = "residual_too_high"
             else:
                 reason = "no_improvement"
+
+        total_nfev = int(getattr(sol, "nfev", 1)) + (
+            int(getattr(sol_rot2, "nfev", 0)) if sol_rot2 is not None else 0
+        )
 
         T_star = np.eye(4, dtype=np.float64)
         T_star[:3, :3] = R_star
@@ -3399,8 +3780,12 @@ class MultiKeyframePlaneCalibration:
         reproj_px_t0 = _compute_reprojection_error_px(
             X_pool, n_pool, d_pool, w_pool, R_ref_t0, t_ref_t0, K
         )
-        reproj_px_star = _compute_reprojection_error_px(
-            X_pool, n_pool, d_pool, w_pool, R_star, t_star, K
+        reproj_px_star = (
+            reproj_px_cand
+            if accepted
+            else _compute_reprojection_error_px(
+                X_pool, n_pool, d_pool, w_pool, R_star, t_star, K
+            )
         )
 
         J_geom = np.hstack([n_pool, np.cross(RX, n_pool)]) * np.sqrt(w_pool)[:, None]
@@ -3430,16 +3815,22 @@ class MultiKeyframePlaneCalibration:
             "planes": all_planes[:6],
             "inliers_per_plane": [int(p.get("inlier_count", 0)) for p in all_planes[:6]],
             "total_points": int(max(len(X_pool), sum(int(p.get("inlier_count", 0)) for p in all_planes[:6]))),
-            "iterations": int(getattr(sol, "nfev", 1)),
+            "iterations": total_nfev,
             "cond_M": cond_M,
+            "cond_M_geom": cond_M_geom,
+            "cond_M_rot": cond_M_rot,
+            "rotational_subspace_only": bool(mkf_rot_obs),
             "residual_rms_T0": rms_T0_report,
             "residual_rms_Tstar": rms_star,
             "residual_rms": rms_star,
             "reprojection_error_px_T0": reproj_px_t0,
             "reprojection_error_px_Tstar": reproj_px_star,
             "reprojection_residual_px": reproj_px_star,
-            "delta_t_m": dt_total if dt_total > 0 else dt,
+            "delta_t_m": 0.0 if mkf_rot_obs else (dt_total if dt_total > 0 else dt),
             "delta_r_deg": dr_total if dr_total > 0 else dr,
+            "candidate_delta_r_deg": candidate_dr_deg,
+            "candidate_delta_t_m": candidate_dt_m,
+            "candidate_rms": float(rms_cand),
         }
 
 
@@ -3554,12 +3945,35 @@ def refine_lidar_camera_extrinsics_em(
         "inliers_per_plane": [],
         "iterations": 0,
         "cond_M": None,
+        "cond_M_rot": None,
+        "rotational_subspace_only": False,
         "residual_rms_T0": None,
         "residual_rms_Tstar": None,
         "residual_rms": None,
         "delta_t_m": None,
         "delta_r_deg": None,
     }
+
+    def _mkf_is_geometrically_observable(mkf_res: dict | None) -> bool:
+        if mkf_res is None or not mkf_res.get("accepted"):
+            return False
+        cond_g = mkf_res.get("cond_M_geom")
+        if cond_g is None:
+            return True
+        try:
+            if np.isfinite(float(cond_g)) and float(cond_g) < EM_MAX_COND:
+                return True
+        except (TypeError, ValueError):
+            return False
+        if bool(mkf_res.get("rotational_subspace_only")):
+            cond_r = mkf_res.get("cond_M_rot")
+            if cond_r is None:
+                return True
+            try:
+                return bool(np.isfinite(float(cond_r)) and float(cond_r) < EM_MAX_COND)
+            except (TypeError, ValueError):
+                return False
+        return False
 
     try:
         if not _valid_T(T0):
@@ -3596,8 +4010,11 @@ def refine_lidar_camera_extrinsics_em(
                 pose_df=pose_df,
                 session_R_dc=session_R_dc,
             )
-            if mkf is not None and mkf.get("accepted"):
+            if _mkf_is_geometrically_observable(mkf):
                 result.update(mkf)
+                result["rotational_subspace_only"] = bool(mkf.get("rotational_subspace_only", False))
+                result["cond_M_rot"] = mkf.get("cond_M_rot")
+                result["T_refined"] = result["T_lidar_camera"]
                 _persist_accepted_extrinsics(
                     session_dir,
                     result,
@@ -3606,9 +4023,11 @@ def refine_lidar_camera_extrinsics_em(
                     rot_deg,
                     source_tag=str(result.get("plane_source") or "multi_keyframe_em"),
                 )
+                _clear_depth_cache_on_accept(depth_service)
                 _write_em_json(session_dir, result)
                 return result
             result["reason"] = "no_dwell"
+            result["mkf_fallback"] = _format_mkf_fallback_diag(mkf, mkf_observable_accepted=False)
             _write_em_json(session_dir, result)
             return result
 
@@ -3732,40 +4151,29 @@ def refine_lidar_camera_extrinsics_em(
                         @ R_dc_em
                     )
                     g_cam = R_dw.T @ np.asarray(g_world, dtype=float)
-                best_kf_rgb_path = (
-                    best_kf.get("_rgb_path")
-                    or best_kf.get("rgb_path")
-                    or best_kf.get("image_path")
-                    or best_kf.get("filename")
+                dense = _run_unwarped_depth_for_calibration(
+                    depth_service,
+                    rgb_img,
+                    sparse_tof,
+                    K,
+                    g_cam=g_cam,
+                    z_max_ghost=z_max_ghost,
+                    sparse_status=sparse_status,
+                    rgb_path=None,
                 )
-                try:
-                    dense = depth_service.run_depthor_plus(
-                        rgb_img,
-                        sparse_tof,
-                        K,
-                        g_cam=g_cam,
-                        z_max_ghost=z_max_ghost,
-                        sparse_status=sparse_status,
-                        rgb_path=best_kf_rgb_path,
-                    )
-                except TypeError:
-                    dense = depth_service.run_depthor_plus(
-                        rgb_img,
-                        sparse_tof,
-                        K,
-                        g_cam=g_cam,
-                        z_max_ghost=z_max_ghost,
-                        rgb_path=best_kf_rgb_path,
-                    )
                 if dense is not None:
                     dense_planes = extract_camera_planes_from_dense_depth(dense, K)
-                    if planes_are_observable(dense_planes):
+                    if planes_are_observable(dense_planes) or (
+                        not planes_are_observable(planes)
+                        and planes_have_rotational_diversity(dense_planes)
+                    ):
                         planes = dense_planes
                         plane_source = "dense_dwell"
             except Exception:
                 pass
 
-        if not planes_are_observable(planes):
+        dwell_trihedral = planes_are_observable(planes)
+        if not dwell_trihedral and not planes_have_rotational_diversity(planes):
             mkf = _refine_multi_keyframe_extrinsics(
                 T0=np.asarray(T0, dtype=np.float64),
                 keyframes=keyframes,
@@ -3783,8 +4191,10 @@ def refine_lidar_camera_extrinsics_em(
                 pose_df=pose_df,
                 session_R_dc=session_R_dc,
             )
-            if mkf is not None and mkf.get("accepted"):
+            if _mkf_is_geometrically_observable(mkf):
                 result.update(mkf)
+                result["rotational_subspace_only"] = bool(mkf.get("rotational_subspace_only", False))
+                result["cond_M_rot"] = mkf.get("cond_M_rot")
                 result["T_refined"] = result["T_lidar_camera"]
                 _persist_accepted_extrinsics(
                     session_dir,
@@ -3794,10 +4204,12 @@ def refine_lidar_camera_extrinsics_em(
                     rot_deg,
                     source_tag=str(result.get("plane_source") or "multi_keyframe_em"),
                 )
+                _clear_depth_cache_on_accept(depth_service)
                 _write_em_json(session_dir, result)
                 return result
             result["reason"] = "unobservable"
             result["T_refined"] = result["T_lidar_camera"]
+            result["mkf_fallback"] = _format_mkf_fallback_diag(mkf, mkf_observable_accepted=False)
             _write_em_json(session_dir, result)
             return result
 
@@ -3810,6 +4222,12 @@ def refine_lidar_camera_extrinsics_em(
         result["dwell_inlier_ratio"] = round(dwell_inlier_ratio, 4)
 
         em_accepted = bool(em_out.get("accepted", False))
+        em_rot_subspace = bool(
+            em_out.get(
+                "rotational_subspace_only",
+                bool(em_accepted and not dwell_trihedral),
+            )
+        )
         T_em_out = np.asarray(em_out.get("T", T_fallback), dtype=np.float64).copy()
         if em_accepted:
             if dwell_inlier_ratio < 0.35:
@@ -3836,6 +4254,8 @@ def refine_lidar_camera_extrinsics_em(
         result["inliers_per_plane"] = inliers_list
         result["iterations"] = int(em_out.get("iterations", 0))
         result["cond_M"] = em_out.get("cond_M")
+        result["cond_M_rot"] = em_out.get("cond_M_rot")
+        result["rotational_subspace_only"] = em_rot_subspace
         result["residual_rms_T0"] = em_out.get("residual_rms_T0")
         result["residual_rms_Tstar"] = em_out.get("residual_rms")
         result["residual_rms"] = em_out.get("residual_rms")
@@ -3851,7 +4271,8 @@ def refine_lidar_camera_extrinsics_em(
         result["T_lidar_camera"] = T_em_out
         result["T_refined"] = result["T_lidar_camera"]
 
-        if not result["accepted"]:
+        dwell_full_6dof = bool(result["accepted"] and dwell_trihedral and not em_rot_subspace)
+        if not dwell_full_6dof:
             mkf = _refine_multi_keyframe_extrinsics(
                 T0=np.asarray(T0, dtype=np.float64),
                 keyframes=keyframes,
@@ -3869,9 +4290,19 @@ def refine_lidar_camera_extrinsics_em(
                 pose_df=pose_df,
                 session_R_dc=session_R_dc,
             )
-            if mkf is not None and mkf.get("accepted"):
+            mkf_accepted = _mkf_is_geometrically_observable(mkf)
+            mkf_full_6dof = bool(mkf_accepted and not mkf.get("rotational_subspace_only", False))
+            if mkf_full_6dof or (mkf_accepted and not result["accepted"]):
                 result.update(mkf)
+                result["rotational_subspace_only"] = bool(mkf.get("rotational_subspace_only", False))
+                result["cond_M_rot"] = mkf.get("cond_M_rot")
                 result["T_refined"] = result["T_lidar_camera"]
+            else:
+                result["mkf_fallback"] = _format_mkf_fallback_diag(
+                    mkf,
+                    mkf_observable_accepted=mkf_accepted,
+                    kept_dwell_rot=bool(mkf_accepted and result["accepted"]),
+                )
 
         if result["accepted"]:
             src_tag = (
@@ -3887,6 +4318,7 @@ def refine_lidar_camera_extrinsics_em(
                 rot_deg,
                 source_tag=src_tag,
             )
+            _clear_depth_cache_on_accept(depth_service)
         elif session_dir and os.path.isdir(session_dir):
             stale_ref = os.path.join(session_dir, "refined_lidar_camera_extrinsics.json")
             if os.path.isfile(stale_ref):
@@ -4209,6 +4641,79 @@ def _irls_huber_1d_gauge(vals: np.ndarray, init_val: float, delta: float = 0.02,
     return loc
 
 
+def compute_single_frame_tof_plumbness(
+    cam_rel_pts_grav_per_frame: list[np.ndarray],
+) -> dict[str, float | int | bool | None]:
+    """Estimate translation-invariant wall plumbness tilt from single-frame status=5 patches.
+
+    Each element of ``cam_rel_pts_grav_per_frame`` must be an ``(N, 3)`` array in the
+    camera-origin-centered gravity-aligned frame (``p_hit_grav - p_cam_grav``), making the
+    single-frame plane fit algebraically invariant to VIO world translation ``p_wc``.
+    """
+    tilts: list[float] = []
+    for raw_pts in cam_rel_pts_grav_per_frame:
+        pts_arr = np.asarray(raw_pts, dtype=np.float64)
+        if pts_arr.ndim != 2 or pts_arr.shape[1] < 3:
+            continue
+        pts = pts_arr[:, :3]
+        pts = pts[np.all(np.isfinite(pts), axis=1)]
+        if len(pts) < 36:
+            continue
+
+        mu0 = np.mean(pts, axis=0)
+        _, s_vals0, vt0 = np.linalg.svd(pts - mu0, full_matrices=False)
+        if len(s_vals0) < 2 or float(s_vals0[1]) <= 1e-3:
+            continue
+
+        n0 = vt0[-1].copy()
+        proj0 = pts @ n0
+        res0 = proj0 - float(np.median(proj0))
+        mad0 = 1.4826 * float(np.median(np.abs(res0)))
+        inl_thr = max(0.025, min(0.060, 3.0 * mad0))
+        pts_in = pts[np.abs(res0) <= inl_thr]
+        if len(pts_in) < 36:
+            continue
+
+        mu = np.mean(pts_in, axis=0)
+        _, s_vals, vt = np.linalg.svd(pts_in - mu, full_matrices=False)
+        if len(s_vals) < 2 or float(s_vals[1]) <= 1e-3:
+            continue
+
+        n = vt[-1].copy()
+        if float(np.dot(mu, n)) < 0.0:
+            n = -n
+        perp_dist = float(np.dot(mu, n))
+        if not (0.35 <= perp_dist <= 3.80):
+            continue
+
+        rms = float(np.sqrt(np.mean(((pts_in - mu) @ n) ** 2)))
+        if rms > max(0.015, 0.009 * perp_dist):
+            continue
+        if abs(float(n[2])) > 0.25:
+            continue
+
+        tilt_deg = float(np.degrees(np.arctan2(-float(n[2]), float(np.hypot(n[0], n[1])))))
+        tilts.append(tilt_deg)
+
+    if len(tilts) < 3:
+        return {
+            "valid": False,
+            "wall_frame_count": int(len(tilts)),
+            "median_outward_tilt_deg": None,
+            "iqr_outward_tilt_deg": None,
+        }
+
+    arr = np.asarray(tilts, dtype=np.float64)
+    med = float(np.median(arr))
+    iqr = float(np.percentile(arr, 75.0) - np.percentile(arr, 25.0))
+    return {
+        "valid": True,
+        "wall_frame_count": int(len(tilts)),
+        "median_outward_tilt_deg": round(med, 4),
+        "iqr_outward_tilt_deg": round(iqr, 4),
+    }
+
+
 def compute_gravity_aligned_dtof_gauge(
     session_dir: str | None,
     gravity: np.ndarray | None = None,
@@ -4226,6 +4731,12 @@ def compute_gravity_aligned_dtof_gauge(
         "ceiling_hit_count": 0,
         "axial_bounds": {},
         "axial_spans": {},
+        "single_frame_plumbness": {
+            "valid": False,
+            "wall_frame_count": 0,
+            "median_outward_tilt_deg": None,
+            "iqr_outward_tilt_deg": None,
+        },
     }
     if not session_dir or not os.path.isdir(session_dir):
         return out
@@ -4410,6 +4921,7 @@ def compute_gravity_aligned_dtof_gauge(
         ceil_s5: list[np.ndarray] = []
         floor_all: list[np.ndarray] = []
         ceil_all: list[np.ndarray] = []
+        plumb_frames: list[np.ndarray] = []
         ax_hits: dict[str, list[np.ndarray]] = {"x_lo": [], "x_hi": [], "y_lo": [], "y_hi": []}
 
         rays_pinhole = rays / np.maximum(np.abs(rays[:, 2:3]), 1e-6)
@@ -4443,6 +4955,10 @@ def compute_gravity_aligned_dtof_gauge(
             ray_grav = (r_align @ ray_world.T).T
             st_valid = s[valid]
             is_s5 = st_valid == 5
+
+            is_s5_wall_range = is_s5 & (d[valid] >= 0.35) & (d[valid] <= 4.00)
+            if int(np.count_nonzero(is_s5_wall_range)) >= 36:
+                plumb_frames.append(rel_grav[is_s5_wall_range])
 
             down_strict = is_s5 & (ray_grav[:, 2] <= -0.70) & (rel_grav[:, 2] <= -0.35)
             up_strict = is_s5 & (ray_grav[:, 2] >= 0.70) & (rel_grav[:, 2] >= 0.25)
@@ -4523,6 +5039,7 @@ def compute_gravity_aligned_dtof_gauge(
                     out["axial_bounds"][ax_name] = (float(round(v_lo, 4)), float(round(v_hi, 4)))
                     out["axial_spans"][ax_name] = float(round(v_hi - v_lo, 4))
 
+        out["single_frame_plumbness"] = compute_single_frame_tof_plumbness(plumb_frames)
         return out
     except Exception as exc:
         logger.warning("Failed to compute gravity-aligned dToF gauge: %s", exc)

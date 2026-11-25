@@ -438,21 +438,21 @@ def _draw_floor_plan(
 
     min_x, min_z = corners_mm.min(axis=0)
     max_x, max_z = corners_mm.max(axis=0)
-    margin = max(300.0, float(max(bb_width, bb_depth)) * 0.1)
+    margin = max(400.0, float(max(bb_width, bb_depth)) * 0.1)
 
-    # Bounding box width annotation (bottom)
+    # Bounding box width annotation (top)
     ax_plan.annotate(
         "",
-        xy=(min_x, min_z - margin * 0.5),
-        xytext=(max_x, min_z - margin * 0.5),
+        xy=(min_x, max_z + margin * 0.6),
+        xytext=(max_x, max_z + margin * 0.6),
         arrowprops=dict(arrowstyle="<->", color=DIM_COLOR, linewidth=1.5),
     )
     ax_plan.text(
         (min_x + max_x) / 2.0,
-        min_z - margin * 0.7,
+        max_z + margin * 0.72,
         f"{bb_width:.2f} mm",
         ha="center",
-        va="top",
+        va="bottom",
         fontsize=11,
         fontweight="bold",
         color=DIM_COLOR,
@@ -543,9 +543,8 @@ def _draw_floor_plan(
     ax_plan.set_xticklabels([])
     ax_plan.set_yticklabels([])
     ax_plan.tick_params(axis="both", length=0)
-    ax_plan.invert_yaxis()
-    ax_plan.set_xlim(min_x - margin * 1.2, max_x + margin * 1.2)
-    ax_plan.set_ylim(max_z + margin * 1.2, min_z - margin * 1.2)
+    ax_plan.set_xlim(min_x - margin * 1.5, max_x + margin * 1.5)
+    ax_plan.set_ylim(min_z - margin * 1.6, max_z + margin * 1.5)
 
     legend_elems = [
         patches.Patch(facecolor=FLOOR_FILL, edgecolor=HEADER_COLOR, label="Floor"),

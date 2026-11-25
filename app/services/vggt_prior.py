@@ -9,6 +9,7 @@ import os
 import threading
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 import pandas as pd
 
@@ -119,6 +120,8 @@ class WallAxesResult:
     hints: list[WallHint] | None
     skip_reason: str | None = None
     leveled_height_m: float | None = None
+    deskewed_structural_pts: np.ndarray | None = None
+    l_source_mode: str | None = None
 
 
 @dataclass
@@ -1552,6 +1555,7 @@ def apply_vggt_topology_prior(
     *,
     height_m: float | None = None,
     dtof_s5_xyz: np.ndarray | None = None,
+    allow_inner_without_s5: bool = True,
 ) -> T2Result:
     pts_in = np.asarray(lidar_xy, dtype=float)
     if pts_in.ndim == 2 and pts_in.shape[1] >= 3:
@@ -2026,6 +2030,7 @@ def apply_vggt_topology_prior(
                 "c_hint": c_hint,
                 "cnt_hint": cnt_hint,
                 "base_metric": base_metric,
+                "s5_proj_wall": s5_proj_wall,
             }
         )
 
@@ -2044,6 +2049,18 @@ def apply_vggt_topology_prior(
         support = item["support"]
         c_hint = item["c_hint"]
         cnt_hint = item["cnt_hint"]
+        s5_proj_wall = item["s5_proj_wall"]
+
+        if not allow_inner_without_s5 and is_inner_l_wall:
+            ref_s5_pos = c_hint if len(centres) > 0 else pos_hint
+            n_s5_inner = (
+                int(np.count_nonzero(np.abs(s5_proj_wall - ref_s5_pos) <= 0.04))
+                if s5_proj_wall is not None and len(s5_proj_wall) > 0
+                else 0
+            )
+            if n_s5_inner < 8:
+                walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_hint, source="vggt_hint"))
+                continue
 
         if len(centres) == 0:
             walls.append(T2Wall(n=n, pos_hint=pos_hint, pos_metric=pos_hint, source="vggt_hint"))
@@ -2304,7 +2321,11 @@ def load_vggt_prior(session_dir: str) -> VggtPriorResult:
         vio_path = os.path.join(session_dir, "processed_vio.csv")
         vio_poses = {}
         vio_quats = {}
-        if os.path.isfile(vio_path) and os.path.getsize(vio_path) > 0:
+        if (
+            manifest.get("pose_source") != "arcore_odometry"
+            and os.path.isfile(vio_path)
+            and os.path.getsize(vio_path) > 0
+        ):
             try:
                 vio_df = pd.read_csv(vio_path)
                 if {"frame", "x", "y", "z"}.issubset(vio_df.columns):
@@ -2510,7 +2531,7 @@ def _deskew_tilted_wall_axes(
 
         z_arr_all = np.asarray(zs, dtype=float)
         k_vec = np.zeros(2, dtype=float)
-        min_k = 0.08 if _pass == 0 else 0.04
+        min_k = 0.035
         for ax in (0, 1):
             lo_all = np.asarray(los[ax], dtype=float)
             hi_all = np.asarray(his[ax], dtype=float)
@@ -2535,7 +2556,7 @@ def _deskew_tilted_wall_axes(
                 k_lo * k_hi > 0.0
                 and min(abs(k_lo), abs(k_hi)) >= min_k
                 and abs(k_lo - k_hi) <= 0.12
-                and max(rmse_lo, rmse_hi) <= 0.06
+                and max(rmse_lo, rmse_hi) <= 0.05
             ):
                 k_vec[ax] = 0.5 * (k_lo + k_hi)
 
@@ -2631,6 +2652,147 @@ def _level_diagonal_3d_tilt(
         p2[:, ortho_ax] += float(np.median(l_xy[:, ortho_ax]) - np.median(u_xy[:, ortho_ax]))
 
     return p2, z_top, k_eff
+
+
+def _strip_unsupported_ceiling_overhang(
+    pts_3d: np.ndarray,
+    *,
+    z_span_min: float = 0.80,
+) -> np.ndarray:
+    """Strip upper horizontal ceiling-overhang slabs unsupported by mid-body walls."""
+    if pts_3d is None:
+        return pts_3d
+    pts = np.asarray(pts_3d, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 400:
+        return pts_3d
+    finite_mask = np.all(np.isfinite(pts[:, :3]), axis=1)
+    if int(np.count_nonzero(finite_mask)) < 400:
+        return pts_3d
+
+    pts_fin = pts[finite_mask]
+    z01, z99 = [float(v) for v in np.percentile(pts_fin[:, 2], [1.0, 99.0])]
+    z_span = float(z99 - z01)
+    if not np.isfinite(z_span) or z_span < float(z_span_min):
+        return pts_3d
+
+    zn = (pts[:, 2] - z01) / z_span
+    mid_mask = finite_mask & (zn >= 0.18) & (zn < 0.70)
+    if int(np.count_nonzero(mid_mask)) < 20:
+        return pts_3d
+    up_eval_mask = finite_mask & (zn >= 0.70)
+    up_strip_mask = finite_mask & (zn >= 0.72)
+    if not np.any(up_strip_mask):
+        return pts_3d
+
+    xy_grid = pts[:, :2]
+    if int(np.count_nonzero(mid_mask)) >= 50:
+        info_ov = estimate_manhattan_angle_bbox_sharpness(pts[mid_mask, :2])
+        ang_ov = float(info_ov.get("angle_deg", 0.0))
+        if bool(info_ov.get("applied", False)) and abs(ang_ov) >= 2.0:
+            th_ov = math.radians(ang_ov)
+            c_ov_r, s_ov_r = math.cos(th_ov), math.sin(th_ov)
+            R_ov = np.array([[c_ov_r, -s_ov_r], [s_ov_r, c_ov_r]], dtype=float)
+            xy_grid = pts[:, :2] @ R_ov.T
+    xy_fin = xy_grid[finite_mask]
+    x0 = float(np.min(xy_fin[:, 0]))
+    y0 = float(np.min(xy_fin[:, 1]))
+    dx = float(np.ptp(xy_fin[:, 0]))
+    dy = float(np.ptp(xy_fin[:, 1]))
+    L_diag = float(np.hypot(dx, dy))
+    c_ov = max(0.05, 0.02 * L_diag)
+    nx = max(1, int(np.floor(dx / c_ov)) + 1)
+    ny = max(1, int(np.floor(dy / c_ov)) + 1)
+
+    ix = np.clip(np.floor((xy_grid[:, 0] - x0) / c_ov).astype(np.int32), 0, nx - 1)
+    iy = np.clip(np.floor((xy_grid[:, 1] - y0) / c_ov).astype(np.int32), 0, ny - 1)
+
+    occ_mid = np.zeros((ny, nx), dtype=np.uint8)
+    occ_mid[iy[mid_mask], ix[mid_mask]] = 1
+    occ_mid_dil = cv2.dilate(occ_mid, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+    up_cell_id = iy[up_eval_mask].astype(np.int64) * nx + ix[up_eval_mask].astype(np.int64)
+    z_up = pts[up_eval_mask, 2]
+    order = np.lexsort((z_up, up_cell_id))
+    cell_sorted = up_cell_id[order]
+    z_sorted = z_up[order]
+    u_cells, u_start, u_counts = np.unique(cell_sorted, return_index=True, return_counts=True)
+
+    pos10 = 0.10 * (u_counts - 1)
+    i10_lo = np.floor(pos10).astype(np.int64)
+    i10_hi = np.minimum(i10_lo + 1, u_counts - 1)
+    f10 = pos10 - i10_lo
+    q10 = (1.0 - f10) * z_sorted[u_start + i10_lo] + f10 * z_sorted[u_start + i10_hi]
+    q10_zn = (q10 - z01) / z_span
+
+    pos25 = 0.25 * (u_counts - 1)
+    i25_lo = np.floor(pos25).astype(np.int64)
+    i25_hi = np.minimum(i25_lo + 1, u_counts - 1)
+    f25 = pos25 - i25_lo
+    q25 = (1.0 - f25) * z_sorted[u_start + i25_lo] + f25 * z_sorted[u_start + i25_hi]
+
+    pos75 = 0.75 * (u_counts - 1)
+    i75_lo = np.floor(pos75).astype(np.int64)
+    i75_hi = np.minimum(i75_lo + 1, u_counts - 1)
+    f75 = pos75 - i75_lo
+    q75 = (1.0 - f75) * z_sorted[u_start + i75_lo] + f75 * z_sorted[u_start + i75_hi]
+    u_iqr = q75 - q25
+
+    slab_grid = np.zeros((ny, nx), dtype=bool)
+    is_thin_slab = u_iqr < min(0.065 * z_span, 0.13)
+    is_crown_fringe = (q10_zn >= 0.82) & (u_iqr < min(0.11 * z_span, 0.22))
+    slab_grid[u_cells // nx, u_cells % nx] = is_thin_slab | is_crown_fringe
+
+    strip_mask = up_strip_mask & (occ_mid_dil[iy, ix] == 0) & slab_grid[iy, ix]
+    if not np.any(strip_mask):
+        return pts_3d
+    kept_out = pts_3d[~strip_mask] if isinstance(pts_3d, np.ndarray) else pts[~strip_mask]
+    if len(kept_out) < 200:
+        return pts_3d
+    return kept_out
+
+
+def _snap_l_ring_outer_bounds(lxy_raw: np.ndarray, xy_for_bbox: np.ndarray) -> np.ndarray | None:
+    """Snap outer vertices of a 6-vertex orthogonal L-ring within 0.08 m to empirical bounds."""
+    ring = np.asarray(lxy_raw, dtype=float).copy()
+    if len(ring) == 6 and len(xy_for_bbox) > 0:
+        diffs = np.roll(ring, -1, axis=0) - ring
+        lens = np.hypot(diffs[:, 0], diffs[:, 1])
+        is_axis_aligned = bool(
+            np.all(np.minimum(np.abs(diffs[:, 0]), np.abs(diffs[:, 1])) <= 1e-3 * np.maximum(lens, 1e-9))
+        )
+        if not is_axis_aligned and float(np.max(lens)) > 1e-6:
+            i_max = int(np.argmax(lens))
+            e0 = diffs[i_max] / float(lens[i_max])
+            e1 = np.array([-e0[1], e0[0]], dtype=float)
+            B = np.column_stack([e0, e1])
+            ring_u = ring @ B
+            bbox_u = np.asarray(xy_for_bbox, dtype=float)[:, :2] @ B
+            xmin, ymin, xmax, ymax = _bounding_box_percentiles(bbox_u)
+            l_xmin, l_ymin = ring_u.min(axis=0)
+            l_xmax, l_ymax = ring_u.max(axis=0)
+            if abs(l_xmin - xmin) <= 0.08:
+                ring_u[np.isclose(ring_u[:, 0], l_xmin, atol=0.02), 0] = xmin
+            if abs(l_xmax - xmax) <= 0.08:
+                ring_u[np.isclose(ring_u[:, 0], l_xmax, atol=0.02), 0] = xmax
+            if abs(l_ymin - ymin) <= 0.08:
+                ring_u[np.isclose(ring_u[:, 1], l_ymin, atol=0.02), 1] = ymin
+            if abs(l_ymax - ymax) <= 0.08:
+                ring_u[np.isclose(ring_u[:, 1], l_ymax, atol=0.02), 1] = ymax
+            closed_u = close_orthogonal_polygon(ring_u)
+            return None if closed_u is None else (closed_u @ B.T)
+
+        xmin, ymin, xmax, ymax = _bounding_box_percentiles(xy_for_bbox)
+        l_xmin, l_ymin = ring.min(axis=0)
+        l_xmax, l_ymax = ring.max(axis=0)
+        if abs(l_xmin - xmin) <= 0.08:
+            ring[np.isclose(ring[:, 0], l_xmin, atol=0.02), 0] = xmin
+        if abs(l_xmax - xmax) <= 0.08:
+            ring[np.isclose(ring[:, 0], l_xmax, atol=0.02), 0] = xmax
+        if abs(l_ymin - ymin) <= 0.08:
+            ring[np.isclose(ring[:, 1], l_ymin, atol=0.02), 1] = ymin
+        if abs(l_ymax - ymax) <= 0.08:
+            ring[np.isclose(ring[:, 1], l_ymax, atol=0.02), 1] = ymax
+    return close_orthogonal_polygon(ring)
 
 
 def extract_vggt_wall_axes(
@@ -2745,29 +2907,85 @@ def extract_vggt_wall_axes(
 
     xy_for_bbox = xy
 
+    z_span_kept = (
+        float(np.percentile(kept[:, 2], 99.0) - np.percentile(kept[:, 2], 1.0))
+        if (kept.ndim == 2 and kept.shape[1] >= 3 and len(kept) >= 400)
+        else 0.0
+    )
+    is_genuine_3d = bool(
+        kept.ndim == 2
+        and kept.shape[1] >= 3
+        and len(kept) >= 400
+        and np.isfinite(z_span_kept)
+        and z_span_kept >= 0.80
+    )
+    pts_struct_v = kept
+    kept_struct_v = kept
+    fg_v = np.empty((0, 3), dtype=float)
+    sep_v: dict = {}
+    if is_genuine_3d:
+        # Lazy local import avoids circular import since plane_segmentation imports vggt_prior at module level.
+        from app.services.plane_segmentation import (
+            _layout_from_forced_l_walls,
+            extract_pure_lidar_topology_walls,
+            separate_foreground_fixtures_from_walls,
+        )
+
+        kept_ov = _strip_unsupported_ceiling_overhang(kept)
+        pts_struct_v, fg_v, sep_v = separate_foreground_fixtures_from_walls(
+            kept_ov, float(height_m), project_to_backing_walls=False
+        )
+        if len(pts_struct_v) < 200:
+            pts_struct_v = kept_ov
+            fg_v = np.empty((0, 3), dtype=float)
+            sep_v = {}
+        pts_struct_v = _strip_unsupported_ceiling_overhang(pts_struct_v)
+        kept_struct_v = pts_struct_v
+
     l_res = fit_missing_corner_l_shape(
         kept, return_info=True, allow_tilted_notch=has_deskew_tilt
     )
     if l_res is not None:
-        lxy_raw = np.asarray(l_res[0] if isinstance(l_res, tuple) else l_res, dtype=float).copy()
-        if len(lxy_raw) == 6:
-            xmin, ymin, xmax, ymax = _bounding_box_percentiles(xy_for_bbox)
-            l_xmin, l_ymin = lxy_raw.min(axis=0)
-            l_xmax, l_ymax = lxy_raw.max(axis=0)
-            if abs(l_xmin - xmin) <= 0.08:
-                lxy_raw[np.isclose(lxy_raw[:, 0], l_xmin, atol=0.02), 0] = xmin
-            if abs(l_xmax - xmax) <= 0.08:
-                lxy_raw[np.isclose(lxy_raw[:, 0], l_xmax, atol=0.02), 0] = xmax
-            if abs(l_ymin - ymin) <= 0.08:
-                lxy_raw[np.isclose(lxy_raw[:, 1], l_ymin, atol=0.02), 1] = ymin
-            if abs(l_ymax - ymax) <= 0.08:
-                lxy_raw[np.isclose(lxy_raw[:, 1], l_ymax, atol=0.02), 1] = ymax
-        lxy = close_orthogonal_polygon(lxy_raw)
+        lxy_raw = np.asarray(l_res[0] if isinstance(l_res, tuple) else l_res, dtype=float)
+        lxy = _snap_l_ring_outer_bounds(lxy_raw, xy_for_bbox)
         if lxy is not None and len(lxy) == 6:
             res = _validate_hints(_hints_from_ring(lxy))
             if res.hints is not None:
                 res.leveled_height_m = leveled_height_m
+                res.deskewed_structural_pts = kept_struct_v
+                res.l_source_mode = "2d_occ"
                 return res
+
+    if is_genuine_3d:
+        wb_v = slice_wall_band(pts_struct_v, float(height_m))
+        if len(wb_v) < 200:
+            wb_v = kept_struct_v
+        traj_ref = (
+            np.asarray(trajectory, dtype=float)
+            if (trajectory is not None and len(trajectory) > 0)
+            else np.median(kept[:, :2], axis=0, keepdims=True)
+        )
+        pw_vggt = extract_pure_lidar_topology_walls(
+            pts_struct_v,
+            wb_v,
+            traj_ref,
+            float(height_m),
+            z_split=sep_v.get("z_split"),
+            foreground_fixture_pts=fg_v if len(fg_v) > 0 else None,
+        )
+        if pw_vggt is not None and len(pw_vggt) == 6:
+            l_layout_v = _layout_from_forced_l_walls(pw_vggt, float(height_m))
+            verts_v = l_layout_v.get("vertices", {}) if isinstance(l_layout_v, dict) else {}
+            if len(verts_v) == 6:
+                ring_v = np.array([verts_v[f"v{i}"] for i in range(6)], dtype=float)
+                lxy_v = _snap_l_ring_outer_bounds(ring_v, xy_for_bbox)
+                if lxy_v is not None and len(lxy_v) == 6:
+                    res = _validate_hints(_hints_from_ring(lxy_v))
+                    if res.hints is not None:
+                        res.leveled_height_m = leveled_height_m
+                        res.deskewed_structural_pts = kept_struct_v
+                        res.l_source_mode = "3d_mdl_fallback"
+                        return res
 
     if fill >= BBOX_FILL_RATIO_THRESHOLD or ratio_door >= BBOX_FILL_RATIO_THRESHOLD:
         xmin, ymin, xmax, ymax = _bounding_box_percentiles(xy_for_bbox)
@@ -2776,6 +2994,7 @@ def extract_vggt_wall_axes(
         )
         res = _validate_hints(_hints_from_ring(ring))
         res.leveled_height_m = leveled_height_m
+        res.deskewed_structural_pts = kept_struct_v
         return res
 
     span = xy_for_bbox.max(axis=0) - xy_for_bbox.min(axis=0)
@@ -2787,6 +3006,7 @@ def extract_vggt_wall_axes(
         res = _validate_hints(_hints_from_ring(ring))
         if res.hints is not None:
             res.leveled_height_m = leveled_height_m
+            res.deskewed_structural_pts = kept_struct_v
             return res
 
     return WallAxesResult(hints=None, skip_reason="unsupported_shape", leveled_height_m=leveled_height_m)

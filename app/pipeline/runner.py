@@ -72,6 +72,11 @@ from app.services.cad.quality import (
 from app.services.depth_completion import DepthCompletionService, GHOST_RANGE_FLOOR_M
 from app.services.estimation import DEFAULT_RECALCULATE_PARAMS
 from app.services.floorplan import export_artifacts
+from app.services.keyframe_selection import (
+    compute_spherical_fov_grid_dims,
+    export_selected_keyframes,
+    select_unified_keyframes,
+)
 from app.services.ingestion import (
     assign_primary_imu,
     assign_seq_num,
@@ -184,21 +189,13 @@ def _decimate_keyframes(
 
     try:
         from scipy.spatial.transform import Rotation
-        try:
-            from scripts.export_vggt_keyframes import compute_spherical_fov_grid_dims
-        except ImportError:
-            compute_spherical_fov_grid_dims = None
 
         if session_dir is None and keyframes:
             rgb_p = keyframes[0].get("_rgb_path")
             if isinstance(rgb_p, str) and os.path.basename(os.path.dirname(rgb_p)) == "rgb":
                 session_dir = os.path.dirname(os.path.dirname(rgb_p))
 
-        n_yaw, n_pitch, cone_deg = (
-            compute_spherical_fov_grid_dims(session_dir=session_dir)
-            if compute_spherical_fov_grid_dims is not None
-            else (12, 5, 25.0)
-        )
+        n_yaw, n_pitch, cone_deg = compute_spherical_fov_grid_dims(session_dir=session_dir)
         cos_cone = float(np.cos(np.radians(cone_deg)))
         n = len(keyframes)
         quats = np.array([[float(k["qx"]), float(k["qy"]), float(k["qz"]), float(k["qw"])] for k in keyframes], dtype=np.float64)
@@ -2014,7 +2011,6 @@ def run_3d_reconstruction(
 
     _emit_stage(3, "keyframe_selection", 20)
     t_kf = time.time()
-    estimator = VioEstimator()
     if enable_server_vio and os.path.isfile(os.path.join(session_dir, "processed_vio.csv")):
         try:
             from app.services.vio_core.pose_graph_optimizer import (
@@ -2025,63 +2021,6 @@ def run_3d_reconstruction(
                 optimize_vio_submap_coplanar_pgo(session_dir)
         except Exception as _pgo_pre_tsdf_exc:
             logger.warning("Pre-TSDF PGO check skipped: %s", _pgo_pre_tsdf_exc)
-    pose_df = load_pose_table_for_tsdf(session_dir, prefer_server_vio=enable_server_vio)
-    raw_keyframes = estimator.select_keyframes(pose_df)
-    if pose_df.attrs.get("pose_source") != "server_vio":
-        _attach_odometry_frame_indices(raw_keyframes, session_dir)
-
-    def _is_readable_image(path: str) -> bool:
-        try:
-            if not os.path.isfile(path) or os.path.getsize(path) <= 0:
-                return False
-            from PIL import Image
-            with Image.open(path) as im:
-                return im.size[0] > 0 and im.size[1] > 0
-        except Exception:
-            return (cv2.imread(path) is not None) if cv2 is not None else False
-
-    resolved: list[dict] = []
-    for kf in raw_keyframes:
-        path = resolve_keyframe_rgb_path(session_dir, kf)
-        if path is None or not _is_readable_image(path):
-            continue
-        item = dict(kf)
-        item["_rgb_path"] = path
-        resolved.append(item)
-
-    if not resolved and int(pose_df.attrs.get("discarded_frames", 0)) > 0:
-        logger.info("island_rgb_fail_open")
-        pose_df = load_pose_table_for_tsdf(session_dir, apply_island_filter=False, prefer_server_vio=enable_server_vio)
-        raw_keyframes = estimator.select_keyframes(pose_df)
-        _attach_odometry_frame_indices(raw_keyframes, session_dir)
-        resolved = []
-        for kf in raw_keyframes:
-            path = resolve_keyframe_rgb_path(session_dir, kf)
-            if path is None or not _is_readable_image(path):
-                continue
-            item = dict(kf)
-            item["_rgb_path"] = path
-            resolved.append(item)
-
-    if is_vggt_enabled():
-        man_p = os.path.join(session_dir, "vggt", "keyframe_manifest.json")
-        if not os.path.isfile(man_p) or os.getenv("FORCE_VGGT", "0") == "1":
-            try:
-                from scripts.export_vggt_keyframes import export_vggt_keyframes
-
-                export_vggt_keyframes(
-                    session_dir,
-                    subsample_method="spherical",
-                    prefer_server_vio=enable_server_vio,
-                    max_n=72,
-                )
-            except Exception:
-                pass
-
-    keyframes = _decimate_keyframes(
-        resolved, max_limit=150, session_dir=session_dir, subsample_method="spherical"
-    )
-    recon_timings["keyframe_selection_sec"] = round(time.time() - t_kf, 3)
 
     manifest_data = None
     if os.path.isfile(manifest_path):
@@ -2098,6 +2037,54 @@ def run_3d_reconstruction(
     flip_v = lidar_pack.get("flip_v", m_flip_v)
     rot_deg = lidar_pack.get("camera_sensor_to_display_rotation_deg", m_rot_deg)
 
+    enable_vggt = is_vggt_enabled()
+    force_vggt = os.getenv("FORCE_VGGT", "0") == "1"
+
+    pose_df = load_pose_table_for_tsdf(session_dir, prefer_server_vio=enable_server_vio)
+    sel = select_unified_keyframes(
+        session_dir,
+        pose_df=pose_df,
+        lidar_pack=lidar_pack,
+        K=k,
+        prefer_server_vio=enable_server_vio,
+    )
+    need_island_fail_open = (not sel.depthor_keyframes) or (
+        enable_vggt and len(sel.vggt_keyframes) < 3
+    )
+    if need_island_fail_open and int(pose_df.attrs.get("discarded_frames", 0)) > 0:
+        logger.info("island_rgb_fail_open")
+        pose_df = load_pose_table_for_tsdf(
+            session_dir,
+            apply_island_filter=False,
+            prefer_server_vio=enable_server_vio,
+        )
+        sel = select_unified_keyframes(
+            session_dir,
+            pose_df=pose_df,
+            lidar_pack=lidar_pack,
+            K=k,
+            prefer_server_vio=enable_server_vio,
+            apply_island_filter=False,
+        )
+    should_export_vggt_images = False
+    if enable_vggt:
+        if force_vggt:
+            should_export_vggt_images = True
+        else:
+            from app.services.vggt_runner import is_vggt_cache_up_to_date
+
+            expected_vggt_ids = [int(r["source_frame_index"]) for r in sel.vggt_keyframes]
+            should_export_vggt_images = not is_vggt_cache_up_to_date(
+                session_dir,
+                expected_frame_indices=expected_vggt_ids,
+                prefer_server_vio=enable_server_vio,
+            )
+    export_selected_keyframes(
+        session_dir, sel, export_vggt_images=should_export_vggt_images
+    )
+    keyframes = sel.depthor_keyframes
+    recon_timings["keyframe_selection_sec"] = round(time.time() - t_kf, 3)
+
     depths: list[np.ndarray] = []
     poses: list[np.ndarray] = []
     colors: list[np.ndarray] = []
@@ -2113,9 +2100,6 @@ def run_3d_reconstruction(
     else:
         diag = 0.0
     z_max_ghost = max(GHOST_RANGE_FLOOR_M, diag + GHOST_TRAJ_MARGIN_M)
-
-    enable_vggt = is_vggt_enabled()
-    force_vggt = os.getenv("FORCE_VGGT", "0") == "1"
 
     can_parallel = False
     parallel_reason = ""
@@ -2142,8 +2126,22 @@ def run_3d_reconstruction(
             "Adaptive parallel reconstruction active: %s. Spawning VGGT worker process.",
             parallel_reason,
         )
-        vggt_worker = ParallelVGGTWorker(session_dir, force_recompute=force_vggt)
-        vggt_worker.start()
+        try:
+            try:
+                vggt_worker = ParallelVGGTWorker(
+                    session_dir,
+                    force_recompute=force_vggt,
+                    prefer_server_vio=enable_server_vio,
+                )
+            except TypeError:
+                vggt_worker = ParallelVGGTWorker(session_dir, force_recompute=force_vggt)
+            vggt_worker.start()
+        except (AssertionError, RuntimeError, OSError) as exc:
+            logger.warning(
+                "Parallel VGGT worker spawn failed (%s); falling back to sequential VGGT",
+                exc,
+            )
+            vggt_worker = None
     else:
         logger.info("Sequential 3D reconstruction mode active: %s.", parallel_reason)
 
@@ -2216,7 +2214,7 @@ def run_3d_reconstruction(
 
         from concurrent.futures import ThreadPoolExecutor
 
-        def _prep_keyframe(kf, svc=depth_service):
+        def _stage1_load_and_warm(kf):
             rgb = cv2.imread(kf["_rgb_path"]) if cv2 is not None else None
             if rgb is None:
                 return None
@@ -2256,8 +2254,41 @@ def run_3d_reconstruction(
             pose = np.eye(4)
             pose[0:3, 3] = [kf["x"], kf["y"], kf["z"]]
             pose[0:3, 0:3] = R_wc
+            precomputed_prep = None
+            if isinstance(depth_service, DepthCompletionService) and hasattr(
+                depth_service, "warm_relative_depth_cache"
+            ):
+                try:
+                    warm_res = depth_service.warm_relative_depth_cache(
+                        rgb,
+                        sparse_tof,
+                        k,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        sparse_status=sparse_status,
+                        rgb_path=kf_rgb_path,
+                        return_prep=True,
+                    )
+                    if isinstance(warm_res, tuple) and len(warm_res) == 2:
+                        _, precomputed_prep = warm_res
+                except TypeError:
+                    depth_service.warm_relative_depth_cache(
+                        rgb,
+                        sparse_tof,
+                        k,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        sparse_status=sparse_status,
+                        rgb_path=kf_rgb_path,
+                    )
+            return (kf, rgb, sparse_tof, sparse_status, R_wc, g_cam, kf_rgb_path, pose, precomputed_prep)
+
+        def _run_depthor_stage2(stage1_item):
+            if stage1_item is None:
+                return None
+            kf, rgb, sparse_tof, sparse_status, R_wc, g_cam, kf_rgb_path, pose, precomputed_prep = stage1_item
             try:
-                dense_depth = svc.run_depthor_plus(
+                dense_depth = depth_service.run_depthor_plus(
                     rgb,
                     sparse_tof,
                     k,
@@ -2267,19 +2298,33 @@ def run_3d_reconstruction(
                     rgb_path=kf_rgb_path,
                     apply_bilateral_scale_field=True,
                     pose_c2w=pose,
+                    _precomputed_prep=precomputed_prep,
                 )
             except TypeError:
-                dense_depth = svc.run_depthor_plus(
-                    rgb,
-                    sparse_tof,
-                    k,
-                    g_cam=g_cam,
-                    z_max_ghost=z_max_ghost,
-                    rgb_path=kf_rgb_path,
-                )
+                try:
+                    dense_depth = depth_service.run_depthor_plus(
+                        rgb,
+                        sparse_tof,
+                        k,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        sparse_status=sparse_status,
+                        rgb_path=kf_rgb_path,
+                        apply_bilateral_scale_field=True,
+                        pose_c2w=pose,
+                    )
+                except TypeError:
+                    dense_depth = depth_service.run_depthor_plus(
+                        rgb,
+                        sparse_tof,
+                        k,
+                        g_cam=g_cam,
+                        z_max_ghost=z_max_ghost,
+                        rgb_path=kf_rgb_path,
+                    )
             if np.count_nonzero(dense_depth > 0) == 0:
                 return None
-            finfo = dict(getattr(svc, "last_fusion_info", None) or {})
+            finfo = dict(getattr(depth_service, "last_fusion_info", None) or {})
             fusion_meta = {
                 "unanchored_seed_fallback": bool(finfo.get("unanchored_seed_fallback", False)),
                 "mirror_glass_mask": finfo.get("mirror_glass_mask"),
@@ -2302,52 +2347,27 @@ def run_3d_reconstruction(
         _emit_stage(5, "depth_completion", 35)
         t_depth = time.time()
         n_kf_total = len(keyframes)
-        all_anchored_kfs: list[dict] = []
-        if n_kf_total <= 1 or not isinstance(depth_service, DepthCompletionService):
-            prep_items = [_prep_keyframe(kf, depth_service) for kf in keyframes]
-            all_anchored_kfs.extend(list(getattr(depth_service, "_anchored_kfs", []) or []))
+        if isinstance(depth_service, DepthCompletionService):
+            depth_service._rel_cache_capacity = max(256, n_kf_total + 16)
+        if n_kf_total > 1 and isinstance(depth_service, DepthCompletionService):
+            with ThreadPoolExecutor(max_workers=min(4, n_kf_total)) as executor:
+                stage1_items = list(executor.map(_stage1_load_and_warm, keyframes))
         else:
-            n_workers = min(4, n_kf_total)
-            chunk_sz = (n_kf_total + n_workers - 1) // n_workers
-            kf_chunks = [
-                (start_i, keyframes[start_i : start_i + chunk_sz])
-                for start_i in range(0, n_kf_total, chunk_sz)
-            ]
-            seed_rel_cache = dict(getattr(depth_service, "_rel_depth_cache", {}))
-            seed_rel_sig = dict(getattr(depth_service, "_rel_depth_cache_sig", {}))
-            seed_keep_keys = set(getattr(depth_service, "_keep_rel_depth_keys", ()))
+            stage1_items = [_stage1_load_and_warm(kf) for kf in keyframes]
 
-            def _prep_chunk(chunk_spec):
-                start_i, chunk_kfs = chunk_spec
-                local_svc = DepthCompletionService()
-                local_svc._rel_depth_cache.update(seed_rel_cache)
-                local_svc._rel_depth_cache_sig.update(seed_rel_sig)
-                local_svc._keep_rel_depth_keys.update(seed_keep_keys)
-                if start_i > 0:
-                    warm_i = max(0, start_i - 3)
-                    for j in range(warm_i, start_i):
-                        _prep_keyframe(keyframes[j], local_svc)
-                items_c = [_prep_keyframe(kf, local_svc) for kf in chunk_kfs]
-                return items_c, list(getattr(local_svc, "_anchored_kfs", []) or [])
+        prep_items = [_run_depthor_stage2(s1) for s1 in stage1_items]
 
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                chunk_results = list(executor.map(_prep_chunk, kf_chunks))
-            prep_items = []
-            for chunk_items, chunk_anchored in chunk_results:
-                prep_items.extend(chunk_items)
-                all_anchored_kfs.extend(chunk_anchored)
-
-        if all_anchored_kfs and isinstance(depth_service, DepthCompletionService):
+        if isinstance(depth_service, DepthCompletionService) and getattr(
+            depth_service, "_anchored_kfs", None
+        ):
             need_backfill = [
                 idx
                 for idx, it in enumerate(prep_items)
                 if it is not None and bool(it[7].get("unanchored_seed_fallback", False))
             ]
             if need_backfill:
-                depth_service._anchored_kfs = list(all_anchored_kfs)[-256:]
-                depth_service._last_anchored_kf = depth_service._anchored_kfs[-1]
                 for idx in need_backfill:
-                    item_bf = _prep_keyframe(prep_items[idx][0], depth_service)
+                    item_bf = _run_depthor_stage2(stage1_items[idx])
                     if item_bf is not None:
                         prep_items[idx] = item_bf
 
@@ -2533,7 +2553,14 @@ def run_3d_reconstruction(
             try:
                 from app.services.vggt_runner import run_vggt_inference
 
-                run_vggt_inference(session_dir, force_recompute=force_vggt)
+                try:
+                    run_vggt_inference(
+                        session_dir,
+                        force_recompute=force_vggt,
+                        prefer_server_vio=enable_server_vio,
+                    )
+                except TypeError:
+                    run_vggt_inference(session_dir, force_recompute=force_vggt)
             except Exception:
                 logger.exception("VGGT inference attempt failed; falling back to standard reconstruction")
                 _warn("vggt_prior", "VGGT inference failed; continuing without VGGT prior")

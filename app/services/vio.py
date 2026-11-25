@@ -59,7 +59,10 @@ from app.services.vio_core.eskf import SRESKF
 from app.services.vio_core.visual_frontend import VisualFrontend
 from app.services.vio_core.spad_depth_fusion import associate_spad_depth, compute_vl53l8cx_rays
 from app.services.vio_core.triangulation import point_3d_to_inverse_depth, compute_parallax_angle
-from app.services.vio_core.lidar_constraints import build_spad_lidar_constraint
+from app.services.vio_core.lidar_constraints import (
+    build_spad_lidar_constraint,
+    build_spad_scale_prior_constraint,
+)
 from app.services.vio_core.hub_imu_fusion import build_hub_imu_constraint
 from app.services.vio_core.rts_smoother import ManifoldRtsSmoother, _copy_state, resolve_rts_device, compute_process_noise_q
 from app.services.calibration import (
@@ -1357,6 +1360,11 @@ class ServerSideVioEstimator:
                                     frames_with_accepted_visual += 1
                             except (np.linalg.LinAlgError, ValueError) as exc:
                                 logger.debug("Visual update failed with numerical exception: %s", exc)
+                        if len(cur_spad_active) >= 4:
+                            y_sl, H_sl, R_sl = build_spad_scale_prior_constraint(
+                                eskf.state, dt_cam=dt_cam
+                            )
+                            eskf.update_measurement(y_sl, H_sl, R_sl, chi2_mult=100.0)
                         timings["eskf_update"] += time.perf_counter() - t_upd0
 
                         # 2. Velocity damping / ZUPT check using derotated optical flow + odometry
@@ -2548,6 +2556,7 @@ class ServerSideVioEstimator:
             "unique_spad": unique_spad,
             "median_spad": median_spad,
             "visual_accept_frac": visual_accept_frac,
+            "sl_final": float(eskf.state.sl),
         }
 
         timings["total"] = time.monotonic() - t_proc_start
@@ -3554,6 +3563,7 @@ def publish_session_vio(session_dir: str) -> bool:
         visual_accept_frac = float(gate_stats.get("visual_accept_frac", 0.0))
         ok_visual = (visual_accept_frac >= 0.50)
         gates["visual_accept_frames"] = {"ok": bool(ok_visual), "frac": visual_accept_frac}
+        gates["spad_scale_final"] = {"ok": True, "value": float(gate_stats.get("sl_final", 1.0))}
 
         gate_order = [
             "trajectory_rows",

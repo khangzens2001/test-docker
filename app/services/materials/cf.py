@@ -426,19 +426,19 @@ def _draw_cf_plan(
     max_x, max_y = corners_mm.max(axis=0)
     margin = max(400.0, float(max(bb_width, bb_depth)) * 0.1)
 
-    # Dimension annotations (width at bottom, depth at right)
+    # Dimension annotations (width at top, depth at right)
     ax_plan.annotate(
         "",
-        xy=(min_x, min_y - margin * 0.6),
-        xytext=(max_x, min_y - margin * 0.6),
+        xy=(min_x, max_y + margin * 0.6),
+        xytext=(max_x, max_y + margin * 0.6),
         arrowprops=dict(arrowstyle="<->", color=DIM_COLOR, linewidth=1.5),
     )
     ax_plan.text(
         (min_x + max_x) / 2.0,
-        min_y - margin * 0.8,
+        max_y + margin * 0.72,
         f"{bb_width:.2f} mm",
         ha="center",
-        va="top",
+        va="bottom",
         fontsize=12,
         fontweight="bold",
         color=DIM_COLOR,
@@ -467,9 +467,8 @@ def _draw_cf_plan(
     ax_plan.set_xticklabels([])
     ax_plan.set_yticklabels([])
     ax_plan.tick_params(axis="both", length=0)
-    ax_plan.invert_yaxis()
     ax_plan.set_xlim(min_x - margin * 1.5, max_x + margin * 1.5)
-    ax_plan.set_ylim(max_y + margin * 1.5, min_y - margin * 1.5)
+    ax_plan.set_ylim(min_y - margin * 1.6, max_y + margin * 1.5)
 
     legend_elems = [
         patches.Patch(facecolor=FLOOR_FILL, edgecolor=HEADER_COLOR, label="Floor Plan"),

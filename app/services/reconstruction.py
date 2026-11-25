@@ -117,6 +117,34 @@ def compute_pose_motion_factors(poses: list[np.ndarray]) -> list[float]:
     return factors
 
 
+def _mark_pgo_applied_in_metadata(session_dir: str) -> None:
+    """Atomically marks `pgo_applied: True` in `pgo_metadata.json`, preserving existing keys."""
+    import json
+
+    meta_path = os.path.join(session_dir, "pgo_metadata.json")
+    meta_tmp = meta_path + ".tmp"
+    payload: dict = {}
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                loaded = json.load(mf)
+            if isinstance(loaded, dict):
+                payload = dict(loaded)
+        except Exception:
+            payload = {}
+    payload["pgo_applied"] = True
+    try:
+        with open(meta_tmp, "w", encoding="utf-8") as mf:
+            json.dump(payload, mf)
+        os.replace(meta_tmp, meta_path)
+    except Exception:
+        try:
+            if os.path.isfile(meta_tmp):
+                os.unlink(meta_tmp)
+        except OSError:
+            pass
+
+
 def _decimate_if_needed(
     mesh: o3d.geometry.TriangleMesh, target_triangles: int = QEM_TRIANGLE_LIMIT
 ) -> o3d.geometry.TriangleMesh:
@@ -717,6 +745,14 @@ def reconcile_mesh_wall_bands_to_layout(
     r_caps = _compute_per_wall_safe_capture_radii(
         layout, l_char, max_capture_ratio, min_m=0.05, max_m=0.20
     )
+    out_ratio = max(float(max_capture_ratio), min(0.14 * h_lay / max(l_char, 1e-3), 0.22))
+    r_caps_out = _compute_per_wall_safe_capture_radii(
+        layout,
+        l_char,
+        out_ratio,
+        min_m=0.05,
+        max_m=min(0.14 * h_lay, 0.38 * l_char),
+    )
     is_obs, portals_by_wall = _build_layout_exclusion_masks(pts_c, layout, l_char)
 
     cell_m = float(np.clip(0.18 * l_char, 0.20, 0.45))
@@ -735,9 +771,10 @@ def reconcile_mesh_wall_bands_to_layout(
     best_abs_d = np.full(n_pts, np.inf, dtype=np.float64)
     best_shift_xy = np.zeros((n_pts, 2), dtype=np.float64)
 
-    for seg_info, r_cap_k in zip(segments, r_caps):
+    for seg_info, r_cap_k, r_out_raw in zip(segments, r_caps, r_caps_out):
         if seg_info is None or r_cap_k <= 1e-6:
             continue
+        r_out_k = max(float(r_cap_k), float(r_out_raw))
         wall_idx, a_k, _, t_k, n_in_k, len_k = seg_info
         rel_xy = pts_c[:, :2] - a_k
         along = rel_xy @ t_k
@@ -762,7 +799,7 @@ def reconcile_mesh_wall_bands_to_layout(
             & (pts_c[:, 2] >= -0.02 * h_lay)
             & (pts_c[:, 2] <= 1.02 * h_lay)
         )
-        cand_band = cand_base & (signed_d >= -r_cap_k) & (signed_d <= r_cap_k)
+        cand_band = cand_base & (signed_d >= -r_out_k) & (signed_d <= r_cap_k)
         idx_b = np.flatnonzero(cand_band)
         if len(idx_b) < 8:
             continue
@@ -799,7 +836,7 @@ def reconcile_mesh_wall_bands_to_layout(
                 continue
             d_med = float(np.median(d_vals))
             local_mad = 1.4826 * float(np.median(np.abs(d_vals - d_med)))
-            if local_mad <= mad_max and (-r_cap_k <= d_med <= 0.60 * r_cap_k):
+            if local_mad <= mad_max and (-r_out_k <= d_med <= 0.60 * r_cap_k):
                 valid_cell[iz, is_] = True
                 d_cell_grid[iz, is_] = d_med
 
@@ -1801,6 +1838,264 @@ def create_tsdf_grid(
     )
 
 
+def _gate_bridged_silhouette_corridor(
+    out: np.ndarray,
+    r5: np.ndarray,
+    c5: np.ndarray,
+    z5: np.ndarray,
+    *,
+    z_plane: np.ndarray | None = None,
+    z_plane_5: np.ndarray | None = None,
+    patch_r: int,
+    orig_depth: np.ndarray | None = None,
+) -> np.ndarray:
+    """Gate DepthOR occlusion-silhouette ramps using empirical SPAD pitch and projective-plane guard."""
+    src = np.asarray(out, dtype=np.float32)
+    res = src.copy()
+    if res.ndim != 2 or len(r5) < 4 or len(c5) != len(r5) or len(z5) != len(r5):
+        return res
+    ref_d = (
+        np.asarray(orig_depth, dtype=np.float32)
+        if (orig_depth is not None and np.asarray(orig_depth).shape == src.shape)
+        else src
+    )
+
+    h, w = res.shape
+    r5_raw = np.asarray(r5, dtype=np.float64)
+    c5_raw = np.asarray(c5, dtype=np.float64)
+    z5_f = np.asarray(z5, dtype=np.float64)
+    fin_5 = np.isfinite(r5_raw) & np.isfinite(c5_raw) & np.isfinite(z5_f) & (z5_f > 0.0)
+    if int(np.count_nonzero(fin_5)) < 4:
+        return res
+
+    r5_i = r5_raw[fin_5].astype(np.int64)
+    c5_i = c5_raw[fin_5].astype(np.int64)
+    z5_f = z5_f[fin_5]
+    valid_5 = (r5_i >= 0) & (r5_i < h) & (c5_i >= 0) & (c5_i < w)
+    if int(np.count_nonzero(valid_5)) < 4:
+        return res
+
+    r5_i = r5_i[valid_5]
+    c5_i = c5_i[valid_5]
+    z5_f = z5_f[valid_5]
+    r5_f = r5_i.astype(np.float64)
+    c5_f = c5_i.astype(np.float64)
+
+    dr_mat = r5_f[:, None] - r5_f[None, :]
+    dc_mat = c5_f[:, None] - c5_f[None, :]
+    d2 = dr_mat * dr_mat + dc_mat * dc_mat
+
+    nn_dists: list[float] = []
+    for i in range(len(r5_f)):
+        pos_d2 = d2[i][d2[i] > 0.0]
+        if pos_d2.size > 0:
+            nn_dists.append(float(np.sqrt(np.min(pos_d2))))
+    if not nn_dists:
+        return res
+
+    d_nn = float(np.median(nn_dists))
+    max_r_occ = max(int(patch_r), int(0.11 * float(max(h, w))))
+    r_occ = int(np.clip(np.ceil(0.85 * d_nn), int(patch_r), max_r_occ))
+    fg_rad_sq = (max(14.0, 1.8 * d_nn)) ** 2
+    col_rad_sq = (max(18.0, 2.2 * d_nn)) ** 2
+    f_approx = 0.85 * float(max(h, w))
+
+    protect_mask = np.zeros((h, w), dtype=bool)
+    for k in range(len(r5_i)):
+        rk = int(r5_i[k])
+        ck = int(c5_i[k])
+        zk = float(z5_f[k])
+        r0_k = max(0, rk - 1)
+        r1_k = min(h, rk + 2)
+        c0_k = max(0, ck - 1)
+        c1_k = min(w, ck + 2)
+        box = src[r0_k:r1_k, c0_k:c1_k]
+        box_ref = ref_d[r0_k:r1_k, c0_k:c1_k]
+        protect_mask[r0_k:r1_k, c0_k:c1_k] |= (
+            ((box > 0.0) & (np.abs(box - zk) <= 0.03 * zk))
+            | ((box_ref > 0.0) & (np.abs(box_ref - zk) <= 0.03 * zk))
+        )
+
+    use_plane = z_plane is not None and z_plane_5 is not None
+    if use_plane:
+        z_plane_5_f = np.asarray(z_plane_5, dtype=np.float64)
+        if len(z_plane_5_f) == len(fin_5) and not np.all(fin_5):
+            z_plane_5_f = z_plane_5_f[fin_5]
+        if len(z_plane_5_f) == len(valid_5) and not np.all(valid_5):
+            z_plane_5_f = z_plane_5_f[valid_5]
+        if len(z_plane_5_f) != len(z5_f):
+            use_plane = False
+        else:
+            z_plane_j = z_plane[r5_i, c5_i].astype(np.float64)
+            plane_fg_ok = (
+                np.isfinite(z_plane_j)
+                & ((z_plane_j - z5_f) >= np.maximum(0.055, 0.050 * z_plane_j))
+            )
+
+    dz_dr_src: np.ndarray | None = None
+    dz_dc_src: np.ndarray | None = None
+    dz_dr_ref: np.ndarray | None = None
+    dz_dc_ref: np.ndarray | None = None
+
+    for i in range(len(r5_i)):
+        z_bg = float(z5_f[i])
+        ri = int(r5_i[i])
+        ci = int(c5_i[i])
+
+        fg_cand = (d2[i] > 0.0) & (d2[i] <= fg_rad_sq) & ((z_bg - z5_f) >= max(0.08, 0.08 * z_bg))
+        if use_plane:
+            zp_i = float(z_plane_5_f[i])
+            if not np.isfinite(zp_i) or abs(z_bg - zp_i) > 0.040 * z_bg:
+                continue
+            fg_cand &= plane_fg_ok
+
+        if not np.any(fg_cand):
+            continue
+
+        cand_idx = np.flatnonzero(fg_cand)
+        j_star = int(cand_idx[int(np.argmin(d2[i, cand_idx]))])
+        rj = int(r5_i[j_star])
+        cj = int(c5_i[j_star])
+        z_fg = float(z5_f[j_star])
+
+        pull_bg = z_bg - float(ref_d[ri, ci])
+        pull_fg_abs = abs(float(ref_d[rj, cj]) - z_fg)
+        if abs(pull_bg) < 0.012 * z_bg and pull_fg_abs < 0.012 * z_fg:
+            prof_d = src
+        elif (
+            0.012 * z_bg <= pull_bg <= 0.080 * z_bg
+            and float(ref_d[ri, ci]) > z_fg + 0.55 * (z_bg - z_fg)
+            and pull_fg_abs < 0.040 * z_fg
+        ):
+            prof_d = ref_d
+        else:
+            continue
+
+        dist_ij = float(np.sqrt(d2[i, j_star]))
+        if dist_ij < 8.0:
+            continue
+
+        z_bar = 0.5 * (z_bg + z_fg)
+        slope_3d = (z_bg - z_fg) / max(z_bar * (dist_ij / f_approx), 1e-6)
+        if slope_3d < 2.10:
+            continue
+
+        u_r = float(r5_f[j_star] - r5_f[i]) / dist_ij
+        u_c = float(c5_f[j_star] - c5_f[i]) / dist_ij
+
+        # Collinear two-sided plateau verification along +/- u_ij:
+        # Rejects steep oblique walls and concave 90-deg wall-wall / wall-floor junctions.
+        dist_from_i = np.sqrt(np.maximum(d2[i], 1e-12))
+        proj_from_i = (r5_f - r5_f[i]) * u_r + (c5_f - c5_f[i]) * u_c
+        col_bg = (d2[i] > 0.0) & (d2[i] <= col_rad_sq) & (proj_from_i <= -0.75 * dist_from_i)
+        has_bg_plateau = bool(np.any(col_bg & (np.abs(z5_f - z_bg) <= 0.045 * z_bg)))
+
+        dist_from_j = np.sqrt(np.maximum(d2[j_star], 1e-12))
+        proj_from_j = (r5_f - r5_f[j_star]) * u_r + (c5_f - c5_f[j_star]) * u_c
+        col_fg = (d2[j_star] > 0.0) & (d2[j_star] <= col_rad_sq) & (proj_from_j >= 0.75 * dist_from_j)
+        has_fg_plateau = bool(np.any(col_fg & (np.abs(z5_f - z_fg) <= 0.050 * z_fg)))
+
+        if np.any(col_fg):
+            if not has_fg_plateau:
+                continue
+        elif slope_3d < 3.0 or not (use_plane or has_bg_plateau):
+            continue
+
+        if not use_plane:
+            if np.any(col_bg):
+                if not has_bg_plateau:
+                    continue
+            elif slope_3d < 3.0 or not has_fg_plateau:
+                continue
+
+        lo_z = z_fg + max(0.03, 0.025 * z_fg)
+        hi_z = z_bg - max(0.025, 0.020 * z_bg)
+        if hi_z <= lo_z:
+            continue
+
+        # Confirm an un-localized smeared bridging ramp across the inter-anchor segment
+        # (sharp RGB-localized steps are already gated locally by compute_depth_incidence_weight).
+        step_z = z_bg - z_fg
+        n_seg = int(np.ceil(dist_ij)) + 1
+        t_seg = np.linspace(0.0, 1.0, n_seg)
+        r_seg = np.clip(np.round(r5_f[i] + t_seg * (r5_f[j_star] - r5_f[i])).astype(np.int64), 0, h - 1)
+        c_seg = np.clip(np.round(c5_f[i] + t_seg * (c5_f[j_star] - c5_f[i])).astype(np.int64), 0, w - 1)
+        z_seg = prof_d[r_seg, c_seg].astype(np.float64)
+        if np.any(z_seg <= 0.0):
+            continue
+        seg_diffs = -np.diff(z_seg)
+        if float(np.max(np.abs(seg_diffs))) >= 0.22 * step_z:
+            continue
+        mid_frac = float(np.mean((z_seg > z_fg + 0.18 * step_z) & (z_seg < z_bg - 0.18 * step_z)))
+        mono_frac = float(np.mean(seg_diffs >= -0.015 * step_z))
+        if mid_frac < 0.45 or mono_frac < 0.80:
+            continue
+
+        # Bridging interpolants (linear-z, log-z bilateral, or projective 1/z) satisfy z(t) <= z_lin(t)
+        # by AM-GM-HM, whereas a real grazing orthogonal return wall meeting a recessed wall at an
+        # interior concave corner bows deeper than the linear chord z_lin and forms a local depth pocket.
+        z_lin = float(z_seg[0]) - t_seg * (float(z_seg[0]) - float(z_seg[-1]))
+        chord_dev = z_seg - z_lin
+        if (
+            float(np.sqrt(np.mean(chord_dev * chord_dev))) >= 0.13 * step_z
+            or float(np.percentile(chord_dev, 90)) >= 0.16 * step_z
+        ):
+            continue
+        if not use_plane and np.any(col_bg):
+            col_bg_idx = np.flatnonzero(col_bg)
+            s_bg_arr = (z5_f[col_bg_idx] - z_bg) / np.maximum(
+                z_bg * (-proj_from_i[col_bg_idx]) / f_approx, 1e-6
+            )
+            if (
+                float(np.median(s_bg_arr)) <= -0.12
+                and float(np.max(z_seg)) >= float(z_seg[0]) + 0.003 * z_bg
+            ):
+                continue
+
+        if prof_d is ref_d:
+            if dz_dr_ref is None:
+                dz_dr_ref, dz_dc_ref = np.gradient(ref_d)
+            dz_dr_cur, dz_dc_cur = dz_dr_ref, dz_dc_ref
+        else:
+            if dz_dr_src is None:
+                dz_dr_src, dz_dc_src = np.gradient(src)
+            dz_dr_cur, dz_dc_cur = dz_dr_src, dz_dc_src
+
+        r0 = max(0, ri - r_occ)
+        r1 = min(h, ri + r_occ + 1)
+        c0 = max(0, ci - r_occ)
+        c1 = min(w, ci + r_occ + 1)
+
+        rr, cc = np.ogrid[r0:r1, c0:c1]
+        dr_pix = (rr - ri).astype(np.float64)
+        dc_pix = (cc - ci).astype(np.float64)
+        proj_ij = dr_pix * u_r + dc_pix * u_c
+        in_corridor = (
+            (proj_ij >= 0.0)
+            & (proj_ij <= dist_ij)
+            & ((dr_pix * dr_pix + dc_pix * dc_pix) <= float(r_occ * r_occ))
+        )
+        dir_ramp_grad = -(dz_dr_cur[r0:r1, c0:c1] * u_r + dz_dc_cur[r0:r1, c0:c1] * u_c)
+        g_lin = max(float(z_seg[0]) - float(z_seg[-1]), 0.35 * step_z) / dist_ij
+
+        prof_win = prof_d[r0:r1, c0:c1]
+        out_win = res[r0:r1, c0:c1]
+        prot_win = protect_mask[r0:r1, c0:c1]
+        gate_win = (
+            in_corridor
+            & (~prot_win)
+            & (out_win > 0.0)
+            & (prof_win > lo_z)
+            & (prof_win < hi_z)
+            & (dir_ramp_grad >= 0.45 * g_lin)
+            & (dir_ramp_grad <= 2.50 * g_lin)
+        )
+        if np.any(gate_win):
+            out_win[gate_win] = 0.0
+
+    return res
+
+
 def _rectify_and_gate_depth_bridging_ns(
     depth: np.ndarray,
     sparse_tof: np.ndarray | None,
@@ -1836,6 +2131,7 @@ def _rectify_and_gate_depth_bridging_ns(
     z_max_r = 6.0 * med_z5
     d5 = out[r5, c5]
     pull = z5 - d5
+    z_plane = None
     z_plane_5 = z5.copy()
 
     if len(z5) >= 8:
@@ -1910,9 +2206,19 @@ def _rectify_and_gate_depth_bridging_ns(
             except Exception as e:
                 logger.debug(f"Projective plane peripheral gate skipped: {e}")
 
+    patch_r = max(7, int(round(0.035 * max(h, w))))
     pull_min_thr = 0.012 * z_plane_5
     if not np.any(np.abs(pull) >= pull_min_thr):
-        return out
+        return _gate_bridged_silhouette_corridor(
+            out,
+            r5,
+            c5,
+            z5,
+            z_plane=z_plane,
+            z_plane_5=z_plane_5,
+            patch_r=patch_r,
+            orig_depth=depth,
+        )
 
     d2 = (r5[:, None] - r5[None, :]) ** 2 + (c5[:, None] - c5[None, :]) ** 2
     rad_sq = (0.20 * float(max(h, w))) ** 2
@@ -1926,9 +2232,17 @@ def _rectify_and_gate_depth_bridging_ns(
     pull_max_thr = np.where(pull >= 0.0, pull_pos_max, pull_neg_max)
     bridged_pts = coherent_bg & (np.abs(pull) >= pull_min_thr) & (np.abs(pull) <= pull_max_thr)
     if not np.any(bridged_pts):
-        return out
+        return _gate_bridged_silhouette_corridor(
+            out,
+            r5,
+            c5,
+            z5,
+            z_plane=z_plane,
+            z_plane_5=z_plane_5,
+            patch_r=patch_r,
+            orig_depth=depth,
+        )
 
-    patch_r = max(7, int(round(0.035 * max(h, w))))
     core_r = max(4.0, 0.55 * float(patch_r))
     for idx in np.flatnonzero(bridged_pts):
         ri = int(r5[idx])
@@ -1943,8 +2257,9 @@ def _rectify_and_gate_depth_bridging_ns(
         sub_orig = depth[r0:r1, c0:c1]
         is_neg_pull = float(pull[idx]) < 0.0
         sub_tol = (0.035 if is_neg_pull else 0.023) * d_center
+        valid_orig = (sub_orig > z_min_r) & (np.abs(sub_orig - d_center) <= sub_tol)
         valid_sub = (sub > z_min_r) & (np.abs(sub_orig - d_center) <= sub_tol)
-        if not np.any(valid_sub):
+        if not np.any(valid_orig):
             continue
         std_thr = 0.020 * d_center
         if bool(has_fg_jump[idx]) and float(pull[idx]) > 0.0 and float(np.std(sub_orig[sub_orig > z_min_r])) > std_thr:
@@ -1959,6 +2274,8 @@ def _rectify_and_gate_depth_bridging_ns(
             out[r_k0:r_k1, c_k0:c_k1][k_valid] = np.float32(z_target)
             out[ri, ci] = np.float32(z_target)
         elif not bool(has_fg_jump[idx]):
+            if not np.any(valid_sub):
+                continue
             # Smooth wall patch: anchor inner core to status=5 and feather border
             # both spatially and bilaterally in depth to avoid 1-pixel step cliffs.
             rr, cc = np.ogrid[r0:r1, c0:c1]
@@ -1982,7 +2299,16 @@ def _rectify_and_gate_depth_bridging_ns(
                 else:
                     anchored = sub + w_blend * np.minimum(0.0, np.float32(z_target) - sub)
                     sub[valid_pos] = np.minimum(sub[valid_pos], anchored[valid_pos])
-    return out
+    return _gate_bridged_silhouette_corridor(
+        out,
+        r5,
+        c5,
+        z5,
+        z_plane=z_plane,
+        z_plane_5=z_plane_5,
+        patch_r=patch_r,
+        orig_depth=depth,
+    )
 
 
 def rectify_and_gate_depth_bridging(
@@ -2000,6 +2326,416 @@ def rectify_and_gate_depth_bridging(
         rgb=rgb,
         **kwargs,
     )
+
+
+def _gate_unanchored_carving_against_multiview_surface(
+    prepped_frames: list[tuple[np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]],
+    poses: list[np.ndarray],
+    intrinsics: np.ndarray,
+    sparse_tofs: list[np.ndarray] | None,
+    sparse_statuses: list[np.ndarray] | None,
+    *,
+    rad_weight: np.ndarray,
+    motion_factors: list[float],
+    voxel_length: float,
+    sdf_trunc: float,
+    gravity: np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Suppress TSDF free-space carving by unanchored rays passing through established interior columns.
+
+    Operates in a gravity-aligned Sim(3)-equivariant voxel frame strictly inside the 2D
+    ConvexHull of physical status=5 returns (protecting 100% of outer walls and concave corners),
+    requiring multi-sector surface consensus, local status=5 support, vertical column continuity,
+    and zero upper status=5 free-space traversal behind the foreground face.
+    """
+    from scipy.spatial import ConvexHull
+
+    n_frames = len(prepped_frames)
+    depths_out = [fr[2] for fr in prepped_frames]
+    if n_frames < 4 or sparse_tofs is None or len(poses) != n_frames:
+        return depths_out
+
+    s5_chunks = [fr[0] for fr in prepped_frames if fr[0] is not None and len(fr[0]) > 0]
+    if sum(len(c) for c in s5_chunks) < 16:
+        return depths_out
+
+    height, width = depths_out[0].shape
+    if height < 8 or width < 8:
+        return depths_out
+
+    g_hat = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if gravity is not None:
+        gv = np.asarray(gravity, dtype=np.float64).reshape(-1)
+        if gv.size >= 3 and np.all(np.isfinite(gv[:3])) and float(np.linalg.norm(gv[:3])) > 1e-6:
+            g_hat = -gv[:3] / float(np.linalg.norm(gv[:3]))
+
+    ref_ax = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(g_hat[0])) < 0.85
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    e1 = np.cross(ref_ax, g_hat)
+    e1 /= max(float(np.linalg.norm(e1)), 1e-9)
+    e2 = np.cross(g_hat, e1)
+    R_align = np.column_stack([e1, e2, g_hat])
+
+    s5_all = np.vstack(s5_chunks) @ R_align
+    s5_uv = s5_all[:, :2]
+    z_ceil_est = float(np.percentile(s5_all[:, 2], 98.5))
+    z_floor_est = float(np.percentile(s5_all[:, 2], 1.5))
+    h_est = max(z_ceil_est - z_floor_est, 1e-3)
+    r_uv = np.linalg.norm(s5_uv - np.median(s5_uv, axis=0), axis=1)
+    s5_uv_clean = s5_uv[r_uv <= float(np.percentile(r_uv, 99.5))]
+    if len(s5_uv_clean) < 12:
+        return depths_out
+    try:
+        hull = ConvexHull(s5_uv_clean)
+        hull_eq = hull.equations
+        span_u = float(np.percentile(s5_uv_clean[:, 0], 99.0) - np.percentile(s5_uv_clean[:, 0], 1.0))
+        span_v = float(np.percentile(s5_uv_clean[:, 1], 99.0) - np.percentile(s5_uv_clean[:, 1], 1.0))
+        l_room_min = max(min(span_u, span_v), 1e-3)
+    except Exception:
+        return depths_out
+    hull_inset = max(0.055 * l_room_min, 2.5 * float(sdf_trunc))
+
+    fx = max(float(intrinsics[0, 0]), 1e-6)
+    fy = max(float(intrinsics[1, 1]), 1e-6)
+    cx = float(intrinsics[0, 2])
+    cy = float(intrinsics[1, 2])
+    v_sz = max(2.5 * float(voxel_length), 1e-6)
+    tau_occ = max(2.0 * float(sdf_trunc), 2.5 * v_sz)
+    clear_margin = max(3.5 * float(sdf_trunc), 5.5 * v_sz)
+
+    origin_ref = np.mean(np.array([np.asarray(p, dtype=np.float64)[:3, 3] for p in poses]), axis=0) @ R_align
+    COORD_OFF = 262144
+    COORD_MAX = 524287
+
+    def _pack_aligned_view(pts_a: np.ndarray, vbins: np.ndarray) -> np.ndarray:
+        ijk = np.clip(np.floor((pts_a - origin_ref[None, :]) / v_sz).astype(np.int64) + COORD_OFF, 0, COORD_MAX)
+        vkey = (ijk[:, 0] << 38) | (ijk[:, 1] << 19) | ijk[:, 2]
+        return (vkey << 5) | (np.asarray(vbins, dtype=np.int64) & 0x1F)
+
+    def _pack_aligned_only(pts_a: np.ndarray) -> np.ndarray:
+        ijk = np.clip(np.floor((pts_a - origin_ref[None, :]) / v_sz).astype(np.int64) + COORD_OFF, 0, COORD_MAX)
+        return (ijk[:, 0] << 38) | (ijk[:, 1] << 19) | ijk[:, 2]
+
+    def _vbins_aligned(dirs_a: np.ndarray) -> np.ndarray:
+        dn = dirs_a / np.maximum(np.linalg.norm(dirs_a, axis=1, keepdims=True), 1e-9)
+        sec = np.floor(((np.arctan2(dn[:, 1], dn[:, 0]) + np.pi) / (2.0 * np.pi)) * 24.0).astype(np.int64) % 24
+        return np.where(np.abs(dn[:, 2]) > 0.92, np.int64(24), sec)
+
+    stride = max(2, min(height, width) // 80)
+    off_s = stride // 2
+    ys_s = np.arange(off_s, height, stride, dtype=np.int64)
+    xs_s = np.arange(off_s, width, stride, dtype=np.int64)
+    vs_g, us_g = np.meshgrid(ys_s, xs_s, indexing="ij")
+    rad_sub = rad_weight[off_s::stride, off_s::stride].astype(np.float64)
+    ray_ux_sub = (us_g.astype(np.float64) - cx) / fx
+    ray_vy_sub = (vs_g.astype(np.float64) - cy) / fy
+
+    surf_kvb_chunks: list[np.ndarray] = []
+    surf_w_chunks: list[np.ndarray] = []
+    surf_anc_chunks: list[np.ndarray] = []
+    surf_dx_chunks: list[np.ndarray] = []
+    surf_dy_chunks: list[np.ndarray] = []
+    free_kvb_chunks: list[np.ndarray] = []
+    free_w_chunks: list[np.ndarray] = []
+    frame_cache: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+    ] = []
+
+    for i in range(n_frames):
+        _, _, d_g, inc_g = prepped_frames[i]
+        p_arr = np.asarray(poses[i], dtype=np.float64)
+        R_ac = R_align.T @ p_arr[:3, :3]
+        t_a = p_arr[:3, 3] @ R_align
+        w_pitch = float(np.clip(1.0 - abs(float(R_ac[2, 2])) ** 2, 0.08, 1.0)) ** 2
+
+        d_sub = d_g[off_s::stride, off_s::stride].astype(np.float64)
+        inc_sub = inc_g[off_s::stride, off_s::stride].astype(np.float64)
+        ok_sub = np.isfinite(d_sub) & (d_sub > 0.0) & (inc_sub > 0.0)
+
+        tof_i = sparse_tofs[i] if i < len(sparse_tofs) else None
+        st_i = sparse_statuses[i] if (sparse_statuses is not None and i < len(sparse_statuses)) else None
+        r5 = np.empty(0, dtype=np.int64)
+        c5 = np.empty(0, dtype=np.int64)
+        z5 = np.empty(0, dtype=np.float64)
+        if tof_i is not None and tof_i.shape == (height, width):
+            m_s5 = np.isfinite(tof_i) & (tof_i > 0.0)
+            if st_i is not None and np.any(st_i != 0):
+                m_s5 &= st_i == 5
+            r5, c5 = np.where(m_s5)
+            if len(r5) > 0:
+                z5 = tof_i[r5, c5].astype(np.float64)
+
+        w_anc_sub = np.zeros(d_sub.shape, dtype=np.float64)
+        if len(r5) >= 1 and np.any(ok_sub):
+            r5_f = r5.astype(np.float64)
+            c5_f = c5.astype(np.float64)
+            if len(r5) >= 2:
+                d2_55 = (r5_f[:, None] - r5_f[None, :]) ** 2 + (c5_f[:, None] - c5_f[None, :]) ** 2
+                nn_5 = np.min(np.where(d2_55 > 0.0, d2_55, np.inf), axis=1)
+                fin5 = np.isfinite(nn_5)
+                d_nn_i = float(np.median(np.sqrt(nn_5[fin5]))) if np.any(fin5) else 0.14 * float(max(height, width))
+            else:
+                d_nn_i = 0.14 * float(max(height, width))
+            d_nn_i = max(d_nn_i, 4.0)
+
+            d_at_5 = d_g[r5, c5].astype(np.float64)
+            ov_m = d_at_5 > 0.0
+            if int(np.count_nonzero(ov_m)) >= 4:
+                sig_log_i = float(np.clip(1.4826 * float(np.median(np.abs(np.log(d_at_5[ov_m] / z5[ov_m])))), 0.025, 0.12))
+            else:
+                sig_log_i = 0.045
+
+            vs_ok = vs_g[ok_sub].astype(np.float64)
+            us_ok = us_g[ok_sub].astype(np.float64)
+            d2_pix = (vs_ok[:, None] - r5_f[None, :]) ** 2 + (us_ok[:, None] - c5_f[None, :]) ** 2
+            nn_k = np.argmin(d2_pix, axis=1)
+            d_px = np.sqrt(d2_pix[np.arange(len(nn_k)), nn_k])
+            w_anc_sub[ok_sub] = np.exp(
+                -0.5 * (d_px / (0.45 * d_nn_i)) ** 4
+                - 0.5 * (np.log(np.maximum(d_sub[ok_sub], 1e-6) / np.maximum(z5[nn_k], 1e-6)) / (2.0 * sig_log_i)) ** 2
+            )
+
+        m_fac = float(motion_factors[i]) if i < len(motion_factors) else 1.0
+        base_prec_sub = (inc_sub ** 2) * (rad_sub ** 2) * (m_fac ** 2) * w_pitch
+        w_surf_sub = base_prec_sub * (0.20 + 0.80 * w_anc_sub)
+        I_ray_sub = base_prec_sub * (0.06 + 0.94 * w_anc_sub)
+
+        if np.any(ok_sub):
+            z_ok = d_sub[ok_sub]
+            pts_c = np.column_stack([ray_ux_sub[ok_sub] * z_ok, ray_vy_sub[ok_sub] * z_ok, z_ok])
+            dirs_a_ok = pts_c @ R_ac.T
+            pts_a = dirs_a_ok + t_a[None, :]
+            signed_d = pts_a[:, :2] @ hull_eq[:, :2].T + hull_eq[:, 2][None, :]
+            in_interior = (
+                (np.max(signed_d, axis=1) <= -hull_inset)
+                & (pts_a[:, 2] >= z_floor_est + 0.06 * h_est)
+                & (pts_a[:, 2] <= z_ceil_est - 0.04 * h_est)
+            )
+            if np.any(in_interior):
+                d_xy = dirs_a_ok[in_interior, :2]
+                d_nrm = np.maximum(np.linalg.norm(d_xy, axis=1), 1e-6)
+                kvb_i = _pack_aligned_view(pts_a[in_interior], _vbins_aligned(dirs_a_ok[in_interior]))
+                u_kvb, inv_u = np.unique(kvb_i, return_inverse=True)
+                w_max_i = np.zeros(len(u_kvb), dtype=np.float64)
+                a_max_i = np.zeros(len(u_kvb), dtype=np.float64)
+                dx_sum_i = np.zeros(len(u_kvb), dtype=np.float64)
+                dy_sum_i = np.zeros(len(u_kvb), dtype=np.float64)
+                np.maximum.at(w_max_i, inv_u, w_surf_sub[ok_sub][in_interior])
+                np.maximum.at(a_max_i, inv_u, w_anc_sub[ok_sub][in_interior])
+                np.add.at(dx_sum_i, inv_u, d_xy[:, 0] / d_nrm)
+                np.add.at(dy_sum_i, inv_u, d_xy[:, 1] / d_nrm)
+                surf_kvb_chunks.append(u_kvb)
+                surf_w_chunks.append(w_max_i)
+                surf_anc_chunks.append(a_max_i)
+                surf_dx_chunks.append(dx_sum_i)
+                surf_dy_chunks.append(dy_sum_i)
+
+        if len(z5) > 0:
+            dir5_c = np.column_stack(
+                [(c5.astype(np.float64) - cx) / fx, (r5.astype(np.float64) - cy) / fy, np.ones(len(z5), dtype=np.float64)]
+            )
+            cos5_cam = np.clip(1.0 / np.maximum(np.linalg.norm(dir5_c, axis=1), 1e-6), 0.1, 1.0)
+            max_carve_d = z5 - tau_occ
+            valid_f5 = max_carve_d > (2.0 * v_sz)
+            if np.any(valid_f5):
+                t0_f = 2.0 * v_sz
+                n_steps_5 = min(48, max(8, int(round(float(np.median(z5[valid_f5])) / v_sz))))
+                t_steps = t0_f + np.linspace(0.0, 1.0, n_steps_5, dtype=np.float64)[None, :] * np.maximum(
+                    max_carve_d[valid_f5, None] - t0_f, 0.0
+                )
+                dir5_a = dir5_c[valid_f5] @ R_ac.T
+                pts_free = t_a[None, None, :] + t_steps[:, :, None] * dir5_a[:, None, :]
+                w_free_pts = np.broadcast_to((w_pitch * (cos5_cam[valid_f5] ** 2))[:, None], t_steps.shape).ravel()
+                kvb_f = _pack_aligned_view(pts_free.reshape(-1, 3), np.repeat(_vbins_aligned(dir5_a), n_steps_5))
+                u_kf, inv_f = np.unique(kvb_f, return_inverse=True)
+                wf_max = np.zeros(len(u_kf), dtype=np.float64)
+                np.maximum.at(wf_max, inv_f, w_free_pts)
+                free_kvb_chunks.append(u_kf)
+                free_w_chunks.append(wf_max)
+
+        frame_cache.append(
+            (d_sub, w_anc_sub, I_ray_sub, R_ac, t_a, r5 if len(r5) > 0 else None, c5 if len(c5) > 0 else None)
+        )
+
+    if not surf_kvb_chunks:
+        return depths_out
+
+    all_s_kvb = np.concatenate(surf_kvb_chunks)
+    all_s_w = np.concatenate(surf_w_chunks)
+    all_s_anc = np.concatenate(surf_anc_chunks)
+    all_s_dx = np.concatenate(surf_dx_chunks)
+    all_s_dy = np.concatenate(surf_dy_chunks)
+    u_s_kvb, inv_s = np.unique(all_s_kvb, return_inverse=True)
+    w_s_vb = np.zeros(len(u_s_kvb), dtype=np.float64)
+    a_s_vb = np.zeros(len(u_s_kvb), dtype=np.float64)
+    dx_vb = np.zeros(len(u_s_kvb), dtype=np.float64)
+    dy_vb = np.zeros(len(u_s_kvb), dtype=np.float64)
+    np.maximum.at(w_s_vb, inv_s, all_s_w)
+    np.maximum.at(a_s_vb, inv_s, all_s_anc)
+    np.add.at(dx_vb, inv_s, all_s_dx)
+    np.add.at(dy_vb, inv_s, all_s_dy)
+
+    u_vkeys, inv_vk = np.unique(u_s_kvb >> 5, return_inverse=True)
+    sum_vb = np.zeros(len(u_vkeys), dtype=np.float64)
+    max_vb = np.zeros(len(u_vkeys), dtype=np.float64)
+    max_anc_vk = np.zeros(len(u_vkeys), dtype=np.float64)
+    cnt_vb = np.zeros(len(u_vkeys), dtype=np.int64)
+    dx_vk = np.zeros(len(u_vkeys), dtype=np.float64)
+    dy_vk = np.zeros(len(u_vkeys), dtype=np.float64)
+    np.add.at(sum_vb, inv_vk, w_s_vb)
+    np.maximum.at(max_vb, inv_vk, w_s_vb)
+    np.maximum.at(max_anc_vk, inv_vk, a_s_vb)
+    np.add.at(cnt_vb, inv_vk, 1)
+    np.add.at(dx_vk, inv_vk, dx_vb)
+    np.add.at(dy_vk, inv_vk, dy_vb)
+    e_surf = sum_vb - max_vb
+
+    pos_m = (cnt_vb >= 2) & (e_surf > 0.04) & (max_anc_vk >= 0.25)
+    if not np.any(pos_m):
+        return depths_out
+    cand_vk = u_vkeys[pos_m]
+    cand_score = e_surf[pos_m].copy()
+    cdx = dx_vk[pos_m]
+    cdy = dy_vk[pos_m]
+
+    c_ix = (cand_vk >> 38) & 0x7FFFF
+    c_iy = (cand_vk >> 19) & 0x7FFFF
+    c_iz = cand_vk & 0x7FFFF
+
+    # Self-calibrated height continuity bounded below by room height h_est so solitary low
+    # fixtures in column-free rooms are not misclassified as full-height structural columns.
+    iz_floor_v = int(np.floor((z_floor_est - origin_ref[2]) / v_sz)) + COORD_OFF
+    iz_surf_top = int(np.percentile(c_iz, 98.0)) if len(c_iz) > 0 else int(np.max(c_iz))
+    min_col_span_vox = max(1, int(round(0.42 * h_est / v_sz)))
+    obs_span_vox = int(round(0.68 * max(iz_surf_top - iz_floor_v, 1)))
+    iz_tall_req = iz_floor_v + max(obs_span_vox, min_col_span_vox)
+    col_s = (c_ix << 19) | c_iy
+    u_cs, inv_cs = np.unique(col_s, return_inverse=True)
+    max_surf_iz = np.zeros(len(u_cs), dtype=np.int64)
+    np.maximum.at(max_surf_iz, inv_cs, c_iz)
+    reaches_top = np.zeros(len(cand_vk), dtype=bool)
+    for ox in (-1, 0, 1):
+        for oy in (-1, 0, 1):
+            q_c = (np.clip(c_ix + ox, 0, COORD_MAX) << 19) | np.clip(c_iy + oy, 0, COORD_MAX)
+            q_i = np.searchsorted(u_cs, q_c)
+            q_ic = np.minimum(q_i, len(u_cs) - 1)
+            reaches_top |= (q_i < len(u_cs)) & (u_cs[q_ic] == q_c) & (max_surf_iz[q_ic] >= iz_tall_req)
+    cand_score[~reaches_top] = 0.0
+    if not np.any(cand_score > 0.04):
+        return depths_out
+
+    if free_kvb_chunks:
+        u_f_kvb, inv_fk = np.unique(np.concatenate(free_kvb_chunks), return_inverse=True)
+        w_f_vb = np.zeros(len(u_f_kvb), dtype=np.float64)
+        np.maximum.at(w_f_vb, inv_fk, np.concatenate(free_w_chunks))
+        uf_vkeys, inv_fv = np.unique(u_f_kvb >> 5, return_inverse=True)
+        e_free = np.zeros(len(uf_vkeys), dtype=np.float64)
+        np.add.at(e_free, inv_fv, w_f_vb)
+
+        pos_idx = np.searchsorted(uf_vkeys, cand_vk)
+        pos_idx_c = np.minimum(pos_idx, len(uf_vkeys) - 1)
+        hit_free = (pos_idx < len(uf_vkeys)) & (uf_vkeys[pos_idx_c] == cand_vk)
+        cand_score[hit_free] -= 2.50 * e_free[pos_idx_c[hit_free]]
+
+        iz_clim = int(np.floor((z_ceil_est - 0.08 * h_est - origin_ref[2]) / v_sz)) + COORD_OFF
+
+        # Ray-interior +2.0-voxel 3x3 upper status=5 free-space cancellation (rejects finite-height fixtures)
+        d_n = np.maximum(np.hypot(cdx, cdy), 1e-6)
+        b_ix = np.clip(np.round(c_ix + 2.0 * (cdx / d_n)).astype(np.int64), 0, COORD_MAX)
+        b_iy = np.clip(np.round(c_iy + 2.0 * (cdy / d_n)).astype(np.int64), 0, COORD_MAX)
+        f_ix = (uf_vkeys >> 38) & 0x7FFFF
+        f_iy = (uf_vkeys >> 19) & 0x7FFFF
+        f_iz = uf_vkeys & 0x7FFFF
+        valid_uf = (e_free >= 0.15) & (f_iz <= iz_clim)
+        if np.any(valid_uf):
+            u_cf, inv_cf = np.unique((f_ix[valid_uf] << 19) | f_iy[valid_uf], return_inverse=True)
+            max_free_iz = np.zeros(len(u_cf), dtype=np.int64)
+            np.maximum.at(max_free_iz, inv_cf, f_iz[valid_uf])
+            has_free_above = np.zeros(len(cand_vk), dtype=bool)
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    q_c = (np.clip(b_ix + ox, 0, COORD_MAX) << 19) | np.clip(b_iy + oy, 0, COORD_MAX)
+                    q_i = np.searchsorted(u_cf, q_c)
+                    q_ic = np.minimum(q_i, len(u_cf) - 1)
+                    has_free_above |= (q_i < len(u_cf)) & (u_cf[q_ic] == q_c) & (max_free_iz[q_ic] >= c_iz + 2)
+            cand_score[has_free_above] = 0.0
+
+    surv_m = cand_score > 0.04
+    if not np.any(surv_m):
+        return depths_out
+    surv_vk = cand_vk[surv_m]
+    surv_sc = cand_score[surv_m]
+
+    # Horizontal-only 5-cell cross dilation (zero vertical expansion across fixture lids)
+    ix_s = (surv_vk >> 38) & 0x7FFFF
+    iy_s = (surv_vk >> 19) & 0x7FFFF
+    iz_s = surv_vk & 0x7FFFF
+    dil_vks: list[np.ndarray] = []
+    dil_scs: list[np.ndarray] = []
+    for dx_o, dy_o in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+        nx_c = np.clip(ix_s + dx_o, 0, COORD_MAX)
+        ny_c = np.clip(iy_s + dy_o, 0, COORD_MAX)
+        dil_vks.append((nx_c << 38) | (ny_c << 19) | iz_s)
+        dil_scs.append(surv_sc)
+    dil_vkeys, inv_d = np.unique(np.concatenate(dil_vks), return_inverse=True)
+    dil_scores = np.zeros(len(dil_vkeys), dtype=np.float64)
+    np.maximum.at(dil_scores, inv_d, np.concatenate(dil_scs))
+
+    gated_out: list[np.ndarray] = []
+    n_dil = len(dil_vkeys)
+    ny_s, nx_s = (len(ys_s), len(xs_s))
+    rmap = np.minimum(np.arange(height, dtype=np.int64) // stride, ny_s - 1)
+    cmap = np.minimum(np.arange(width, dtype=np.int64) // stride, nx_s - 1)
+
+    for i in range(n_frames):
+        d_raw = depths_out[i]
+        d_sub, w_anc_sub, I_ray_sub, R_ac, t_a, r5_i, c5_i = frame_cache[i]
+        unanc_m = np.isfinite(d_sub) & (d_sub > clear_margin + 2.5 * v_sz) & (w_anc_sub < 0.25)
+        if not np.any(unanc_m):
+            gated_out.append(d_raw)
+            continue
+
+        d_u = d_sub[unanc_m]
+        dir_u_a = np.column_stack([ray_ux_sub[unanc_m], ray_vy_sub[unanc_m], np.ones(len(d_u), dtype=np.float64)]) @ R_ac.T
+        t0_u = 2.0 * v_sz
+        t1_u = d_u - clear_margin
+        m_steps = min(40, max(12, int(round(float(np.median(d_u)) / (1.5 * v_sz)))))
+        ts_u = t0_u + np.linspace(0.0, 1.0, m_steps, dtype=np.float64)[None, :] * np.maximum(
+            t1_u[:, None] - t0_u, 0.0
+        )
+        vks_u = _pack_aligned_only((t_a[None, None, :] + ts_u[:, :, None] * dir_u_a[:, None, :]).reshape(-1, 3))
+        q_idx = np.searchsorted(dil_vkeys, vks_u)
+        q_idx_c = np.minimum(q_idx, n_dil - 1)
+        q_hit = (q_idx < n_dil) & (dil_vkeys[q_idx_c] == vks_u)
+        sc_u = np.where(q_hit, dil_scores[q_idx_c], 0.0).reshape(len(d_u), m_steps)
+        block_u = np.max(sc_u, axis=1) > (1.20 * I_ray_sub[unanc_m])
+        if not np.any(block_u):
+            gated_out.append(d_raw)
+            continue
+
+        block_sub = np.zeros((ny_s, nx_s), dtype=bool)
+        rr_u, cc_u = np.nonzero(unanc_m)
+        block_sub[rr_u[block_u], cc_u[block_u]] = True
+
+        out_i = d_raw.copy()
+        block_full = block_sub[rmap[:, None], cmap[None, :]].copy()
+        if r5_i is not None and c5_i is not None and sparse_tofs[i] is not None:
+            tof_i = sparse_tofs[i]
+            for rk, ck in zip(r5_i, c5_i):
+                zk = float(tof_i[rk, ck])
+                r0_k, r1_k = max(0, int(rk) - 1), min(height, int(rk) + 2)
+                c0_k, c1_k = max(0, int(ck) - 1), min(width, int(ck) + 2)
+                box_d = out_i[r0_k:r1_k, c0_k:c1_k]
+                prot = (box_d > 0.0) & (np.abs(box_d - zk) <= 0.04 * zk)
+                block_full[r0_k:r1_k, c0_k:c1_k] &= ~prot
+
+        out_i[block_full] = 0.0
+        gated_out.append(out_i)
+
+    return gated_out
 
 
 class ReconstructionService:
@@ -2087,7 +2823,9 @@ class ReconstructionService:
                 )
                 return (pts_cam_i @ p_arr[:3, :3].T) + p_arr[:3, 3]
 
-            def _prep_tsdf_frame(i: int) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+            def _prep_tsdf_frame(
+                i: int,
+            ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]:
                 depth = depths[i]
                 pose = poses[i]
                 s5_world_i: np.ndarray | None = None
@@ -2122,7 +2860,7 @@ class ReconstructionService:
                 radial_eff = weight * (0.85 + 0.15 * float(m_fac))
                 depth_gated = apply_radial_gate(depth, radial_eff, tau=tau_i)
                 depth_gated = np.where(inc_weight > 0.0, depth_gated, 0.0).astype(np.float32)
-                return s5_world_i, sup_world_i, depth_gated
+                return s5_world_i, sup_world_i, depth_gated, inc_weight
 
             if n_frames >= 8:
                 with ThreadPoolExecutor(max_workers=4) as _tsdf_pool:
@@ -2130,7 +2868,22 @@ class ReconstructionService:
             else:
                 prepped_frames = [_prep_tsdf_frame(i) for i in range(n_frames)]
 
-            for i, ((s5_chunk_i, sup_chunk_i, depth_gated), pose, color) in enumerate(zip(prepped_frames, poses, colors)):
+            depths_for_vol = _gate_unanchored_carving_against_multiview_surface(
+                prepped_frames,
+                poses,
+                intrinsics,
+                sparse_tofs,
+                sparse_statuses,
+                rad_weight=weight,
+                motion_factors=motion_factors,
+                voxel_length=float(getattr(vol, "voxel_length", z_scene_med * VOXEL_LENGTH)),
+                sdf_trunc=float(getattr(vol, "sdf_trunc", z_scene_med * SDF_TRUNC)),
+                gravity=self._last_gravity,
+            )
+
+            for i, ((s5_chunk_i, sup_chunk_i, _, _), depth_gated, pose, color) in enumerate(
+                zip(prepped_frames, depths_for_vol, poses, colors)
+            ):
                 if s5_chunk_i is not None:
                     s5_world_chunks.append(s5_chunk_i)
                 if sup_chunk_i is not None:
@@ -2792,14 +3545,7 @@ class ReconstructionService:
             os.replace(glb_tmp, glb_final)
             os.replace(ply_tmp, ply_final)
             if os.path.isfile(os.path.join(session_dir, "processed_vio_raw.csv")):
-                try:
-                    import json as _json
-
-                    meta_path = os.path.join(session_dir, "pgo_metadata.json")
-                    with open(meta_path, "w", encoding="utf-8") as _mf:
-                        _json.dump({"pgo_applied": True}, _mf)
-                except Exception:
-                    pass
+                _mark_pgo_applied_in_metadata(session_dir)
         finally:
             for tmp in (glb_tmp, ply_tmp):
                 try:

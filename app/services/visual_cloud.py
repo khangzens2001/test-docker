@@ -3531,7 +3531,16 @@ def fuse_complementary_vggt_and_tsdf_clouds(
     xy = layout_xy_polygon(layout) if isinstance(layout, dict) else np.zeros((0, 2))
     h_m = float(layout_height_m(layout)) if isinstance(layout, dict) else float(DEFAULT_HEIGHT_M)
     struct_ok = (pts_t[:, 2] <= 0.04) | (pts_t[:, 2] >= h_m - 0.04) | (d_nn <= 0.14)
+    mid_z_t = (pts_t[:, 2] > 0.04) & (pts_t[:, 2] < h_m - 0.04)
+    exterior_blocked = np.zeros(len(pts_t), dtype=bool)
+    wall_skin_blocked = np.zeros(len(pts_t), dtype=bool)
     if len(xy) >= 4:
+        poly_xy = Polygon(xy)
+        if poly_xy.is_valid:
+            poly_buf = poly_xy.buffer(0.008)
+            exterior_blocked = mid_z_t & (~contains_xy(poly_buf, pts_t[:, 0], pts_t[:, 1]))
+
+        edges: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]] = []
         for i_w in range(len(xy)):
             a_w = xy[i_w]
             b_w = xy[(i_w + 1) % len(xy)]
@@ -3541,12 +3550,65 @@ def fuse_complementary_vggt_and_tsdf_clouds(
                 continue
             tw = dw / lw
             nw = np.array([-tw[1], tw[0]], dtype=np.float64)
+            edges.append((a_w, lw, tw, nw))
             rel = pts_t[:, :2] - a_w
             s_proj = rel @ tw
             d_perp = np.abs(rel @ nw)
             struct_ok |= (s_proj >= -0.02) & (s_proj <= lw + 0.02) & (d_perp <= 0.065)
 
-    keep_gap = (d_nn >= float(d_min)) & struct_ok
+        if edges and np.any(mid_z_t):
+            mid_idx_t = np.flatnonzero(mid_z_t & (~exterior_blocked))
+            if len(mid_idx_t) > 0:
+                pts_mid_t = pts_t[mid_idx_t]
+                best_edge_idx = np.full(len(mid_idx_t), -1, dtype=np.int64)
+                best_d_perp = np.full(len(mid_idx_t), 0.090 + 1e-9, dtype=np.float64)
+                best_s_proj = np.zeros(len(mid_idx_t), dtype=np.float64)
+                for e_idx, (a_w, lw, tw, nw) in enumerate(edges):
+                    rel_t = pts_mid_t[:, :2] - a_w
+                    s_t = rel_t @ tw
+                    d_t = np.abs(rel_t @ nw)
+                    m_e = (s_t >= -0.02) & (s_t <= lw + 0.02) & (d_t <= 0.090) & (d_t < best_d_perp)
+                    if np.any(m_e):
+                        best_edge_idx[m_e] = e_idx
+                        best_d_perp[m_e] = d_t[m_e]
+                        best_s_proj[m_e] = s_t[m_e]
+
+                mid_v_mask = (pts_v[:, 2] > 0.04) & (pts_v[:, 2] < h_m - 0.04)
+                pts_mid_v = pts_v[mid_v_mask]
+                cell_sz = 0.035
+                if len(pts_mid_v) > 0:
+                    for e_idx, (a_w, lw, tw, nw) in enumerate(edges):
+                        m_t_e = best_edge_idx == e_idx
+                        if not np.any(m_t_e):
+                            continue
+                        rel_v = pts_mid_v[:, :2] - a_w
+                        s_v = rel_v @ tw
+                        d_v = np.abs(rel_v @ nw)
+                        m_v_e = (s_v >= -0.02) & (s_v <= lw + 0.02) & (d_v <= 0.035)
+                        if not np.any(m_v_e):
+                            continue
+                        sb_v = np.floor(s_v[m_v_e] / cell_sz).astype(np.int64)
+                        zb_v = np.floor(pts_mid_v[m_v_e, 2] / cell_sz).astype(np.int64)
+                        occ_cells = set(zip(sb_v.tolist(), zb_v.tolist()))
+                        occ_nbr = {
+                            (sb + ds, zb + dz)
+                            for sb, zb in occ_cells
+                            for ds in (-1, 0, 1)
+                            for dz in (-1, 0, 1)
+                        }
+                        sb_t = np.floor(best_s_proj[m_t_e] / cell_sz).astype(np.int64)
+                        zb_t = np.floor(pts_mid_t[m_t_e, 2] / cell_sz).astype(np.int64)
+                        dp_t = best_d_perp[m_t_e]
+                        blk_local = np.array(
+                            [
+                                ((sb, zb) in occ_cells) or (dp > 0.020 and (sb, zb) in occ_nbr)
+                                for sb, zb, dp in zip(sb_t.tolist(), zb_t.tolist(), dp_t.tolist())
+                            ],
+                            dtype=bool,
+                        )
+                        wall_skin_blocked[mid_idx_t[m_t_e]] = blk_local
+
+    keep_gap = (d_nn >= float(d_min)) & struct_ok & (~exterior_blocked) & (~wall_skin_blocked)
     if not np.any(keep_gap):
         return pcd_vggt
 

@@ -61,6 +61,12 @@ def _signed_shoelace(ring_xy: np.ndarray) -> float:
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
+def _proj_dilution(dp_val: float, sigma_p: float) -> float:
+    """Euclidean PoU projection factor compensating horizontal support dilution across a tilted ramp."""
+    w_slab = max(3.0 * float(sigma_p), 1e-12)
+    return float(w_slab / np.hypot(w_slab, 0.35 * max(0.0, float(dp_val))))
+
+
 def _irls_huber_1d_lidar(
     vals: np.ndarray,
     init_loc: float,
@@ -2396,6 +2402,24 @@ def _solve_bayesian_4wall_side(
     c_bilat = np.sqrt(v_col[:, 0] * v_col[:, n_t - 1])
     psi_plumb = np.clip((np.sum(v_col, axis=1) / (np.sum(upp, axis=1) + 0.35)) / 0.63, 0.0, 1.0)
 
+    def _span_ratio_if_supported(mask: np.ndarray, min_occ_frac: float = 0.01) -> float:
+        if np.any(mask) and float(np.sum(w_tilde_ev[mask])) / n_occ_cells_wall >= min_occ_frac:
+            return float(np.percentile(t_ev[mask], 92.0) - np.percentile(t_ev[mask], 8.0)) / max(o_span, 1e-6)
+        return 0.0
+
+    def _rss_monotone_step(arr: np.ndarray, ks: int) -> float:
+        left = arr[:ks]
+        right = arr[ks:]
+        mu1 = float(np.mean(left))
+        mu2 = float(np.mean(right))
+        if mu1 > mu2:
+            diff = arr - float(np.mean(arr))
+            return float(np.dot(diff, diff))
+        d1 = left - mu1
+        d2 = right - mu2
+        return float(np.dot(d1, d1) + np.dot(d2, d2))
+
+    span_lo_c = np.zeros(n_cands, dtype=float)
     span_mid_c = np.zeros(n_cands, dtype=float)
     span_up_c = np.zeros(n_cands, dtype=float)
     f_top_c = np.zeros(n_cands, dtype=float)
@@ -2412,12 +2436,10 @@ def _solve_bayesian_4wall_side(
         f_lo_c[q] = float(np.sum(w_tilde_ev[m_ql])) / n_occ_cells_wall
         um_q = float(np.sum(w_tilde_ev[m_qm]))
         ut_q = float(np.sum(w_tilde_ev[m_qt]))
-        uu_q = float(np.sum(w_tilde_ev[m_qu]))
         f_top_c[q] = ut_q / max(um_q + ut_q, 1e-9)
-        if um_q / n_occ_cells_wall >= 0.01 and np.any(m_qm):
-            span_mid_c[q] = float(np.percentile(t_ev[m_qm], 92.0) - np.percentile(t_ev[m_qm], 8.0)) / max(o_span, 1e-6)
-        if uu_q / n_occ_cells_wall >= 0.01 and np.any(m_qu):
-            span_up_c[q] = float(np.percentile(t_ev[m_qu], 92.0) - np.percentile(t_ev[m_qu], 8.0)) / max(o_span, 1e-6)
+        span_lo_c[q] = _span_ratio_if_supported(m_ql)
+        span_mid_c[q] = _span_ratio_if_supported(m_qm)
+        span_up_c[q] = _span_ratio_if_supported(m_qu)
         m_qu_in = m_qu & (t_ev >= o_lo + 0.18 * o_span) & (t_ev <= o_hi - 0.18 * o_span)
         f_in_up_c[q] = float(np.sum(w_tilde_ev[m_qu_in])) / n_occ_cells_wall
         if s5_p is not None and s5_t is not None and zn_s5_arr is not None and s5_horiz_mask is not None and w_tilde_s5 is not None and n_occ_s5_cells > 0.0:
@@ -2481,12 +2503,33 @@ def _solve_bayesian_4wall_side(
     def _is_continuous_z_flared_pair(q_idx: int, p_idx: int) -> bool:
         """Detect outer Z-tilted neural depth flare sloping monotonically outward from plumb inner wall q_idx."""
         dp_qp = cands[p_idx] - cands[q_idx]
-        if dp_qp <= 0.5 * sigma_p or dp_qp > max(5.5 * sigma_p, 0.22 * s_xy):
+        if dp_qp <= 0.5 * sigma_p or dp_qp > max(3.5 * sigma_p, 0.18 * z_sp):
             return False
-        is_full_wall_tilt_chain = bool(
+        p_band_hi = (
+            cands[p_idx] + 3.0 * sigma_p
+            if (p_idx == n_cands - 1)
+            else min(
+                cands[p_idx] + 3.0 * sigma_p,
+                max(cands[p_idx] + 1.5 * sigma_p, 0.5 * (cands[p_idx] + cands[p_idx + 1])),
+            )
+        )
+        m_band_qp = (p_ev >= cands[q_idx] - 1.5 * sigma_p) & (p_ev <= p_band_hi)
+        sp_lo_tc = span_lo_c[q_idx]
+        sp_band_mid = _span_ratio_if_supported(m_band_qp & (zn_ev >= 0.35) & (zn_ev < 0.68))
+        sp_band_up = _span_ratio_if_supported(m_band_qp & (zn_ev >= 0.45))
+        is_shallow_tilt_chain = (
             psi_plumb[q_idx] >= 0.92
             and span_mid_c[q_idx] >= 0.75
             and span_up_c[q_idx] >= 0.75
+        )
+        is_steep_tilt_chain = (
+            psi_plumb[q_idx] >= 0.88
+            and sp_lo_tc >= 0.65
+            and sp_band_mid >= 0.72
+            and sp_band_up >= 0.72
+        )
+        is_full_wall_tilt_chain = bool(
+            (is_shallow_tilt_chain or is_steep_tilt_chain)
             and f_lo_c[q_idx] >= 0.12
             and f_lo_c[p_idx] <= 0.70 * f_lo_c[q_idx]
             and f_top_c[p_idx] >= max(0.28, 2.0 * f_top_c[q_idx])
@@ -2527,12 +2570,12 @@ def _solve_bayesian_4wall_side(
             # A steep conical flare can shift completely out of cands[q_idx]'s mid/upper band;
             # accept only when lower-band span covers the wall and top mass drifted outward.
             m_q_lo = (np.abs(p_ev - cands[q_idx]) <= 1.5 * sigma_p) & (zn_ev < 0.40)
-            if not np.any(m_q_lo) or f_lo_c[q_idx] < 0.08 or f_top_c[p_idx] < 0.20:
+            proj_dil_qp = _proj_dilution(dp_qp, sigma_p)
+            if not np.any(m_q_lo) or f_lo_c[q_idx] < 0.08 * proj_dil_qp or f_top_c[p_idx] < 0.20:
                 return False
             sp_q_lo = float(np.percentile(t_ev[m_q_lo], 92.0) - np.percentile(t_ev[m_q_lo], 8.0)) / max(o_span, 1e-6)
             if sp_q_lo < 0.45:
                 return False
-        m_band_qp = (p_ev >= cands[q_idx] - 1.5 * sigma_p) & (p_ev <= cands[p_idx] + 2.0 * sigma_p)
         z_edges = (0.12, 0.26, 0.40, 0.54, 0.68, 0.82)
         n_strata = len(z_edges) - 1
         bp_arr = np.zeros(n_strata, dtype=float)
@@ -2555,23 +2598,59 @@ def _solve_bayesian_4wall_side(
             bp_arr[k_s] = _weighted_median_1d(p_ev[m_st], w_tilde_ev[m_st])
         if float(np.median(st_spans)) < 0.55:
             return False
+        for k_g in range(q_idx, p_idx):
+            dp_gap = cands[k_g + 1] - cands[k_g]
+            if dp_gap >= 2.5 * sigma_p:
+                gap_lo = cands[k_g] + 1.0 * sigma_p
+                gap_hi = cands[k_g + 1] - 1.0 * sigma_p
+                if gap_hi > gap_lo:
+                    m_gap = (
+                        (p_ev > gap_lo)
+                        & (p_ev < gap_hi)
+                        & (zn_ev >= 0.04)
+                        & (zn_ev <= 0.92)
+                    )
+                    if (
+                        not np.any(m_gap)
+                        or float(np.sum(w_tilde_ev[m_gap])) / n_occ_cells_wall < 0.005
+                        or (
+                            (gap_hi - gap_lo) >= 1.0 * sigma_p
+                            and float(np.percentile(zn_ev[m_gap], 85.0) - np.percentile(zn_ev[m_gap], 15.0)) < 0.03
+                        )
+                    ):
+                        return False
+        if dp_qp >= 2.5 * sigma_p:
+            int_lo = cands[q_idx] + 0.35 * dp_qp
+            int_hi = cands[p_idx] - 1.0 * sigma_p
+            if int_hi > int_lo:
+                m_int = (
+                    (p_ev > int_lo)
+                    & (p_ev < int_hi)
+                    & (zn_ev >= 0.04)
+                    & (zn_ev <= 0.92)
+                )
+                if np.any(m_int):
+                    w_int_tot = float(np.sum(w_tilde_ev[m_int]))
+                    w_int_lomid = float(np.sum(w_tilde_ev[m_int & (zn_ev < 0.68)]))
+                    if w_int_tot > 0.0 and (w_int_lomid / w_int_tot) < 0.15:
+                        return False
         if not np.all(np.diff(bp_arr) >= -0.75 * sigma_p):
             return False
-        if (bp_arr[-1] - bp_arr[0]) < 1.8 * sigma_p:
+        if (bp_arr[-1] - bp_arr[0]) < 0.022 * z_sp:
             return False
         dz_m = z_mid - float(np.mean(z_mid))
         var_z_m = float(np.dot(dz_m, dz_m))
         if var_z_m <= 1e-12:
             return False
         slope_lin = float(np.dot(dz_m, bp_arr - float(np.mean(bp_arr)))) / var_z_m
-        min_slope_lin = min(0.16 * s_xy, 4.2 * sigma_p) if is_full_wall_tilt_chain else (0.16 * s_xy)
+        min_slope_lin = (0.040 * z_sp) if is_shallow_tilt_chain else (0.068 * z_sp)
         if slope_lin < min_slope_lin:
             return False
         intercept_lin = float(np.mean(bp_arr)) - slope_lin * float(np.mean(z_mid))
         res_lin = bp_arr - (slope_lin * z_mid + intercept_lin)
         mad_lin = 1.4826 * float(np.median(np.abs(res_lin - float(np.median(res_lin)))))
-        if is_full_wall_tilt_chain and mad_lin > 0.65 * sigma_p:
-            return False
+        rss_lin = float(np.dot(res_lin, res_lin))
+        min_rss_step = min(_rss_monotone_step(bp_arr, ks) for ks in range(1, n_strata))
         is_plumb_lo_anchored = (
             f_lo_c[q_idx] >= 0.06
             and psi_plumb[q_idx] >= 0.70
@@ -2580,10 +2659,17 @@ def _solve_bayesian_4wall_side(
         steep_unanchored = (not is_plumb_lo_anchored) and (
             (f_in_up_c[q_idx] < 0.012) or (span_mid_c[q_idx] < 0.42)
         )
-        if steep_unanchored and (slope_lin < 0.16 * s_xy or f_top_c[p_idx] < 0.20):
+        if steep_unanchored and (slope_lin < min_slope_lin or f_top_c[p_idx] < 0.20):
             return False
-        mad_lim = 1.45 * sigma_p if not steep_unanchored else 0.85 * sigma_p
+        mad_lim = (
+            0.75 * sigma_p
+            if is_full_wall_tilt_chain
+            else (0.85 * sigma_p if steep_unanchored else 1.45 * sigma_p)
+        )
         if mad_lin > mad_lim:
+            return False
+        rss_dom_lim = 0.55 if (is_full_wall_tilt_chain or steep_unanchored) else 0.68
+        if rss_lin > rss_dom_lim * max(min_rss_step, (1e-6 * z_sp) ** 2):
             return False
         max_rs5_between = float(np.max(r_s5_h_c[q_idx + 1 : p_idx + 1])) if p_idx > q_idx else 0.0
         if (
@@ -2604,54 +2690,102 @@ def _solve_bayesian_4wall_side(
             # When high-confidence dToF s5 itself flares smoothly outward with height alongside wb,
             # allow flare detection; otherwise preserve plumb outer s5 wall behind low foreground.
             allow_s5_flared = False
+            outer_s5_verified_plumb = False
             if (
                 s5_p is not None
+                and s5_t is not None
                 and zn_s5_arr is not None
-                and s5_horiz_mask is not None
                 and w_tilde_s5 is not None
             ):
                 m_s5_band = (
                     (s5_p >= cands[q_idx] - 1.5 * sigma_p)
-                    & (s5_p <= cands[p_idx] + 2.0 * sigma_p)
-                    & s5_horiz_mask
-                    & (zn_s5_arr >= 0.35)
-                    & (zn_s5_arr <= 0.82)
+                    & (s5_p <= p_band_hi)
+                    & (s5_t >= o_lo + 0.12 * o_span)
+                    & (s5_t <= o_hi - 0.12 * o_span)
+                    & (zn_s5_arr >= 0.12)
+                    & (zn_s5_arr <= 0.85)
                 )
-                s5_z_cut = float(np.median(zn_s5_arr[m_s5_band])) if (is_full_wall_tilt_chain and np.any(m_s5_band)) else 0.54
+                m_s5_up = m_s5_band & (zn_s5_arr >= 0.46)
+                s5_slope_up: float | None = None
+                if np.any(m_s5_up) and float(np.sum(w_tilde_s5[m_s5_up])) >= 4.0:
+                    z_cut_up = _weighted_median_1d(zn_s5_arr[m_s5_up], w_tilde_s5[m_s5_up])
+                    m_up_lo = m_s5_up & (zn_s5_arr < z_cut_up)
+                    m_up_hi = m_s5_up & (zn_s5_arr >= z_cut_up)
+                    if np.any(m_up_lo) and np.any(m_up_hi):
+                        dz_up = _weighted_median_1d(zn_s5_arr[m_up_hi], w_tilde_s5[m_up_hi]) - _weighted_median_1d(
+                            zn_s5_arr[m_up_lo], w_tilde_s5[m_up_lo]
+                        )
+                        if dz_up >= 0.08:
+                            dp_up = _weighted_median_1d(s5_p[m_up_hi], w_tilde_s5[m_up_hi]) - _weighted_median_1d(
+                                s5_p[m_up_lo], w_tilde_s5[m_up_lo]
+                            )
+                            s5_slope_up = dp_up / dz_up
+                            if abs(s5_slope_up) < 0.020 * z_sp:
+                                outer_s5_verified_plumb = True
+                if (
+                    not outer_s5_verified_plumb
+                    and np.any(m_s5_band)
+                    and float(np.sum(w_tilde_s5[m_s5_band])) >= 4.0
+                ):
+                    m_s5_fb_lo = m_s5_band & (zn_s5_arr < 0.45)
+                    m_s5_fb_hi = m_s5_band & (zn_s5_arr >= 0.45)
+                    if np.any(m_s5_fb_lo) and np.any(m_s5_fb_hi):
+                        dz_fb = _weighted_median_1d(zn_s5_arr[m_s5_fb_hi], w_tilde_s5[m_s5_fb_hi]) - _weighted_median_1d(
+                            zn_s5_arr[m_s5_fb_lo], w_tilde_s5[m_s5_fb_lo]
+                        )
+                        if dz_fb >= 0.12:
+                            dp_fb = _weighted_median_1d(s5_p[m_s5_fb_hi], w_tilde_s5[m_s5_fb_hi]) - _weighted_median_1d(
+                                s5_p[m_s5_fb_lo], w_tilde_s5[m_s5_fb_lo]
+                            )
+                            if abs(dp_fb / dz_fb) < 0.020 * z_sp:
+                                outer_s5_verified_plumb = True
+                s5_z_cut = (
+                    _weighted_median_1d(zn_s5_arr[m_s5_band], w_tilde_s5[m_s5_band])
+                    if np.any(m_s5_band)
+                    else 0.54
+                )
                 s5_lo_m = m_s5_band & (zn_s5_arr < s5_z_cut)
                 s5_hi_m = m_s5_band & (zn_s5_arr >= s5_z_cut)
                 if np.any(s5_lo_m) and np.any(s5_hi_m):
                     p_s5_lo = _weighted_median_1d(s5_p[s5_lo_m], w_tilde_s5[s5_lo_m])
                     p_s5_hi = _weighted_median_1d(s5_p[s5_hi_m], w_tilde_s5[s5_hi_m])
-                    min_s5_flare = min(0.030 * s_xy, 0.65 * sigma_p) if is_full_wall_tilt_chain else (0.030 * s_xy)
-                    if (p_s5_hi - p_s5_lo) >= min_s5_flare:
+                    min_s5_flare = (0.0065 * z_sp) if is_full_wall_tilt_chain else (0.012 * z_sp)
+                    if (p_s5_hi - p_s5_lo) >= min_s5_flare and (
+                        s5_slope_up is None or s5_slope_up >= 0.024 * z_sp
+                    ):
                         allow_s5_flared = True
-            if not allow_s5_flared and not (
-                slope_lin >= 0.17 * s_xy
-                and f_lo_c[p_idx] <= 0.28 * f_lo_c[q_idx]
-                and f_lo_c[p_idx] < 0.045
+            if not allow_s5_flared and (
+                outer_s5_verified_plumb
+                or not (
+                    slope_lin >= 0.072 * z_sp
+                    and f_lo_c[p_idx] <= 0.28 * f_lo_c[q_idx]
+                    and f_lo_c[p_idx] < 0.045
+                )
             ):
                 return False
         return True
 
     for q in range(n_cands):
         m_q_lo_span = (np.abs(p_ev - cands[q]) <= 1.5 * sigma_p) & (zn_ev < 0.35)
-        span_lo_q = (
-            float(np.percentile(t_ev[m_q_lo_span], 92.0) - np.percentile(t_ev[m_q_lo_span], 8.0)) / max(o_span, 1e-6)
-            if float(np.sum(w_tilde_ev[m_q_lo_span])) / n_occ_cells_wall >= 0.02 and np.any(m_q_lo_span)
-            else 0.0
-        )
-        has_full_z_flare_base = (
-            (
-                (f_in_up_c[q] >= 0.012 and (not has_s5_support or r_s5_h_c[q] >= 0.25))
-                or (
-                    f_lo_c[q] >= 0.06
-                    and psi_plumb[q] >= 0.70
-                    and (span_mid_c[q] >= 0.50 or r_s5_h_c[q] >= 0.12 or r_in_up_c[q] >= 0.10)
-                )
-                or (f_lo_c[q] >= 0.10 and span_lo_q >= 0.55)
+        span_lo_q = _span_ratio_if_supported(m_q_lo_span, min_occ_frac=0.02)
+        base_plumb_or_up = (
+            (f_in_up_c[q] >= 0.012 and (not has_s5_support or r_s5_h_c[q] >= 0.25))
+            or (
+                f_lo_c[q] >= 0.06
+                and psi_plumb[q] >= 0.70
+                and (span_mid_c[q] >= 0.50 or r_s5_h_c[q] >= 0.12 or r_in_up_c[q] >= 0.10)
             )
-            and any(_is_continuous_z_flared_pair(q, p) for p in range(q + 1, n_cands))
+        )
+        has_full_z_flare_base = any(
+            _is_continuous_z_flared_pair(q, p)
+            and (
+                base_plumb_or_up
+                or (
+                    span_lo_q >= 0.45
+                    and f_lo_c[q] >= 0.10 * _proj_dilution(cands[p] - cands[q], sigma_p)
+                )
+            )
+            for p in range(q + 1, n_cands)
         )
         if has_full_z_flare_base:
             is_opaque_wall[q] = True
@@ -2668,16 +2802,33 @@ def _solve_bayesian_4wall_side(
             if _is_continuous_z_flared_pair(q, p):
                 z_flared_mat[q, p] = True
                 is_outer_flare_or_drift[q, p] = True
+                sp_lo_mp = span_lo_c[q]
                 is_monotone_tilt_qp = (
-                    psi_plumb[q] >= 0.92
-                    and span_mid_c[q] >= 0.75
-                    and span_up_c[q] >= 0.75
+                    psi_plumb[q] >= 0.88
+                    and ((span_mid_c[q] >= 0.75 and span_up_c[q] >= 0.75) or sp_lo_mp >= 0.65)
                     and all(
                         f_lo_c[mk - 1] > f_lo_c[mk] and f_top_c[mk - 1] < f_top_c[mk]
                         for mk in range(q + 1, p + 1)
                     )
                 )
                 for m_idx in range(q + 1, p):
+                    has_mid_ramp_m = False
+                    if (
+                        psi_plumb[m_idx] < 0.50
+                        and sp_lo_mp >= 0.45
+                        and (psi_plumb[q] < 0.50 or f_lo_c[m_idx] < f_lo_c[q])
+                    ):
+                        m_mid_gap = (
+                            (p_ev > cands[q] + 0.5 * sigma_p)
+                            & (p_ev < cands[p] - 0.5 * sigma_p)
+                            & (np.abs(p_ev - cands[m_idx]) > 0.65 * sigma_p)
+                            & (zn_ev >= 0.18)
+                            & (zn_ev <= 0.72)
+                        )
+                        has_mid_ramp_m = ((cands[p] - cands[q]) < 2.5 * sigma_p) or (
+                            np.any(m_mid_gap)
+                            and float(np.sum(w_tilde_ev[m_mid_gap])) / n_occ_cells_wall >= 0.005
+                        )
                     if (
                         is_monotone_tilt_qp
                         or f_lo_c[m_idx] <= 0.35 * f_lo_c[q]
@@ -2686,6 +2837,7 @@ def _solve_bayesian_4wall_side(
                             and f_lo_c[m_idx] < f_lo_c[q]
                             and psi_plumb[m_idx] < psi_plumb[q]
                         )
+                        or has_mid_ramp_m
                     ) and not (
                         is_opaque_wall[m_idx]
                         and r_s5_h_c[m_idx] >= 0.80
@@ -2811,9 +2963,33 @@ def _solve_bayesian_4wall_side(
                 and span_mid_c[p] >= 0.50
                 and span_up_c[p] >= 0.55
             )
+            is_s5_occluded_back_wall = False
+            if (
+                not q_is_wider_plumb_wall
+                and is_opaque_wall[p]
+                and not has_earlier_s5_peak
+                and s5_p is not None
+                and w_tilde_s5 is not None
+                and f_top_c[q] < 0.12
+                and f_top_c[p] >= 0.40
+                and int(np.sum((upp[q] < 0.25) & (upp[p] >= 0.55))) >= max(3, n_t // 3)
+                and (
+                    (
+                        p_s5_shell is not None
+                        and abs(cands[p] - p_s5_shell) <= 1.75 * sigma_p
+                        and cands[q] < p_s5_shell - 1.75 * sigma_p
+                    )
+                    or (p_s5_shell is None and (cands[p] - cands[q]) >= 1.75 * sigma_p)
+                )
+            ):
+                w_s5_p = float(np.sum(w_tilde_s5[np.abs(s5_p - cands[p]) <= 1.5 * sigma_p]))
+                w_s5_q = float(np.sum(w_tilde_s5[np.abs(s5_p - cands[q]) <= 1.5 * sigma_p]))
+                if w_s5_p >= 4.0 and w_s5_q <= 0.25 * w_s5_p:
+                    is_s5_occluded_back_wall = True
             p_supersedes_q = bool(
                 plumb_outer_supersedes
                 or is_s5_shell_wall
+                or is_s5_occluded_back_wall
                 or (
                     not q_is_wider_plumb_wall and is_opaque_wall[p]
                     and not has_earlier_s5_peak
@@ -2969,6 +3145,17 @@ def _solve_bayesian_4wall_side(
     cand_scores = np.zeros(n_cands, dtype=float)
     for p in range(n_cands):
         v_eff = v_col[p].copy()
+        fl_targets = [r for r in range(p + 1, n_cands) if z_flared_mat[p, r]]
+        if fl_targets:
+            e_lo_p = e_all[p, :, 0]
+            e_mid_eff = np.maximum(e_all[p, :, 1], np.max(e_all[fl_targets, :, 1], axis=0))
+            e_up_eff = np.maximum(upp[p], np.max(upp[fl_targets], axis=0))
+            v_fl = (
+                np.cbrt(e_lo_p * e_mid_eff * e_up_eff)
+                if wall_has_high
+                else np.sqrt(e_lo_p * e_mid_eff)
+            )
+            v_eff = np.maximum(v_eff, v_fl)
         s_strand = 0.0
         p_anchored_s5 = (
             p_s5_shell is not None
@@ -3041,7 +3228,12 @@ def _solve_bayesian_4wall_side(
     p_win = cands[best_idx]
 
     has_close_fg = False
-    unocc_cols = np.where(v_col[best_idx] >= 0.25 * max(float(np.max(v_col[best_idx])), 1e-6))[0]
+    max_v_best = float(np.max(v_col[best_idx])) if len(v_col) > 0 else 0.0
+    unocc_cols = (
+        np.where(v_col[best_idx] >= 0.25 * max_v_best)[0]
+        if max_v_best > 1e-6
+        else np.array([], dtype=int)
+    )
     if len(unocc_cols) > 0:
         m_cols = np.isin(col_idx, unocc_cols)
         has_close_fg = any(
@@ -3060,6 +3252,21 @@ def _solve_bayesian_4wall_side(
                 p_ev[m_inl], p_win, delta=min(0.015 * s_xy, 0.65 * sigma_p), weights=w_tilde_ev[m_inl]
             )
     is_z_flared_base = bool(best_idx < n_cands and np.any(z_flared_mat[best_idx, best_idx + 1 :]))
+    if is_z_flared_base and best_idx < n_cands and psi_plumb[best_idx] < 0.35 and len(unocc_cols) > 0:
+        m_foot = (
+            np.isin(col_idx, unocc_cols)
+            & (zn_ev >= 0.03)
+            & (zn_ev < 0.18)
+            & (p_ev >= p_win - 2.5 * sigma_p)
+            & (p_ev <= p_win + 1.0 * sigma_p)
+        )
+        if np.any(m_foot) and float(np.sum(w_tilde_ev[m_foot])) / n_occ_cells_wall >= 0.02:
+            p_win = _irls_huber_1d_lidar(
+                p_ev[m_foot],
+                _weighted_median_1d(p_ev[m_foot], w_tilde_ev[m_foot]),
+                delta=min(0.015 * s_xy, 0.65 * sigma_p),
+                weights=w_tilde_ev[m_foot],
+            )
     has_outer_flare = bool(best_idx + 1 < n_cands and is_outer_flare_or_drift[best_idx, best_idx + 1])
     s5_h_refined = False
     is_plumb_anchored_wall = bool(
@@ -3172,7 +3379,13 @@ def _solve_bayesian_4wall_side(
         )
         m_s5_win = m_s5_mid_win & (np.abs(s5_p - p_win) <= 1.5 * sigma_p)
         f_s5_win = float(np.sum(w_tilde_s5[m_s5_win])) / max(n_occ_cells_wall, 1e-6)
-    if f_s5_win < 0.04 and (
+    has_s5_at_superseded_wall = bool(
+        best_idx < n_cands
+        and np.any(p_supersedes_mat[:best_idx, best_idx])
+        and has_s5_stream
+        and float(np.sum(w_tilde_s5[np.abs(s5_p - p_win) <= 1.5 * sigma_p])) >= 4.0
+    )
+    if f_s5_win < 0.04 and not has_s5_at_superseded_wall and (
         has_s5_stream
         or not (
             best_idx < n_cands
@@ -3248,23 +3461,20 @@ def _solve_bayesian_4wall_rectangle_bounds(
         sy = max(0.5 * ly0 * float(np.clip(np.sqrt(lx0 / ly0), 2.0 / 3.0, 1.5)), 1e-4)
     pb_x0, pb_x1 = _p_bound(0, -1.0), _p_bound(0, +1.0)
     pb_y0, pb_y1 = _p_bound(1, -1.0), _p_bound(1, +1.0)
+
     for _it in range(3):
-        r_x0 = _solve_bayesian_4wall_side(
-            wb, 0, -1.0, pb_x0, b1, sx, dtof_s5=dtof_s5, ray_bundle=ray_bundle, return_inner_drift_step=True
+        x0_n = _solve_bayesian_4wall_side(
+            wb, 0, -1.0, pb_x0, b1, sx, dtof_s5=dtof_s5, ray_bundle=ray_bundle
         )
-        r_x1 = _solve_bayesian_4wall_side(
-            wb, 0, +1.0, pb_x1, b1, sx, dtof_s5=dtof_s5, ray_bundle=ray_bundle, return_inner_drift_step=True
+        x1_n = _solve_bayesian_4wall_side(
+            wb, 0, +1.0, pb_x1, b1, sx, dtof_s5=dtof_s5, ray_bundle=ray_bundle
         )
-        r_y0 = _solve_bayesian_4wall_side(
-            wb, 1, -1.0, pb_y0, b0, sy, dtof_s5=dtof_s5, ray_bundle=ray_bundle, return_inner_drift_step=True
+        y0_n = _solve_bayesian_4wall_side(
+            wb, 1, -1.0, pb_y0, b0, sy, dtof_s5=dtof_s5, ray_bundle=ray_bundle
         )
-        r_y1 = _solve_bayesian_4wall_side(
-            wb, 1, +1.0, pb_y1, b0, sy, dtof_s5=dtof_s5, ray_bundle=ray_bundle, return_inner_drift_step=True
+        y1_n = _solve_bayesian_4wall_side(
+            wb, 1, +1.0, pb_y1, b0, sy, dtof_s5=dtof_s5, ray_bundle=ray_bundle
         )
-        x0_n = r_x0[0] if isinstance(r_x0, tuple) else r_x0
-        x1_n = r_x1[0] if isinstance(r_x1, tuple) else r_x1
-        y0_n = r_y0[0] if isinstance(r_y0, tuple) else r_y0
-        y1_n = r_y1[0] if isinstance(r_y1, tuple) else r_y1
         if x0_n is None or x1_n is None or y0_n is None or y1_n is None:
             return None
         if (x1_n - x0_n) <= 1e-4 or (y1_n - y0_n) <= 1e-4:

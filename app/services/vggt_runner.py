@@ -10,6 +10,7 @@ import contextlib
 import gc
 import json
 import logging
+import math
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import sys
@@ -20,11 +21,12 @@ from typing import Optional
 import numpy as np
 import torch
 
-from app.services.vggt_prior import N_VGGT_MAX
-try:
-    from scripts.export_vggt_keyframes import export_vggt_keyframes
-except ImportError:
-    from export_vggt_keyframes import export_vggt_keyframes
+from app.services.keyframe_selection import (
+    SELECTOR_VERSION,
+    export_selected_keyframes,
+    select_unified_keyframes,
+)
+from app.services.reconstruction_concurrency import get_gpu_vram_gb
 
 logger = logging.getLogger(__name__)
 
@@ -536,6 +538,80 @@ def harmonize_multi_window_rgb_exposure(
     return harmonized
 
 
+def _single_pass_vggt_frame_cap(vram_gb: float) -> int:
+    """Continuous quadratic-attention single-pass VGGT frame ceiling for GPU VRAM."""
+    try:
+        v = float(vram_gb)
+    except (TypeError, ValueError):
+        v = 12.0
+    if not math.isfinite(v) or v <= 0.0:
+        v = 12.0
+    raw = math.floor(24.0 * math.sqrt(max(2.0, v - 5.5)))
+    return int(np.clip(raw, 36, 96))
+
+
+def _should_use_multi_window_vggt(n_seq: int, yaw_span_deg: float, vram_gb: float) -> bool:
+    """Enable multi-window covisible VGGT for wide yaw (>110 deg) or sequences exceeding VRAM cap."""
+    if int(n_seq) < 12:
+        return False
+    if float(yaw_span_deg) > 110.0:
+        return True
+    return int(n_seq) > _single_pass_vggt_frame_cap(vram_gb)
+
+
+def _build_narrow_corridor_windows(
+    n_seq: int,
+    sharp_scores: np.ndarray,
+    win_size: int = 18,
+    stride: int = 12,
+) -> list[list[int]]:
+    """Build overlapping contiguous windows for narrow corridors, anchoring each on sharpest frame."""
+    n = int(n_seq)
+    if n <= 0:
+        return []
+    w_sz = max(1, int(win_size))
+    step = max(1, int(stride))
+    scores = np.asarray(sharp_scores, dtype=np.float64)
+
+    def _orient_window(raw_indices: list[int]) -> list[int]:
+        if not raw_indices:
+            return []
+        anc = max(
+            raw_indices,
+            key=lambda idx: float(scores[idx])
+            if idx < len(scores) and math.isfinite(float(scores[idx]))
+            else 0.0,
+        )
+        return [anc] + [idx for idx in raw_indices if idx != anc]
+
+    if n <= w_sz:
+        return [_orient_window(list(range(n)))]
+
+    windows: list[list[int]] = []
+    last_end = 0
+    for start in range(0, n - w_sz + 1, step):
+        end = start + w_sz
+        windows.append(_orient_window(list(range(start, end))))
+        last_end = end
+    if last_end < n:
+        tail_start = max(0, n - w_sz)
+        windows.append(_orient_window(list(range(tail_start, n))))
+    return windows
+
+
+def _resolve_vggt_vram_gb() -> float:
+    env_raw = os.getenv("KEYFRAME_VRAM_GB_OVERRIDE")
+    if env_raw is not None and env_raw.strip():
+        try:
+            val = float(env_raw.strip())
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    raw_vram = float(get_gpu_vram_gb())
+    return raw_vram if (math.isfinite(raw_vram) and raw_vram > 0.0) else 12.0
+
+
 def _run_covisible_multi_window_vggt(
     model,
     images: torch.Tensor,
@@ -546,8 +622,8 @@ def _run_covisible_multi_window_vggt(
     device: str,
     dtype: torch.dtype,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None:
-    """Run VGGT over overlapping covisible viewing-direction windows for wide-yaw
-    360-degree scans so keyframes >70 deg from Frame 0 do not collapse to conf == 1.0."""
+    """Run VGGT over overlapping covisible windows for wide-yaw 360-degree scans or
+    narrow-corridor trajectories exceeding single-pass quadratic-attention VRAM capacity."""
     from scipy.spatial.transform import Rotation as _Rot
     try:
         from vggt.utils.pose_enc import pose_encoding_to_extri_intri
@@ -600,13 +676,6 @@ def _run_covisible_multi_window_vggt(
         yaws_deg = np.degrees(np.arctan2(fwd_all[:, 1], fwd_all[:, 0])).astype(np.float64)
         pitches_deg = np.degrees(np.arcsin(np.clip(fwd_all[:, 2], -1.0, 1.0))).astype(np.float64)
 
-    # Check circular yaw coverage: only use multi-window mode when yaw span > 110 deg
-    sorted_yaws = np.sort(yaws_deg)
-    gaps = np.diff(np.concatenate([sorted_yaws, [sorted_yaws[0] + 360.0]]))
-    yaw_span_deg = 360.0 - float(np.max(gaps))
-    if yaw_span_deg <= 110.0:
-        return None
-
     img_gray = images[0].float().mean(dim=1)
     _, H_g, W_g = img_gray.shape
     dx = (img_gray[:, :, 1:] - img_gray[:, :, :-1]).abs()
@@ -620,6 +689,13 @@ def _run_covisible_multi_window_vggt(
             cell_stds.append((pdx.mean(dim=(1, 2)) + pdy.mean(dim=(1, 2))).cpu().numpy())
     cell_stds_arr = np.stack(cell_stds, axis=1)
     sharp_scores = np.percentile(cell_stds_arr, 35, axis=1) * np.percentile(cell_stds_arr, 75, axis=1)
+
+    sorted_yaws = np.sort(yaws_deg)
+    gaps = np.diff(np.concatenate([sorted_yaws, [sorted_yaws[0] + 360.0]]))
+    yaw_span_deg = 360.0 - float(np.max(gaps))
+    eff_vram_gb = _resolve_vggt_vram_gb()
+    if not _should_use_multi_window_vggt(n_seq, yaw_span_deg, eff_vram_gb):
+        return None
 
     # Load 8x8 dToF depths and ray-projected status==5 zones per frame if processed_lidar.csv exists
     lidar_depths_by_idx: dict[int, float] = {}
@@ -855,73 +931,79 @@ def _run_covisible_multi_window_vggt(
         s_w = float(np.median(scale_samples)) if scale_samples else 1.05
         return {"anc": anc, "s_w": float(np.clip(s_w, 0.55, 1.85)), "frames": f_dict}
 
-    sharp_p25 = float(np.percentile(sharp_scores, 25.0)) if len(sharp_scores) > 0 else 0.0
-    window_centers = [-150.0, -90.0, -30.0, 30.0, 90.0, 150.0]
     win_data: dict[int, dict] = {}
-    for w_idx, wc in enumerate(window_centers):
-        dyaw = np.abs((yaws_deg - wc + 180.0) % 360.0 - 180.0)
-        cand = np.flatnonzero(dyaw <= 62.0).tolist()
-        if len(cand) < 4:
-            continue
-        anc_cands = [
-            i for i in cand
-            if dyaw[i] <= 28.0 and abs(pitches_deg[i]) <= 38.0 and sharp_scores[i] >= sharp_p25
-        ]
-        if not anc_cands:
-            anc_cands = [i for i in cand if dyaw[i] <= 28.0 and abs(pitches_deg[i]) <= 38.0]
-        if not anc_cands:
-            anc_cands = cand
-        anc_scores = np.array([
-            sharp_scores[i] * float(np.cos(np.radians(dyaw[i] * 0.8)))
-            for i in anc_cands
-        ])
-        anc = int(anc_cands[int(np.argmax(anc_scores))])
-        rem = [i for i in cand if i != anc]
-        rem.sort(key=lambda i: -float(np.trace(rots_u[anc].T @ rots_u[i])))
-        w_indices = [anc] + rem[:17]
-        win_data[w_idx] = _run_window(w_indices)
+    if yaw_span_deg <= 110.0:
+        for w_idx, w_indices in enumerate(
+            _build_narrow_corridor_windows(n_seq, sharp_scores, win_size=18, stride=12)
+        ):
+            win_data[w_idx] = _run_window(w_indices)
+    else:
+        sharp_p25 = float(np.percentile(sharp_scores, 25.0)) if len(sharp_scores) > 0 else 0.0
+        window_centers = [-150.0, -90.0, -30.0, 30.0, 90.0, 150.0]
+        for w_idx, wc in enumerate(window_centers):
+            dyaw = np.abs((yaws_deg - wc + 180.0) % 360.0 - 180.0)
+            cand = np.flatnonzero(dyaw <= 62.0).tolist()
+            if len(cand) < 4:
+                continue
+            anc_cands = [
+                i for i in cand
+                if dyaw[i] <= 28.0 and abs(pitches_deg[i]) <= 38.0 and sharp_scores[i] >= sharp_p25
+            ]
+            if not anc_cands:
+                anc_cands = [i for i in cand if dyaw[i] <= 28.0 and abs(pitches_deg[i]) <= 38.0]
+            if not anc_cands:
+                anc_cands = cand
+            anc_scores = np.array([
+                sharp_scores[i] * float(np.cos(np.radians(dyaw[i] * 0.8)))
+                for i in anc_cands
+            ])
+            anc = int(anc_cands[int(np.argmax(anc_scores))])
+            rem = [i for i in cand if i != anc]
+            rem.sort(key=lambda i: -float(np.trace(rots_u[anc].T @ rots_u[i])))
+            w_indices = [anc] + rem[:17]
+            win_data[w_idx] = _run_window(w_indices)
 
-    # Rescue local covisible windows for any keyframes that did not achieve confident cross-attention
-    tried_rescue_anchors: set[int] = set()
-    next_w_idx = len(window_centers)
-    for _ in range(16):
-        best_ratio_by_f = {
-            g_i: max((wd["frames"].get(g_i, {}).get("ratio", 0.0) for wd in win_data.values()), default=0.0)
-            for g_i in range(n_seq)
-        }
-        in_any_win = {
-            g_i: any(g_i in wd["frames"] for wd in win_data.values())
-            for g_i in range(n_seq)
-        }
-        uncovered = [
-            g_i for g_i in range(n_seq)
-            if (best_ratio_by_f[g_i] < 0.45 or not in_any_win[g_i]) and g_i not in tried_rescue_anchors
-        ]
-        if not uncovered:
-            break
-        never_seen = [g_i for g_i in uncovered if not in_any_win[g_i]]
-        unrep = [g_i for g_i in uncovered if best_ratio_by_f[g_i] < 0.15]
-        base_pool = never_seen if never_seen else (unrep if unrep else uncovered)
-        sharp_unc = [g_i for g_i in base_pool if sharp_scores[g_i] >= sharp_p25]
-        pool_unc = sharp_unc if sharp_unc else base_pool
-        u_anc = max(
-            pool_unc,
-            key=lambda i: float(sharp_scores[i]) * (0.5 if abs(pitches_deg[i]) > 38.0 else 1.0),
-        )
-        tried_rescue_anchors.add(int(u_anc))
-        rem_u = [i for i in range(n_seq) if i != u_anc]
-        rem_u.sort(
-            key=lambda i: -(
-                (1.50 if (not in_any_win[i] and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.15) else 0.0)
-                + (1.10 if (best_ratio_by_f[i] < 0.15 and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.25) else 0.0)
-                + (0.35 if (best_ratio_by_f[i] < 0.35 and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.25) else 0.0)
-                + float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2])
-                + 0.25 * float(np.trace(rots_u[u_anc].T @ rots_u[i]))
+        # Rescue local covisible windows for any keyframes that did not achieve confident cross-attention
+        tried_rescue_anchors: set[int] = set()
+        next_w_idx = len(window_centers)
+        for _ in range(16):
+            best_ratio_by_f = {
+                g_i: max((wd["frames"].get(g_i, {}).get("ratio", 0.0) for wd in win_data.values()), default=0.0)
+                for g_i in range(n_seq)
+            }
+            in_any_win = {
+                g_i: any(g_i in wd["frames"] for wd in win_data.values())
+                for g_i in range(n_seq)
+            }
+            uncovered = [
+                g_i for g_i in range(n_seq)
+                if (best_ratio_by_f[g_i] < 0.45 or not in_any_win[g_i]) and g_i not in tried_rescue_anchors
+            ]
+            if not uncovered:
+                break
+            never_seen = [g_i for g_i in uncovered if not in_any_win[g_i]]
+            unrep = [g_i for g_i in uncovered if best_ratio_by_f[g_i] < 0.15]
+            base_pool = never_seen if never_seen else (unrep if unrep else uncovered)
+            sharp_unc = [g_i for g_i in base_pool if sharp_scores[g_i] >= sharp_p25]
+            pool_unc = sharp_unc if sharp_unc else base_pool
+            u_anc = max(
+                pool_unc,
+                key=lambda i: float(sharp_scores[i]) * (0.5 if abs(pitches_deg[i]) > 38.0 else 1.0),
             )
-        )
-        w_rescue = [int(u_anc)] + rem_u[:15]
-        win_data[next_w_idx] = _run_window(w_rescue)
-        next_w_idx += 1
+            tried_rescue_anchors.add(int(u_anc))
+            rem_u = [i for i in range(n_seq) if i != u_anc]
+            rem_u.sort(
+                key=lambda i: -(
+                    (1.50 if (not in_any_win[i] and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.15) else 0.0)
+                    + (1.10 if (best_ratio_by_f[i] < 0.15 and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.25) else 0.0)
+                    + (0.35 if (best_ratio_by_f[i] < 0.35 and float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2]) > 0.25) else 0.0)
+                    + float(rots_u[u_anc][:, 2] @ rots_u[i][:, 2])
+                    + 0.25 * float(np.trace(rots_u[u_anc].T @ rots_u[i]))
+                )
+            )
+            w_rescue = [int(u_anc)] + rem_u[:15]
+            win_data[next_w_idx] = _run_window(w_rescue)
+            next_w_idx += 1
 
     if len(win_data) < 2:
         return None
@@ -1141,13 +1223,277 @@ def _run_covisible_multi_window_vggt(
     return pts_vggt, cf_all, cols_all, fidx_all, ext_np, s_export
 
 
+def _resolve_prefer_server_vio(prefer_server_vio: bool | None) -> bool:
+    if prefer_server_vio is not None:
+        return bool(prefer_server_vio)
+    from app.core.config import settings
+
+    return bool(getattr(settings, "ENABLE_SERVER_VIO", True))
+
+
+def _expected_vggt_pose_source(
+    session_dir: str,
+    prefer_server_vio: bool | None = None,
+) -> str:
+    """Return expected pose_source for VGGT keyframe manifests ('server_vio' or 'arcore_odometry')."""
+    if not _resolve_prefer_server_vio(prefer_server_vio):
+        return "arcore_odometry"
+    vio_csv = os.path.join(session_dir, "processed_vio.csv")
+    if os.path.isfile(vio_csv) and os.path.getsize(vio_csv) > 0:
+        try:
+            import pandas as pd
+
+            vio_req = ["device_timestamp_ns", "x", "y", "z", "qx", "qy", "qz", "qw"]
+            vdf = pd.read_csv(vio_csv)
+            if not vdf.empty and set(vio_req).issubset(vdf.columns):
+                vals = vdf[vio_req].to_numpy(dtype=np.float64)
+                if np.all(np.isfinite(vals)):
+                    return "server_vio"
+        except Exception:
+            pass
+    return "arcore_odometry"
+
+
+def _resolve_vggt_image_paths(session_dir: str, frames: list[dict]) -> tuple[list[str], list[str]]:
+    """Resolve per-frame keyframe image paths under keyframes_selected/images with rgb/ fallback."""
+    img_dir = os.path.join(session_dir, "keyframes_selected", "images")
+    rgb_dir = os.path.join(session_dir, "rgb")
+    img_paths: list[str] = []
+    for fr in frames:
+        vfn = fr.get("vggt_filename")
+        sel_p = os.path.join(img_dir, str(vfn)) if vfn else ""
+        if sel_p and os.path.isfile(sel_p) and os.path.getsize(sel_p) > 0:
+            img_paths.append(sel_p)
+            continue
+
+        fn = fr.get("source_filename") or vfn or ""
+        rgb_p = os.path.join(rgb_dir, str(fn)) if fn else ""
+        if (
+            not rgb_p or not os.path.isfile(rgb_p) or os.path.getsize(rgb_p) <= 0
+        ) and "source_frame_index" in fr:
+            try:
+                rgb_p = os.path.join(rgb_dir, f"{int(fr['source_frame_index']):06d}.jpg")
+            except (TypeError, ValueError):
+                rgb_p = ""
+        if rgb_p and os.path.isfile(rgb_p) and os.path.getsize(rgb_p) > 0:
+            img_paths.append(rgb_p)
+        else:
+            img_paths.append(sel_p or rgb_p)
+
+    valid_paths = [
+        p for p in img_paths if p and os.path.isfile(p) and os.path.getsize(p) > 0
+    ]
+    return img_paths, valid_paths
+
+
+def _validate_vggt_manifest(
+    session_dir: str,
+    man_path: str,
+    prefer_server_vio: bool | None = None,
+) -> tuple[bool, str, dict | None, list[int]]:
+    """Validate vggt/keyframe_manifest.json provenance and completeness of keyframes_selected/images."""
+    if not os.path.isfile(man_path):
+        return False, "missing keyframe_manifest.json", None, []
+    try:
+        with open(man_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        return False, "unreadable keyframe_manifest.json", None, []
+    if not isinstance(manifest, dict):
+        return False, "keyframe_manifest.json is not a JSON object", None, []
+    if manifest.get("selector_version") != SELECTOR_VERSION:
+        return (
+            False,
+            f"manifest selector_version={manifest.get('selector_version')!r} != {SELECTOR_VERSION!r}",
+            None,
+            [],
+        )
+    expected_pose = _expected_vggt_pose_source(
+        session_dir, prefer_server_vio=prefer_server_vio
+    )
+    if manifest.get("pose_source") != expected_pose:
+        return (
+            False,
+            f"manifest pose_source={manifest.get('pose_source')!r} != {expected_pose!r}",
+            None,
+            [],
+        )
+    frames = manifest.get("frames", [])
+    if not isinstance(frames, list) or len(frames) < 3:
+        return (
+            False,
+            f"manifest frames count={len(frames) if isinstance(frames, list) else 'invalid'} < 3",
+            None,
+            [],
+        )
+
+    img_dir = os.path.join(session_dir, "keyframes_selected", "images")
+    frame_indices: list[int] = []
+    for fr in frames:
+        if not isinstance(fr, dict) or "source_frame_index" not in fr:
+            return False, "manifest frame missing source_frame_index", None, []
+        try:
+            frame_indices.append(int(fr["source_frame_index"]))
+        except (TypeError, ValueError):
+            return False, "manifest frame has non-integer source_frame_index", None, []
+        vfn = fr.get("vggt_filename")
+        if not vfn:
+            return False, "manifest frame missing vggt_filename", None, []
+        sel_img = os.path.join(img_dir, str(vfn))
+        if not os.path.isfile(sel_img) or os.path.getsize(sel_img) <= 0:
+            return False, f"missing or empty keyframe image {vfn}", None, []
+
+    return True, "ok", manifest, frame_indices
+
+
+def _can_reuse_vggt_manifest(
+    session_dir: str,
+    man_path: str,
+    force_reexport_keyframes: bool,
+    prefer_server_vio: bool | None = None,
+) -> bool:
+    """Reuse an existing vggt/keyframe_manifest.json only when version, pose_source, and all images match."""
+    if force_reexport_keyframes:
+        return False
+    ok, _, _, _ = _validate_vggt_manifest(
+        session_dir, man_path, prefer_server_vio=prefer_server_vio
+    )
+    return ok
+
+
+def _check_valid_vggt_npz(npz_path: str) -> tuple[bool, int, str]:
+    """Validate VGGT project_point_cloud.npz existence, arrays, point count, and confidence."""
+    if not os.path.isfile(npz_path):
+        return False, 0, "missing project_point_cloud.npz"
+    try:
+        with np.load(npz_path) as check_npz:
+            has_colors = "colors" in check_npz
+            has_conf = "confidence" in check_npz
+            pts_len = len(check_npz["points"]) if "points" in check_npz else 0
+            conf_arr = (
+                np.asarray(check_npz["confidence"], dtype=float)
+                if has_conf
+                else np.empty((0,), dtype=float)
+            )
+            max_conf = float(conf_arr.max()) if len(conf_arr) > 0 else 0.0
+            conf_ratio = float(np.mean(conf_arr > 1.05)) if len(conf_arr) > 0 else 0.0
+            valid_npz = (
+                has_colors
+                and has_conf
+                and pts_len >= 50_000
+                and max_conf > 1.05
+                and conf_ratio >= 0.50
+            )
+            reason = (
+                "ok"
+                if valid_npz
+                else (
+                    f"invalid npz (colors={has_colors}, conf={has_conf}, "
+                    f"pts={pts_len}, max_conf={max_conf:.3f}, conf_ratio={conf_ratio:.3f})"
+                )
+            )
+            return valid_npz, pts_len, reason
+    except Exception as exc:
+        return False, 0, f"corrupt npz ({exc})"
+
+
+def _inspect_vggt_cache(
+    session_dir: str,
+    expected_frame_indices: list[int] | None = None,
+    prefer_server_vio: bool | None = None,
+) -> tuple[bool, str, dict | None, int]:
+    """Verify provenance consistency across keyframe_manifest.json, cameras.json, images, and npz."""
+    vggt_dir = os.path.join(session_dir, "vggt")
+    cam_path = os.path.join(vggt_dir, "cameras.json")
+    npz_path = os.path.join(vggt_dir, "project_point_cloud.npz")
+    man_path = os.path.join(vggt_dir, "keyframe_manifest.json")
+
+    if not os.path.isfile(cam_path) or not os.path.isfile(npz_path) or not os.path.isfile(man_path):
+        return False, "missing vggt artifact(s)", None, 0
+
+    man_ok, man_reason, manifest_data, manifest_frame_indices = _validate_vggt_manifest(
+        session_dir, man_path, prefer_server_vio=prefer_server_vio
+    )
+    if not man_ok or manifest_data is None:
+        return False, man_reason, None, 0
+
+    try:
+        with open(cam_path, "r", encoding="utf-8") as f:
+            cam_doc = json.load(f)
+    except Exception:
+        return False, "unreadable cameras.json", None, 0
+
+    if not isinstance(cam_doc, dict):
+        return False, "cameras.json is not a JSON object", None, 0
+    if cam_doc.get("selector_version") != SELECTOR_VERSION:
+        return (
+            False,
+            f"cameras.json selector_version={cam_doc.get('selector_version')!r} != {SELECTOR_VERSION!r}",
+            None,
+            0,
+        )
+    if cam_doc.get("pose_source") != manifest_data.get("pose_source"):
+        return (
+            False,
+            f"cameras.json pose_source={cam_doc.get('pose_source')!r} != {manifest_data.get('pose_source')!r}",
+            None,
+            0,
+        )
+
+    raw_cam_indices = cam_doc.get("frame_indices")
+    if not isinstance(raw_cam_indices, list):
+        return False, "cameras.json missing frame_indices list", None, 0
+    try:
+        cam_frame_indices = [int(idx) for idx in raw_cam_indices]
+    except (TypeError, ValueError):
+        return False, "cameras.json frame_indices contains non-integer", None, 0
+
+    if cam_frame_indices != manifest_frame_indices:
+        return False, "cameras.json frame_indices != keyframe_manifest frames", None, 0
+
+    cams = cam_doc.get("cameras")
+    if not isinstance(cams, list) or len(cams) != len(manifest_frame_indices):
+        return False, "cameras.json cameras count != keyframe_manifest frames", None, 0
+
+    if expected_frame_indices is not None:
+        try:
+            exp_ids = [int(i) for i in expected_frame_indices]
+        except (TypeError, ValueError):
+            return False, "invalid expected_frame_indices", None, 0
+        if cam_frame_indices != exp_ids:
+            return False, "cameras.json frame_indices != expected_frame_indices", None, 0
+
+    valid_npz, pts_len, npz_reason = _check_valid_vggt_npz(npz_path)
+    if not valid_npz:
+        return False, npz_reason, None, 0
+
+    return True, "up_to_date", manifest_data, pts_len
+
+
+def is_vggt_cache_up_to_date(
+    session_dir: str,
+    expected_frame_indices: list[int] | None = None,
+    prefer_server_vio: bool | None = None,
+) -> bool:
+    """Return True only when vggt/cameras.json, npz, manifest, and images match current provenance."""
+    ok, _, _, _ = _inspect_vggt_cache(
+        session_dir,
+        expected_frame_indices=expected_frame_indices,
+        prefer_server_vio=prefer_server_vio,
+    )
+    return ok
+
+
 def run_vggt_inference(
     session_dir: str,
     force_recompute: bool = False,
     max_points: int = 750_000,
     model_id: str = "facebook/VGGT-1B",
+    force_reexport_keyframes: bool = False,
+    prefer_server_vio: bool | None = None,
 ) -> bool:
     """Run VGGT on session keyframes to produce cameras.json and project_point_cloud.npz."""
+    eff_prefer_vio = _resolve_prefer_server_vio(prefer_server_vio)
     vggt_dir = os.path.join(session_dir, "vggt")
     cam_path = os.path.join(vggt_dir, "cameras.json")
     npz_path = os.path.join(vggt_dir, "project_point_cloud.npz")
@@ -1160,100 +1506,91 @@ def run_vggt_inference(
         os.unlink(vggt_dir)
         os.makedirs(vggt_dir, exist_ok=True)
 
-    if not force_recompute and os.path.isfile(cam_path) and os.path.isfile(npz_path) and os.path.isfile(man_path):
-        try:
-            with open(man_path, "r", encoding="utf-8") as f:
-                manifest_data = json.load(f)
-            valid_npz = False
-            try:
-                with np.load(npz_path) as check_npz:
-                    has_colors = "colors" in check_npz
-                    has_conf = "confidence" in check_npz
-                    pts_len = len(check_npz["points"]) if "points" in check_npz else 0
-                    conf_arr = np.asarray(check_npz["confidence"], dtype=float) if has_conf else np.empty((0,), dtype=float)
-                    max_conf = float(conf_arr.max()) if len(conf_arr) > 0 else 0.0
-                    conf_ratio = float(np.mean(conf_arr > 1.05)) if len(conf_arr) > 0 else 0.0
-                    valid_npz = has_colors and pts_len >= 50_000 and max_conf > 1.05 and conf_ratio >= 0.50
-            except Exception:
-                valid_npz = False
-
-            if valid_npz and len(manifest_data.get("frames", [])) >= 3:
-                vio_csv = os.path.join(session_dir, "processed_vio.csv")
-                if os.path.isfile(vio_csv) and os.path.getsize(vio_csv) > 0:
-                    try:
-                        import pandas as pd
-                        vdf = pd.read_csv(vio_csv)
-                        if {"frame", "x", "y", "z", "qx", "qy", "qz", "qw"}.issubset(vdf.columns):
-                            vmap = {int(r["frame"]): r for _, r in vdf.iterrows()}
-                            updated_frames = False
-                            for fr in manifest_data.get("frames", []):
-                                sidx = fr.get("source_frame_index")
-                                if sidx is not None and int(sidx) in vmap:
-                                    vr = vmap[int(sidx)]
-                                    for col in ("x", "y", "z", "qx", "qy", "qz", "qw"):
-                                        fr[col] = float(vr[col])
-                                    updated_frames = True
-                            if updated_frames and manifest_data.get("pose_source") != "server_vio":
-                                manifest_data["pose_source"] = "server_vio"
-                                with open(man_path, "w", encoding="utf-8") as mf_out:
-                                    json.dump(manifest_data, mf_out, indent=2)
-                    except Exception as e:
-                        logger.debug("Could not refresh keyframe_manifest poses from processed_vio.csv: %s", e)
-                need_reclean = (
-                    not os.path.isfile(clean_ply_path)
-                    or os.path.getmtime(npz_path) > os.path.getmtime(clean_ply_path)
-                    or (os.path.isfile(vio_csv) and os.path.getmtime(vio_csv) > os.path.getmtime(clean_ply_path))
-                )
-                if not need_reclean:
-                    try:
-                        import open3d as o3d
-                        p_check = o3d.io.read_point_cloud(clean_ply_path)
-                        if len(p_check.points) < 50_000:
-                            need_reclean = True
-                    except Exception:
-                        need_reclean = True
-                if need_reclean:
-                    try:
-                        import open3d as o3d
-                        from app.services.manhattan_alignment import clean_and_align_point_cloud
-
-                        with np.load(npz_path) as npz:
-                            c_pts = np.asarray(npz["points"], dtype=float)
-                            c_cols = np.asarray(npz["colors"], dtype=float) / 255.0 if "colors" in npz else None
-                        pcd_cached = o3d.geometry.PointCloud()
-                        pcd_cached.points = o3d.utility.Vector3dVector(c_pts)
-                        if c_cols is not None:
-                            pcd_cached.colors = o3d.utility.Vector3dVector(c_cols)
-                        clean_cached, _ = clean_and_align_point_cloud(
-                            pcd_cached, voxel=0.003, stat_neighbors=16, stat_std=2.8, R_init=None, session_dir=session_dir
-                        )
-                        o3d.io.write_point_cloud(clean_ply_path, clean_cached, write_ascii=False)
-                        logger.info("Generated clean Manhattan point cloud from cached npz: %s (%d points)",
-                                    clean_ply_path, len(clean_cached.points))
-                    except Exception as e:
-                        logger.warning("Could not create clean ply from existing npz: %s", e)
-                logger.info("VGGT artifacts already exist in %s with pose_source '%s' and high fidelity (%d points); skipping inference.", vggt_dir, manifest_data.get("pose_source"), pts_len)
-                return True
-            else:
-                logger.warning("VGGT artifacts need recomputing (frames: %d, valid_npz: %s); forcing recomputation.",
-                               len(manifest_data.get("frames", [])), valid_npz)
-                force_recompute = True
-        except Exception:
-            force_recompute = True
-
-    # 1. Export keyframes if manifest does not exist or force_recompute
-    if force_recompute or not os.path.isfile(man_path):
-        logger.info("Exporting VGGT keyframes for session: %s", session_dir)
-        export_res = export_vggt_keyframes(
-            session_dir,
-            subsample_method="spherical",
-            prefer_server_vio=True,
-            max_n=72,
+    if not force_recompute and not force_reexport_keyframes:
+        cache_ok, cache_reason, manifest_data, pts_len = _inspect_vggt_cache(
+            session_dir, prefer_server_vio=eff_prefer_vio
         )
-        if export_res.n_sent_to_vggt < 3:
-            export_res = export_vggt_keyframes(session_dir, prefer_server_vio=True)
-        if export_res.n_sent_to_vggt < 3:
-            logger.warning("Too few keyframes selected (%d) for VGGT prior.", export_res.n_sent_to_vggt)
+        if cache_ok and manifest_data is not None:
+            vio_csv = os.path.join(session_dir, "processed_vio.csv")
+            need_reclean = (
+                not os.path.isfile(clean_ply_path)
+                or os.path.getmtime(npz_path) > os.path.getmtime(clean_ply_path)
+                or (
+                    eff_prefer_vio
+                    and os.path.isfile(vio_csv)
+                    and os.path.getmtime(vio_csv) > os.path.getmtime(clean_ply_path)
+                )
+            )
+            if not need_reclean:
+                try:
+                    import open3d as o3d
+                    p_check = o3d.io.read_point_cloud(clean_ply_path)
+                    if len(p_check.points) < 50_000:
+                        need_reclean = True
+                except Exception:
+                    need_reclean = True
+            if need_reclean:
+                try:
+                    import open3d as o3d
+                    from app.services.manhattan_alignment import clean_and_align_point_cloud
+
+                    with np.load(npz_path) as npz:
+                        c_pts = np.asarray(npz["points"], dtype=float)
+                        c_cols = np.asarray(npz["colors"], dtype=float) / 255.0 if "colors" in npz else None
+                    pcd_cached = o3d.geometry.PointCloud()
+                    pcd_cached.points = o3d.utility.Vector3dVector(c_pts)
+                    if c_cols is not None:
+                        pcd_cached.colors = o3d.utility.Vector3dVector(c_cols)
+                    clean_cached, _ = clean_and_align_point_cloud(
+                        pcd_cached, voxel=0.003, stat_neighbors=16, stat_std=2.8, R_init=None, session_dir=session_dir
+                    )
+                    o3d.io.write_point_cloud(clean_ply_path, clean_cached, write_ascii=False)
+                    logger.info("Generated clean Manhattan point cloud from cached npz: %s (%d points)",
+                                clean_ply_path, len(clean_cached.points))
+                except Exception as e:
+                    logger.warning("Could not create clean ply from existing npz: %s", e)
+            logger.info(
+                "VGGT artifacts already exist in %s with selector_version '%s', pose_source '%s' and high fidelity (%d points); skipping inference.",
+                vggt_dir,
+                manifest_data.get("selector_version"),
+                manifest_data.get("pose_source"),
+                pts_len,
+            )
+            return True
+        logger.warning("VGGT cache stale or incomplete (%s); forcing recomputation.", cache_reason)
+        force_recompute = True
+
+    # 1. Export unified keyframes unless an up-to-date matching manifest already exists
+    if not _can_reuse_vggt_manifest(
+        session_dir,
+        man_path,
+        force_reexport_keyframes,
+        prefer_server_vio=eff_prefer_vio,
+    ):
+        logger.info("Exporting unified VGGT keyframes for session: %s", session_dir)
+        sel = select_unified_keyframes(session_dir, prefer_server_vio=eff_prefer_vio)
+        discarded = int((sel.diagnostics or {}).get("discarded_frames", 0))
+        if len(sel.vggt_keyframes) < 3 and discarded > 0:
+            logger.warning(
+                "Unified keyframe selection yielded %d VGGT frames after island filter "
+                "(discarded=%d); retrying with apply_island_filter=False.",
+                len(sel.vggt_keyframes),
+                discarded,
+            )
+            sel = select_unified_keyframes(
+                session_dir,
+                prefer_server_vio=eff_prefer_vio,
+                apply_island_filter=False,
+            )
+        if len(sel.vggt_keyframes) < 3:
+            logger.warning("Too few keyframes selected (%d) for VGGT prior.", len(sel.vggt_keyframes))
+            return False
+        export_res = export_selected_keyframes(session_dir, sel, export_vggt_images=True)
+        if int(export_res.get("n_vggt_exported", 0)) < 3 or not export_res.get("vggt_manifest_path"):
+            logger.warning(
+                "Too few VGGT keyframes exported (%s) for VGGT prior.",
+                export_res.get("n_vggt_exported", 0),
+            )
             return False
 
     with open(man_path, "r", encoding="utf-8") as f:
@@ -1264,23 +1601,13 @@ def run_vggt_inference(
         return False
 
     # 2. Check image paths
-    img_dir = os.path.join(session_dir, "keyframes_selected", "images")
-    img_paths = [os.path.join(img_dir, fr["vggt_filename"]) for fr in frames]
-    valid_paths = [p for p in img_paths if os.path.isfile(p)]
-    if len(valid_paths) < 3:
-        # Fallback to rgb directory
-        rgb_dir = os.path.join(session_dir, "rgb")
-        img_paths = []
-        for fr in frames:
-            fn = fr.get("source_filename") or fr.get("vggt_filename")
-            p = os.path.join(rgb_dir, fn)
-            if not os.path.isfile(p) and "source_frame_index" in fr:
-                p = os.path.join(rgb_dir, f"{int(fr['source_frame_index']):06d}.jpg")
-            img_paths.append(p)
-        valid_paths = [p for p in img_paths if os.path.isfile(p)]
-
-    if len(valid_paths) < 3:
-        logger.warning("Could not find at least 3 valid keyframe image files.")
+    img_paths, valid_paths = _resolve_vggt_image_paths(session_dir, frames)
+    if len(valid_paths) < 3 or len(valid_paths) != len(frames):
+        logger.warning(
+            "Could not find all valid keyframe image files (%d/%d valid).",
+            len(valid_paths),
+            len(frames),
+        )
         return False
 
     # 3. Load VGGT model onto GPU
@@ -1553,6 +1880,13 @@ def run_vggt_inference(
             "model_id": model_id,
             "convention": "opencv_w2c",
             "image_orientation": "upright" if is_upright else "sensor",
+            "selector_version": manifest.get("selector_version") or SELECTOR_VERSION,
+            "pose_source": manifest.get("pose_source"),
+            "frame_indices": [
+                int(fr["source_frame_index"])
+                for fr in frames
+                if "source_frame_index" in fr
+            ],
             "cameras": cams,
         }
         os.makedirs(vggt_dir, exist_ok=True)

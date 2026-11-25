@@ -645,6 +645,10 @@ def extract_interior_3d_obstacles(
     if nx <= 2 or ny <= 2 or nx > 2400 or ny > 2400:
         return []
 
+    # Keep leveled/framed full point cloud for upper wall-ramp verification before polygon filtering
+    full_xy = xy
+    full_z = z
+
     # Filter directly to points strictly inside room_poly (never abort when exterior corridor rays exist)
     in_box_mask = (
         (xy[:, 0] >= minx)
@@ -1140,6 +1144,83 @@ def extract_interior_3d_obstacles(
             continue
         if min(dx, dy) < 0.125 * l_erg and _is_tall_wall_flare_component(comp_z, height_val, l_erg, *core_stats):
             continue
+        if len(poly_segs) >= 6 and len(comp_pts_3d) >= 16:
+            reflex_tol = 0.04 * min(span_x_r, span_y_r)
+            reflex_segs: list[tuple[np.ndarray, np.ndarray]] = []
+            for sa, sb in poly_segs:
+                sa_in = (minx_r + reflex_tol < float(sa[0]) < maxx_r - reflex_tol) and (
+                    miny_r + reflex_tol < float(sa[1]) < maxy_r - reflex_tol
+                )
+                sb_in = (minx_r + reflex_tol < float(sb[0]) < maxx_r - reflex_tol) and (
+                    miny_r + reflex_tol < float(sb[1]) < maxy_r - reflex_tol
+                )
+                if sa_in or sb_in:
+                    reflex_segs.append((sa, sb))
+            if reflex_segs:
+                c_med = np.median(comp_xy, axis=0)
+                best_ref_d = float("inf")
+                best_ref_seg: tuple[np.ndarray, np.ndarray] | None = None
+                for rsa, rsb in reflex_segs:
+                    r_vec = rsb - rsa
+                    r_len = float(np.hypot(r_vec[0], r_vec[1]))
+                    if r_len <= 1e-5:
+                        continue
+                    r_that = r_vec / r_len
+                    r_proj = float(np.clip(np.dot(c_med - rsa, r_that), 0.0, r_len))
+                    d_r = float(np.hypot(*(c_med - (rsa + r_proj * r_that))))
+                    if d_r < best_ref_d:
+                        best_ref_d = d_r
+                        best_ref_seg = (rsa, rsb)
+                if (
+                    best_ref_seg is not None
+                    and best_ref_d <= max(delta_clear + 0.04 * l_erg, 0.12 * l_erg)
+                    and protrusion_perp <= 0.45 * l_erg
+                ):
+                    z_p95_c = float(np.percentile(comp_z, 95.0))
+                    z_med_c = float(np.median(comp_z))
+                    if z_p95_c >= 0.45 * height_val:
+                        rsa, rsb = best_ref_seg
+                        r_vec = rsb - rsa
+                        r_len = max(float(np.hypot(r_vec[0], r_vec[1])), 1e-6)
+                        r_that = r_vec / r_len
+                        r_nhat = np.array([-r_that[1], r_that[0]], dtype=float)
+                        r_proj_med = float(np.clip(np.dot(c_med - rsa, r_that), 0.0, r_len))
+                        n_inward = (
+                            r_nhat
+                            if float(np.dot(c_med - (rsa + r_proj_med * r_that), r_nhat)) >= 0.0
+                            else -r_nhat
+                        )
+                        s_comp = (comp_xy - rsa[None, :]) @ r_that
+                        u_comp = (comp_xy - rsa[None, :]) @ n_inward
+                        u_comp_med = float(np.median(u_comp))
+                        s_lo, s_hi = float(np.min(s_comp)), float(np.max(s_comp))
+                        m_fu = (full_z >= max(0.48 * height_val, z_p95_c - 2.0 * sigma_wall_hat)) & (
+                            full_z <= z_high_max
+                        )
+                        if np.any(m_fu):
+                            rel_fu = full_xy[m_fu] - rsa[None, :]
+                            s_fu = rel_fu @ r_that
+                            u_fu = rel_fu @ n_inward
+                            wall_ramp_band = max(0.10 * l_erg, 4.0 * sigma_wall_hat)
+                            m_up_cont = (
+                                (s_fu >= max(-0.04 * l_erg, s_lo - 0.04 * l_erg))
+                                & (s_fu <= min(r_len + 0.04 * l_erg, s_hi + 0.04 * l_erg))
+                                & (u_fu >= -wall_ramp_band)
+                                & (u_fu <= u_comp_med + 2.5 * sigma_wall_hat)
+                            )
+                            if int(np.count_nonzero(m_up_cont)) >= 8:
+                                u_lo_c = u_comp[comp_z <= z_med_c]
+                                u_hi_c = u_comp[comp_z > z_med_c]
+                                u_hi_fu = u_fu[m_up_cont & (u_fu >= -1.5 * sigma_wall_hat)]
+                                u_hi_comb = (
+                                    np.concatenate([u_hi_c, u_hi_fu])
+                                    if (len(u_hi_c) > 0 and len(u_hi_fu) > 0)
+                                    else (u_hi_fu if len(u_hi_fu) > 0 else u_hi_c)
+                                )
+                                if len(u_lo_c) >= 6 and len(u_hi_comb) >= 6:
+                                    inward_slant = float(np.median(u_lo_c) - np.median(u_hi_comb))
+                                    if inward_slant >= max(1.5 * sigma_wall_hat, 0.15 * max(u_comp_med, 0.0)):
+                                        continue
         bz0_raw = float(np.percentile(comp_z, 5))
         bz0 = 0.0 if bz0_raw < 0.14 * height_val else round(bz0_raw, VERTEX_DECIMALS)
         bz1 = float(np.clip(np.percentile(comp_z, 95), 0.10 * height_val, z_low_max))
