@@ -39,12 +39,12 @@ RUN conda install -y -c conda-forge libstdcxx-ng && \
     pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
     pip install --no-cache-dir -r requirements_demo.txt && \
-    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod huggingface-hub==0.24.0 safetensors opencv-python-headless scipy matplotlib shapely transformers timm simple-lama-inpainting
+    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod huggingface-hub safetensors opencv-python-headless scipy matplotlib shapely transformers timm simple-lama-inpainting
 
-# 5. Tải trước trọng số model VGGT-1B và Object Removal (GroundingDINO + SAM + LaMa) vào cache
+# 5. Tải trước trọng số model VGGT-1B từ Hugging Face và lưu vào cache (không load vào RAM để tránh OOM)
+# (Các model nhẹ của Object Remover như GroundingDINO/SAM/LaMa sẽ tự tải vào HF_HOME khi chạy lần đầu trên GPU server)
 ARG HF_TOKEN
-RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='facebook/VGGT-1B-Commercial', token='${HF_TOKEN}'); snapshot_download(repo_id='IDEA-Research/grounding-dino-tiny'); snapshot_download(repo_id='facebook/sam-vit-base')" && \
-    python -c "from simple_lama_inpainting import SimpleLama; SimpleLama()"
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='facebook/VGGT-1B-Commercial', token='${HF_TOKEN}')"
 
 # 6. Copy floorplan generator, icons, file API Server chính, object_remover và handler vào thư mục space
 COPY floorplan_generator /app/vggt-space/floorplan_generator
