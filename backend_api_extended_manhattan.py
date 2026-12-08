@@ -191,48 +191,58 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
     if len(sample) > max_sample:
         sample = sample[rng.choice(len(sample), max_sample, replace=False)]
 
+    room_center = sample.mean(axis=0)
     diagonal = float(np.linalg.norm(np.ptp(sample, axis=0)))
     threshold = max(diagonal * 0.008, 0.012)
     best = None
 
-    # VGGT does not guarantee which world axis is vertical. Test the low band
-    # of every axis and keep the strongest plane aligned with that axis.
+    # VGGT uses OpenCV camera coordinates where +Y points DOWN (floor) and -Y
+    # points UP (ceiling). Check both high (75..98%) and low (2..25%) bands,
+    # preferring the +Y floor band on axis 1 so the room is never inverted.
     for up_axis in range(3):
         values = sample[:, up_axis]
-        low = np.percentile(values, 2)
-        high = np.percentile(values, 25)
-        candidates = sample[(values >= low) & (values <= high)]
-        if len(candidates) < 1000:
-            continue
-
-        best_plane = None
-        for _ in range(1800):
-            ids = rng.choice(len(candidates), 3, replace=False)
-            a, b, c = candidates[ids]
-            normal = np.cross(b - a, c - a)
-            norm = np.linalg.norm(normal)
-            if norm < 1e-9:
+        bands = [(75, 98, True), (2, 25, False)] if up_axis == 1 else [(2, 25, False), (75, 98, True)]
+        for p_low, p_high, is_high_band in bands:
+            low = np.percentile(values, p_low)
+            high = np.percentile(values, p_high)
+            candidates = sample[(values >= low) & (values <= high)]
+            if len(candidates) < 1000:
                 continue
 
-            normal /= norm
-            distances = np.abs((candidates - a) @ normal)
-            inlier_mask = distances < threshold
-            count = int(inlier_mask.sum())
-            if best_plane is None or count > best_plane[0]:
-                best_plane = (count, inlier_mask)
+            best_plane = None
+            for _ in range(1800):
+                ids = rng.choice(len(candidates), 3, replace=False)
+                a, b, c = candidates[ids]
+                normal = np.cross(b - a, c - a)
+                norm = np.linalg.norm(normal)
+                if norm < 1e-9:
+                    continue
 
-        if best_plane is None:
-            continue
+                normal /= norm
+                distances = np.abs((candidates - a) @ normal)
+                inlier_mask = distances < threshold
+                count = int(inlier_mask.sum())
+                if best_plane is None or count > best_plane[0]:
+                    best_plane = (count, inlier_mask)
 
-        count, inlier_mask = best_plane
-        refined = fit_plane_svd(candidates[inlier_mask])
-        if refined[up_axis] < 0:
-            refined = -refined
-        _, angle = angle_to_axis(refined)
-        score = count / max(angle + 1.0, 1.0)
-        item = (score, up_axis, refined, count, len(candidates), angle, threshold)
-        if best is None or item[0] > best[0]:
-            best = item
+            if best_plane is None:
+                continue
+
+            count, inlier_mask = best_plane
+            inlier_pts = candidates[inlier_mask]
+            refined = fit_plane_svd(inlier_pts)
+            plane_center = inlier_pts.mean(axis=0)
+            # Point normal inward from the floor plane toward the room centroid
+            if np.dot(refined, room_center - plane_center) < 0:
+                refined = -refined
+
+            _, angle = angle_to_axis(refined)
+            # Bias toward +Y (OpenCV floor) when evaluating axis 1
+            axis_bias = 1.35 if (up_axis == 1 and is_high_band) else 1.0
+            score = (count * axis_bias) / max(angle + 1.0, 1.0)
+            item = (score, up_axis, refined, count, len(candidates), angle, threshold)
+            if best is None or item[0] > best[0]:
+                best = item
 
     if best is None:
         raise RuntimeError("Could not detect a floor-like plane for Manhattan alignment")

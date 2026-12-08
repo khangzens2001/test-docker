@@ -1,12 +1,10 @@
 import os
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
 import uuid
 import traceback
 import runpod
 import torch
 from vggt.models.vggt import VGGT
+from object_remover import clean_room_images
 
 # Define global constants matching backend
 MODEL_ID = "facebook/VGGT-1B-Commercial"
@@ -54,6 +52,8 @@ def handler(job):
     clean_voxel = float(job_input.get("clean_voxel", backend_api_extended_manhattan.DEFAULT_CLEAN_VOXEL))
     clean_stat_neighbors = int(job_input.get("clean_stat_neighbors", backend_api_extended_manhattan.DEFAULT_CLEAN_STAT_NEIGHBORS))
     clean_stat_std = float(job_input.get("clean_stat_std", backend_api_extended_manhattan.DEFAULT_CLEAN_STAT_STD))
+    remove_objects = bool(job_input.get("remove_objects", True))
+    removal_prompts = job_input.get("removal_prompts")
 
     # Generate job IDs and paths
     job_id = str(uuid.uuid4())[:8]
@@ -68,6 +68,15 @@ def handler(job):
         image_paths = backend_api_extended_manhattan.download_and_extract_zip(zip_url, job_dir, img_dir)
         if not image_paths:
             return {"status": "error", "error": "No valid images found in the zip file"}
+
+        object_removal_info = {"enabled": False}
+        if remove_objects:
+            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
+            image_paths, object_removal_info = clean_room_images(
+                image_paths=image_paths,
+                output_dir=cleaned_img_dir,
+                prompts=removal_prompts,
+            )
 
         # Run the backend inference and R2 upload pipeline
         meta = backend_api_extended_manhattan.run_inference_pipeline(
@@ -84,7 +93,8 @@ def handler(job):
             job_id=job_id,
             job_dir=job_dir,
             img_dir=img_dir,
-            out_dir=out_dir
+            out_dir=out_dir,
+            object_removal_info=object_removal_info,
         )
 
         presigned_url = meta["clean_ply"]["presigned_url"]
@@ -100,7 +110,8 @@ def handler(job):
             },
             "room_metrics": meta.get("room_metrics"),
             "floorplan_files": meta.get("floorplan_files", {}),
-            "alignment": meta.get("alignment")
+            "alignment": meta.get("alignment"),
+            "object_removal": object_removal_info,
         }
 
     except Exception as e:

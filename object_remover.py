@@ -1,53 +1,115 @@
 import os
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
 import torch
 from PIL import Image
 
+# ADE20K semantic class IDs to KEEP (structural shell + doors only)
+# 0: wall, 3: floor, 5: ceiling, 14: door
+ADE20K_KEEP_CLASS_IDS: Set[int] = {0, 3, 5, 14}
+
+# Extra open-vocab prompts for wall-mounted items or reflective surfaces
+# that semantic segmentation might partially miss or classify as wall.
 DEFAULT_REMOVAL_PROMPTS: List[str] = [
     "person",
     "cabinet",
     "wardrobe",
-    "cupboard",
-    "shelf",
+    "refrigerator",
+    "bed",
+    "sofa",
+    "table",
+    "chair",
     "mirror",
     "glass",
-    "picture",
-    "painting",
-    "poster",
-    "wall clock",
     "air conditioner",
     "television",
+    "picture",
+    "painting",
+    "wall clock",
     "curtain",
-    "chair",
-    "table",
-    "sofa",
-    "bed",
-    "desk",
+    "shelf",
+    "ceiling light",
     "lamp",
-    "refrigerator",
 ]
 
-GROUNDING_MODEL_ID = os.getenv("GROUNDING_DINO_MODEL", "IDEA-Research/grounding-dino-tiny")
+SEGFORMER_MODEL_ID = os.getenv(
+    "SEGFORMER_MODEL",
+    "nvidia/segformer-b2-finetuned-ade-512-512",
+)
+GROUNDING_MODEL_ID = os.getenv(
+    "GROUNDING_DINO_MODEL",
+    "IDEA-Research/grounding-dino-tiny",
+)
 SAM_MODEL_ID = os.getenv("SAM_MODEL", "facebook/sam-vit-base")
+
+
+def reduce_glare_and_normalize(image_bgr: np.ndarray) -> np.ndarray:
+    """
+    Suppresses harsh ceiling-light glare / blown-out highlights and normalizes
+    local exposure using LAB CLAHE + soft highlight roll-off so VGGT receives
+    clean, evenly-lit wall & door textures.
+    """
+    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+
+    # 1. Detect extreme blown-out glare hotspots (very high L + near-zero chroma)
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1]
+    glare_mask = ((l_chan >= 242) & (sat <= 25)).astype(np.uint8) * 255
+    if np.any(glare_mask):
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        glare_mask = cv2.dilate(glare_mask, kernel, iterations=1)
+        # Gently tone down glare cores by blending with an inpainted version
+        glare_repaired = cv2.inpaint(
+            image_bgr, glare_mask, inpaintRadius=7, flags=cv2.INPAINT_TELEA
+        )
+        alpha = (glare_mask.astype(np.float32) / 255.0)[..., None] * 0.65
+        image_bgr = np.clip(
+            image_bgr.astype(np.float32) * (1.0 - alpha)
+            + glare_repaired.astype(np.float32) * alpha,
+            0,
+            255,
+        ).astype(np.uint8)
+        lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+
+    # 2. Soft highlight compression for bright areas (L > 210)
+    l_float = l_chan.astype(np.float32)
+    bright_mask = l_float > 210.0
+    if np.any(bright_mask):
+        l_float[bright_mask] = 210.0 + (l_float[bright_mask] - 210.0) * 0.45
+
+    # 3. Mild CLAHE on L channel to recover wall detail in shadows without over-amplifying noise
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    l_clahe = clahe.apply(np.clip(l_float, 0, 255).astype(np.uint8))
+    l_blended = cv2.addWeighted(
+        np.clip(l_float, 0, 255).astype(np.uint8), 0.45, l_clahe, 0.55, 0
+    )
+
+    merged = cv2.merge([l_blended, a_chan, b_chan])
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
 
 class RoomObjectRemover:
     """
-    Detects and removes indoor clutter (people, cabinets, mirrors, glass,
-    wall-mounted items, AC units, furniture) from room photos before 3D reconstruction.
+    Removes all non-structural objects (furniture, cabinets, beds, fridges,
+    appliances, mirrors, people, wall clutter) while keeping ONLY walls, floor,
+    ceiling, and doors, and normalizes ceiling-light glare before VGGT.
 
     Pipeline:
-      1. GroundingDINO (open-vocabulary box detection from text prompts)
-      2. SAM (pixel-accurate segmentation mask per detected box)
-      3. LaMa inpainting (reconstructs clean wall/floor surfaces; falls back to OpenCV TELEA)
+      1. Glare suppression & LAB CLAHE exposure normalization
+      2. SegFormer ADE20K pixel-level mask: mask everything NOT in {wall, floor, ceiling, door}
+      3. GroundingDINO + SAM refinement for wall-mounted items (AC, mirror, glass, etc.)
+      4. LaMa inpainting to reconstruct clean walls/floors behind removed objects
     """
 
     def __init__(self, device: Optional[str] = None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._seg_processor = None
+        self._seg_model = None
         self._gd_processor = None
         self._gd_model = None
         self._sam_processor = None
@@ -55,22 +117,39 @@ class RoomObjectRemover:
         self._lama = None
 
     def _load_models(self):
+        from transformers import (
+            AutoImageProcessor,
+            AutoModelForSemanticSegmentation,
+            AutoModelForZeroShotObjectDetection,
+            AutoProcessor,
+            SamModel,
+            SamProcessor,
+        )
+
+        if self._seg_model is None:
+            print(f"[ObjectRemover] Loading {SEGFORMER_MODEL_ID} on {self.device}...")
+            self._seg_processor = AutoImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
+            self._seg_model = AutoModelForSemanticSegmentation.from_pretrained(
+                SEGFORMER_MODEL_ID
+            ).to(self.device)
+            self._seg_model.eval()
+
         if self._gd_model is None or self._sam_model is None:
-            from transformers import (
-                AutoModelForZeroShotObjectDetection,
-                AutoProcessor,
-                SamModel,
-                SamProcessor,
-            )
+            try:
+                print(f"[ObjectRemover] Loading {GROUNDING_MODEL_ID} & {SAM_MODEL_ID}...")
+                self._gd_processor = AutoProcessor.from_pretrained(GROUNDING_MODEL_ID)
+                self._gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                    GROUNDING_MODEL_ID
+                ).to(self.device)
+                self._gd_model.eval()
 
-            print(f"[ObjectRemover] Loading {GROUNDING_MODEL_ID} & {SAM_MODEL_ID} on {self.device}...")
-            self._gd_processor = AutoProcessor.from_pretrained(GROUNDING_MODEL_ID)
-            self._gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(GROUNDING_MODEL_ID).to(self.device)
-            self._gd_model.eval()
-
-            self._sam_processor = SamProcessor.from_pretrained(SAM_MODEL_ID)
-            self._sam_model = SamModel.from_pretrained(SAM_MODEL_ID).to(self.device)
-            self._sam_model.eval()
+                self._sam_processor = SamProcessor.from_pretrained(SAM_MODEL_ID)
+                self._sam_model = SamModel.from_pretrained(SAM_MODEL_ID).to(self.device)
+                self._sam_model.eval()
+            except Exception as e:
+                print(f"[ObjectRemover] GroundingDINO/SAM unavailable ({e}), using SegFormer only.")
+                self._gd_model = False
+                self._sam_model = False
 
         if self._lama is None:
             try:
@@ -82,16 +161,39 @@ class RoomObjectRemover:
                 print(f"[ObjectRemover] SimpleLama unavailable ({e}), using OpenCV inpaint fallback.")
                 self._lama = False
 
-    def _detect_and_mask(
+    def _segformer_non_structure_mask(self, image_pil: Image.Image) -> np.ndarray:
+        inputs = self._seg_processor(images=image_pil, return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            outputs = self._seg_model(**inputs)
+
+        logits = torch.nn.functional.interpolate(
+            outputs.logits,
+            size=image_pil.size[::-1],  # (H, W)
+            mode="bilinear",
+            align_corners=False,
+        )
+        pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
+
+        # Keep ONLY wall (0), floor (3), ceiling (5), door (14). Mask everything else.
+        keep_mask = np.isin(pred_seg, list(ADE20K_KEEP_CLASS_IDS))
+        remove_mask = (~keep_mask).astype(np.uint8) * 255
+        return remove_mask
+
+    def _grounding_sam_mask(
         self,
         image_pil: Image.Image,
         prompts: List[str],
         box_threshold: float,
         text_threshold: float,
-        mask_dilate_px: int,
     ) -> Tuple[np.ndarray, int]:
+        h, w = image_pil.size[1], image_pil.size[0]
+        if not self._gd_model or self._gd_model is False:
+            return np.zeros((h, w), dtype=np.uint8), 0
+
         text_query = ". ".join(p.strip() for p in prompts if p.strip()) + "."
-        inputs = self._gd_processor(images=image_pil, text=text_query, return_tensors="pt").to(self.device)
+        inputs = self._gd_processor(
+            images=image_pil, text=text_query, return_tensors="pt"
+        ).to(self.device)
 
         with torch.no_grad():
             outputs = self._gd_model(**inputs)
@@ -106,7 +208,6 @@ class RoomObjectRemover:
 
         boxes = results.get("boxes")
         if boxes is None or len(boxes) == 0:
-            h, w = image_pil.size[1], image_pil.size[0]
             return np.zeros((h, w), dtype=np.uint8), 0
 
         input_boxes = [boxes.detach().cpu().tolist()]
@@ -125,18 +226,10 @@ class RoomObjectRemover:
             sam_inputs["reshaped_input_sizes"].cpu(),
         )[0]
 
-        combined_mask = np.zeros((image_pil.size[1], image_pil.size[0]), dtype=np.uint8)
+        combined_mask = np.zeros((h, w), dtype=np.uint8)
         for obj_masks in masks:
-            # Take the highest-resolution primary mask (index 0)
             m = obj_masks[0].numpy() > 0.5
             combined_mask[m] = 255
-
-        if mask_dilate_px > 0 and np.any(combined_mask):
-            kernel = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE,
-                (mask_dilate_px * 2 + 1, mask_dilate_px * 2 + 1),
-            )
-            combined_mask = cv2.dilate(combined_mask, kernel, iterations=1)
 
         return combined_mask, int(len(boxes))
 
@@ -144,11 +237,15 @@ class RoomObjectRemover:
         if not np.any(mask_u8):
             return image_pil
 
+        # If > 85% of the image is masked, skip full-frame wipeout to protect VGGT geometry
+        coverage = float(np.mean(mask_u8 > 0))
+        if coverage > 0.85:
+            return image_pil
+
         if self._lama and self._lama is not False:
             mask_pil = Image.fromarray(mask_u8).convert("L")
             return self._lama(image_pil, mask_pil)
 
-        # OpenCV fallback if SimpleLama is not installed
         bgr = cv2.cvtColor(np.array(image_pil), cv2.COLOR_RGB2BGR)
         inpainted = cv2.inpaint(bgr, mask_u8, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
         rgb = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
@@ -161,21 +258,40 @@ class RoomObjectRemover:
         prompts: Optional[List[str]] = None,
         box_threshold: float = 0.28,
         text_threshold: float = 0.25,
-        mask_dilate_px: int = 10,
+        mask_dilate_px: int = 12,
     ) -> dict:
         self._load_models()
         prompt_list = prompts if prompts else DEFAULT_REMOVAL_PROMPTS
 
-        image_pil = Image.open(image_path).convert("RGB")
-        mask_u8, count = self._detect_and_mask(
+        raw_bgr = cv2.imread(image_path)
+        if raw_bgr is None:
+            raise RuntimeError(f"Failed to read image: {image_path}")
+
+        normalized_bgr = reduce_glare_and_normalize(raw_bgr)
+        image_pil = Image.fromarray(cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2RGB))
+
+        seg_mask = self._segformer_non_structure_mask(image_pil)
+        dino_mask, count = self._grounding_sam_mask(
             image_pil=image_pil,
             prompts=prompt_list,
             box_threshold=box_threshold,
             text_threshold=text_threshold,
-            mask_dilate_px=mask_dilate_px,
         )
 
-        cleaned_pil = self._inpaint(image_pil, mask_u8)
+        combined_mask = cv2.bitwise_or(seg_mask, dino_mask)
+
+        # Clean small isolated noise speckles (< 0.05% of frame) and dilate edges
+        if np.any(combined_mask):
+            kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, kernel_open)
+            if mask_dilate_px > 0:
+                kernel_dilate = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (mask_dilate_px * 2 + 1, mask_dilate_px * 2 + 1),
+                )
+                combined_mask = cv2.dilate(combined_mask, kernel_dilate, iterations=1)
+
+        cleaned_pil = self._inpaint(image_pil, combined_mask)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         cleaned_pil.save(output_path, quality=95)
 
@@ -183,6 +299,7 @@ class RoomObjectRemover:
             "source": image_path,
             "output": output_path,
             "removed_count": count,
+            "mask_coverage": round(float(np.mean(combined_mask > 0)), 4),
         }
 
 
@@ -202,10 +319,10 @@ def clean_room_images(
     prompts: Optional[List[str]] = None,
     box_threshold: float = 0.28,
     text_threshold: float = 0.25,
-    mask_dilate_px: int = 10,
+    mask_dilate_px: int = 12,
 ) -> Tuple[List[str], dict]:
     """
-    Runs object removal on all extracted room images and returns:
+    Runs glare suppression + object removal on all extracted room images and returns:
       (cleaned_image_paths, summary_stats)
     """
     os.makedirs(output_dir, exist_ok=True)
