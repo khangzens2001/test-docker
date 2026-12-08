@@ -344,9 +344,17 @@ def clean_room_images(
                 text_threshold=text_threshold,
                 mask_dilate_px=mask_dilate_px,
             )
+            print(
+                f"[ObjectRemover] Cleaned {filename}: "
+                f"mask_coverage={info['mask_coverage']}, dino_boxes={info['removed_count']}",
+                flush=True,
+            )
             cleaned_paths.append(dst_path)
             total_removed += info["removed_count"]
         except Exception as e:
+            import traceback
+            print(f"[ObjectRemover] ERROR on {filename}: {e}", flush=True)
+            traceback.print_exc()
             errors.append(f"{filename}: {e}")
             cleaned_paths.append(src_path)
 
