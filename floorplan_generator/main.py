@@ -10,6 +10,7 @@ from floorplan_generator.core.pointcloud import PointCloudProcessor
 from floorplan_generator.core.geometry import GeometryProcessor
 from floorplan_generator.core.metrics import RoomMetrics
 from floorplan_generator.core.alignment import align_p2d_manhattan
+from floorplan_generator.core.topdown_projection import extract_topdown_floorplan_polygon
 from floorplan_generator.render.floorplan import FloorPlanRenderer, WallElevationsRenderer
 from floorplan_generator.render.debug_topdown import DebugTopDownRenderer
 
@@ -53,6 +54,7 @@ def generate_floorplan_from_ply(
     manual_angle_deg=0.0,
     projection_view="xz_neg_y",
     render_drawings=True,
+    projection_mode="topdown",
 ):
     """Generate technical floor plan files from a PLY point cloud."""
     if not os.path.exists(pointcloud_path):
@@ -73,64 +75,89 @@ def generate_floorplan_from_ply(
         "selected_view": (projection_view or "auto"),
     }
 
-    if no_wall_slice:
-        p2d, height_mm = pc_proc.get_2d_projection()
-        projection_info["mode"] = "full_projection"
+    if projection_mode == "topdown":
+        points_3d = np.asarray(pc_proc.pcd.points)
+        normals_3d = np.asarray(pc_proc.pcd.normals) if pc_proc.pcd.has_normals() else None
+        verts, p2d_raw, topdown_info = extract_topdown_floorplan_polygon(
+            points_3d_m=points_3d,
+            normals_3d=normals_3d,
+        )
+        height_mm = topdown_info["height_mm"]
+        p2d_clean = p2d_raw
+        clean_info = {"topdown": topdown_info}
+        projection_alignment = {
+            "mode": "topdown_dominant_wall",
+            "angle_deg": topdown_info["yaw_alignment_deg"],
+        }
+        projection_info["mode"] = topdown_info["method"]
+        projection_info["projected_points"] = int(topdown_info["wall_points_used"])
+        projection_info["height_mm"] = float(height_mm)
+        GeometryProcessor.last_layout_info = {
+            "shape_model": "TOPDOWN_POLYGON",
+            "source": "topdown_wall_slice_floodfill",
+            "used_flood_fill": topdown_info["used_flood_fill"],
+            "vertices_count": topdown_info["vertices_count"],
+        }
+        raw_lfit_vertices = None
     else:
-        if height_min_percent is not None or height_max_percent is not None:
-            points = np.asarray(pc_proc.pcd.points)
-            floor_z = np.percentile(points[:, 2], HEIGHT_PERCENTILE)
-            z_max = np.max(points[:, 2])
-            detected_height_mm = (z_max - floor_z) * 1000.0
-            height_min = float(0.0 if height_min_percent is None else height_min_percent)
-            height_max = float(100.0 if height_max_percent is None else height_max_percent)
-            height_min = max(0.0, min(100.0, height_min))
-            height_max = max(height_min, min(100.0, height_max))
-            wall_slice_min = detected_height_mm * height_min / 100.0
-            wall_slice_max = detected_height_mm * height_max / 100.0
-            projection_info.update({
-                "height_min_percent": height_min,
-                "height_max_percent": height_max,
-                "wall_slice_min_mm": float(wall_slice_min),
-                "wall_slice_max_mm": float(wall_slice_max),
-            })
-        p2d, height_mm = pc_proc.get_wall_slice_projection(wall_slice_min, wall_slice_max)
-        projection_info["mode"] = "height_slice"
-    projection_info["projected_points"] = int(len(p2d))
-    projection_info["height_mm"] = float(height_mm)
-    if pc_proc.alignment_info.get("axis_mapping"):
-        projection_info["axis_mapping"] = pc_proc.alignment_info.get("axis_mapping")
-    if pc_proc.alignment_info.get("height_axis_source"):
-        projection_info["height_axis_source"] = pc_proc.alignment_info.get("height_axis_source")
+        if no_wall_slice:
+            p2d, height_mm = pc_proc.get_2d_projection()
+            projection_info["mode"] = "full_projection"
+        else:
+            if height_min_percent is not None or height_max_percent is not None:
+                points = np.asarray(pc_proc.pcd.points)
+                floor_z = np.percentile(points[:, 2], HEIGHT_PERCENTILE)
+                z_max = np.max(points[:, 2])
+                detected_height_mm = (z_max - floor_z) * 1000.0
+                height_min = float(0.0 if height_min_percent is None else height_min_percent)
+                height_max = float(100.0 if height_max_percent is None else height_max_percent)
+                height_min = max(0.0, min(100.0, height_min))
+                height_max = max(height_min, min(100.0, height_max))
+                wall_slice_min = detected_height_mm * height_min / 100.0
+                wall_slice_max = detected_height_mm * height_max / 100.0
+                projection_info.update({
+                    "height_min_percent": height_min,
+                    "height_max_percent": height_max,
+                    "wall_slice_min_mm": float(wall_slice_min),
+                    "wall_slice_max_mm": float(wall_slice_max),
+                })
+            p2d, height_mm = pc_proc.get_wall_slice_projection(wall_slice_min, wall_slice_max)
+            projection_info["mode"] = "height_slice"
+        projection_info["projected_points"] = int(len(p2d))
+        projection_info["height_mm"] = float(height_mm)
+        if pc_proc.alignment_info.get("axis_mapping"):
+            projection_info["axis_mapping"] = pc_proc.alignment_info.get("axis_mapping")
+        if pc_proc.alignment_info.get("height_axis_source"):
+            projection_info["height_axis_source"] = pc_proc.alignment_info.get("height_axis_source")
 
-    p2d, projection_alignment = align_p2d_manhattan(
-        p2d,
-        mode=alignment_mode,
-        manual_angle_deg=manual_angle_deg,
-    )
-
-    p2d_raw = p2d.copy()
-    use_raw_lfit = os.getenv("PLY_LAYOUT_MODEL", "lfit").lower() in {"lfit", "auto"}
-    raw_lfit_vertices, raw_lfit_info = (None, {"selected": False, "reason": "disabled"})
-    if use_raw_lfit:
-        raw_lfit_vertices, raw_lfit_info = GeometryProcessor.fit_missing_corner_l_shape_from_points(
-            p2d_raw,
-            source="raw_projection",
+        p2d, projection_alignment = align_p2d_manhattan(
+            p2d,
+            mode=alignment_mode,
+            manual_angle_deg=manual_angle_deg,
         )
 
-    p2d_clean, clean_info = GeometryProcessor.clean_projection(p2d)
-    clean_info["raw_lfit"] = raw_lfit_info
-    if raw_lfit_vertices is not None:
-        verts = raw_lfit_vertices
-        GeometryProcessor.last_layout_info = raw_lfit_info
-        print(
-            "       -> L-shape selected from raw projection "
-            f"(corner={raw_lfit_info.get('corner')}, "
-            f"notch={raw_lfit_info.get('notch_ratio', 0.0):.3f}, "
-            f"edge_support={raw_lfit_info.get('edge_support', 0.0):.3f})."
-        )
-    else:
-        verts = GeometryProcessor.extract_polygon(p2d_clean, clean=False)
+        p2d_raw = p2d.copy()
+        use_raw_lfit = os.getenv("PLY_LAYOUT_MODEL", "lfit").lower() in {"lfit", "auto"}
+        raw_lfit_vertices, raw_lfit_info = (None, {"selected": False, "reason": "disabled"})
+        if use_raw_lfit:
+            raw_lfit_vertices, raw_lfit_info = GeometryProcessor.fit_missing_corner_l_shape_from_points(
+                p2d_raw,
+                source="raw_projection",
+            )
+
+        p2d_clean, clean_info = GeometryProcessor.clean_projection(p2d)
+        clean_info["raw_lfit"] = raw_lfit_info
+        if raw_lfit_vertices is not None:
+            verts = raw_lfit_vertices
+            GeometryProcessor.last_layout_info = raw_lfit_info
+            print(
+                "       -> L-shape selected from raw projection "
+                f"(corner={raw_lfit_info.get('corner')}, "
+                f"notch={raw_lfit_info.get('notch_ratio', 0.0):.3f}, "
+                f"edge_support={raw_lfit_info.get('edge_support', 0.0):.3f})."
+            )
+        else:
+            verts = GeometryProcessor.extract_polygon(p2d_clean, clean=False)
     metrics = RoomMetrics(verts, height_mm)
 
     metrics_path = os.path.join(output_dir, "metrics.json")

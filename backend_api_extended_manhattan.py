@@ -559,10 +559,11 @@ def run_inference_pipeline(
             output_dir=clean_dir,
             project_name=safe_object_part(batch_id),
             sheet_size="A3",
-            no_wall_slice=True,
+            no_wall_slice=False,
             projection_view="xy_pos_z",
             alignment_mode="off",
             render_drawings=False,
+            projection_mode="topdown",
         )
         room_metrics = fp_result.get("metrics")
         fp_files = fp_result.get("files", {})
