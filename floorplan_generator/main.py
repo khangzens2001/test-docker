@@ -52,6 +52,7 @@ def generate_floorplan_from_ply(
     alignment_mode="off",
     manual_angle_deg=0.0,
     projection_view="xz_neg_y",
+    render_drawings=True,
 ):
     """Generate technical floor plan files from a PLY point cloud."""
     if not os.path.exists(pointcloud_path):
@@ -132,50 +133,64 @@ def generate_floorplan_from_ply(
         verts = GeometryProcessor.extract_polygon(p2d_clean, clean=False)
     metrics = RoomMetrics(verts, height_mm)
 
-    pdf_path = os.path.join(output_dir, f"{base_name}_FloorPlan.pdf")
-    png_path = os.path.join(output_dir, f"{base_name}_FloorPlan.png")
-    wall_path = os.path.join(output_dir, f"{base_name}_Walls.png")
-    debug_path = os.path.join(output_dir, f"{base_name}_DebugTopDown.png")
-    debug_raw_path = os.path.join(output_dir, f"{base_name}_DebugTopDown_raw.png")
-    debug_clean_path = os.path.join(output_dir, f"{base_name}_DebugTopDown_cleaned.png")
     metrics_path = os.path.join(output_dir, "metrics.json")
-    debug_projection_path = os.path.join(output_dir, "debug_projection_clean.npz")
-    debug_projection_raw_path = os.path.join(output_dir, "debug_projection_raw.npz")
+    files_out = {"metrics_json": metrics_path}
 
-    fp_renderer = FloorPlanRenderer(metrics, project_name)
-    fp_renderer.render(sheet_size, pdf_path)
-    fp_renderer.render(sheet_size, png_path)
+    if render_drawings:
+        pdf_path = os.path.join(output_dir, f"{base_name}_FloorPlan.pdf")
+        png_path = os.path.join(output_dir, f"{base_name}_FloorPlan.png")
+        wall_path = os.path.join(output_dir, f"{base_name}_Walls.png")
+        debug_path = os.path.join(output_dir, f"{base_name}_DebugTopDown.png")
+        debug_raw_path = os.path.join(output_dir, f"{base_name}_DebugTopDown_raw.png")
+        debug_clean_path = os.path.join(output_dir, f"{base_name}_DebugTopDown_cleaned.png")
+        debug_projection_path = os.path.join(output_dir, "debug_projection_clean.npz")
+        debug_projection_raw_path = os.path.join(output_dir, "debug_projection_raw.npz")
 
-    we_renderer = WallElevationsRenderer(metrics, project_name)
-    we_renderer.render(wall_path)
+        fp_renderer = FloorPlanRenderer(metrics, project_name)
+        fp_renderer.render(sheet_size, pdf_path)
+        fp_renderer.render(sheet_size, png_path)
 
-    DebugTopDownRenderer(
-        p2d=p2d_raw,
-        vertices_mm=[],
-        grid_resolution_mm=debug_grid_resolution_mm,
-        occupancy_threshold=debug_occupancy_threshold,
-        image_max_size=debug_image_max_size,
-    ).render(debug_raw_path)
+        we_renderer = WallElevationsRenderer(metrics, project_name)
+        we_renderer.render(wall_path)
 
-    DebugTopDownRenderer(
-        p2d=p2d_clean,
-        vertices_mm=[],
-        grid_resolution_mm=debug_grid_resolution_mm,
-        occupancy_threshold=debug_occupancy_threshold,
-        image_max_size=debug_image_max_size,
-    ).render(debug_clean_path)
+        DebugTopDownRenderer(
+            p2d=p2d_raw,
+            vertices_mm=[],
+            grid_resolution_mm=debug_grid_resolution_mm,
+            occupancy_threshold=debug_occupancy_threshold,
+            image_max_size=debug_image_max_size,
+        ).render(debug_raw_path)
 
-    layout_debug_points = p2d_raw if raw_lfit_vertices is not None else p2d_clean
-    debug_renderer = DebugTopDownRenderer(
-        p2d=layout_debug_points,
-        vertices_mm=verts,
-        grid_resolution_mm=debug_grid_resolution_mm,
-        occupancy_threshold=debug_occupancy_threshold,
-        image_max_size=debug_image_max_size,
-    )
-    debug_renderer.render(debug_path)
-    np.savez_compressed(debug_projection_raw_path, p2d_raw=p2d_raw)
-    np.savez_compressed(debug_projection_path, p2d_clean=p2d_clean)
+        DebugTopDownRenderer(
+            p2d=p2d_clean,
+            vertices_mm=[],
+            grid_resolution_mm=debug_grid_resolution_mm,
+            occupancy_threshold=debug_occupancy_threshold,
+            image_max_size=debug_image_max_size,
+        ).render(debug_clean_path)
+
+        layout_debug_points = p2d_raw if raw_lfit_vertices is not None else p2d_clean
+        debug_renderer = DebugTopDownRenderer(
+            p2d=layout_debug_points,
+            vertices_mm=verts,
+            grid_resolution_mm=debug_grid_resolution_mm,
+            occupancy_threshold=debug_occupancy_threshold,
+            image_max_size=debug_image_max_size,
+        )
+        debug_renderer.render(debug_path)
+        np.savez_compressed(debug_projection_raw_path, p2d_raw=p2d_raw)
+        np.savez_compressed(debug_projection_path, p2d_clean=p2d_clean)
+
+        files_out.update({
+            "floorplan_pdf": pdf_path,
+            "floorplan_png": png_path,
+            "wall_elevation_png": wall_path,
+            "debug_topdown_png": debug_path,
+            "debug_topdown_raw_png": debug_raw_path,
+            "debug_topdown_cleaned_png": debug_clean_path,
+            "debug_projection_raw_npz": debug_projection_raw_path,
+            "debug_projection_npz": debug_projection_path,
+        })
 
     metrics_data = _metrics_to_dict(metrics)
     metrics_data["project_name"] = project_name
@@ -191,17 +206,7 @@ def generate_floorplan_from_ply(
         "status": "completed",
         "pointcloud_path": pointcloud_path,
         "output_dir": output_dir,
-        "files": {
-            "floorplan_pdf": pdf_path,
-            "floorplan_png": png_path,
-            "wall_elevation_png": wall_path,
-            "debug_topdown_png": debug_path,
-            "debug_topdown_raw_png": debug_raw_path,
-            "debug_topdown_cleaned_png": debug_clean_path,
-            "debug_projection_raw_npz": debug_projection_raw_path,
-            "debug_projection_npz": debug_projection_path,
-            "metrics_json": metrics_path,
-        },
+        "files": files_out,
         "metrics": metrics_data,
     }
 

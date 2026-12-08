@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from vggt.models.vggt import VGGT
 from vggt.utils.load_fn import load_and_preprocess_images
+from object_remover import clean_room_images
 
 
 APP_NAME = "VGGT Room3D Extended Backend"
@@ -496,7 +497,8 @@ def run_inference_pipeline(
     job_id: str,
     job_dir: str,
     img_dir: str,
-    out_dir: str
+    out_dir: str,
+    object_removal_info: Optional[dict] = None,
 ) -> dict:
     image_paths = sorted(image_paths)
     if max_images is not None and max_images > 0:
@@ -550,27 +552,12 @@ def run_inference_pipeline(
             no_wall_slice=True,
             projection_view="xy_pos_z",
             alignment_mode="off",
+            render_drawings=False,
         )
         room_metrics = fp_result.get("metrics")
         fp_files = fp_result.get("files", {})
 
-        # Upload 2D outputs to R2 alongside 3D PLY if files exist
-        if fp_files.get("floorplan_png") and os.path.exists(fp_files["floorplan_png"]):
-            floorplan_files["floorplan_png"] = upload_to_r2(
-                fp_files["floorplan_png"], f"ply_clean/{object_prefix}/floorplan.png"
-            )
-        if fp_files.get("floorplan_pdf") and os.path.exists(fp_files["floorplan_pdf"]):
-            floorplan_files["floorplan_pdf"] = upload_to_r2(
-                fp_files["floorplan_pdf"], f"ply_clean/{object_prefix}/floorplan.pdf"
-            )
-        if fp_files.get("wall_elevation_png") and os.path.exists(fp_files["wall_elevation_png"]):
-            floorplan_files["wall_elevation_png"] = upload_to_r2(
-                fp_files["wall_elevation_png"], f"ply_clean/{object_prefix}/walls.png"
-            )
-        if fp_files.get("debug_topdown_png") and os.path.exists(fp_files["debug_topdown_png"]):
-            floorplan_files["debug_topdown_png"] = upload_to_r2(
-                fp_files["debug_topdown_png"], f"ply_clean/{object_prefix}/debug_topdown.png"
-            )
+        # Upload metrics.json only (drawings are rendered client-side in the app)
         if fp_files.get("metrics_json") and os.path.exists(fp_files["metrics_json"]):
             floorplan_files["metrics_json"] = upload_to_r2(
                 fp_files["metrics_json"], f"ply_clean/{object_prefix}/metrics.json"
@@ -585,6 +572,7 @@ def run_inference_pipeline(
         "batch_id": batch_id,
         "room_metrics": room_metrics,
         "floorplan_files": floorplan_files,
+        "object_removal": object_removal_info or {"enabled": False},
         "num_images": len(image_paths),
         "image_names": image_names,
         "device": device,
@@ -689,6 +677,42 @@ async def predict_project_batch(
         return JSONResponse(status_code=500, content={"status": "error", "job_id": job_id, "error": str(e), "download_url": f"/download/{job_id}"})
 
 
+class PresignZipRequest(BaseModel):
+    batch_id: str = "mobile_scan"
+    file_name: str = "scan.zip"
+    expires_in: int = 3600
+
+
+@app.post("/r2/presign-zip-upload")
+async def presign_zip_upload(req: PresignZipRequest):
+    client = get_r2_client()
+    safe_batch = safe_object_part(req.batch_id)
+    key = f"scans_mobile/{safe_batch}/{uuid.uuid4().hex[:12]}.zip"
+    expires = max(300, min(int(req.expires_in), 86400))
+    upload_url = client.generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": R2_BUCKET,
+            "Key": key,
+            "ContentType": "application/zip",
+        },
+        ExpiresIn=expires,
+    )
+    zip_url = client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": R2_BUCKET, "Key": key},
+        ExpiresIn=max(expires, R2_PRESIGN_EXPIRES),
+    )
+    return {
+        "status": "success",
+        "bucket": R2_BUCKET,
+        "key": key,
+        "upload_url": upload_url,
+        "zip_url": zip_url,
+        "expires_in": expires,
+    }
+
+
 class ZipUrlRequest(BaseModel):
     zip_url: str
     batch_id: str = "batch"
@@ -700,6 +724,8 @@ class ZipUrlRequest(BaseModel):
     clean_voxel: float = DEFAULT_CLEAN_VOXEL
     clean_stat_neighbors: int = DEFAULT_CLEAN_STAT_NEIGHBORS
     clean_stat_std: float = DEFAULT_CLEAN_STAT_STD
+    remove_objects: bool = True
+    removal_prompts: Optional[List[str]] = None
 
 
 @app.post("/predict_zip_url")
@@ -716,6 +742,15 @@ async def predict_zip_url(req: ZipUrlRequest):
         if not image_paths:
             return JSONResponse(status_code=400, content={"status": "error", "error": "No valid images found in the zip file"})
 
+        object_removal_info = {"enabled": False}
+        if req.remove_objects:
+            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
+            image_paths, object_removal_info = clean_room_images(
+                image_paths=image_paths,
+                output_dir=cleaned_img_dir,
+                prompts=req.removal_prompts,
+            )
+
         meta = run_inference_pipeline(
             image_paths=image_paths,
             batch_id=req.batch_id,
@@ -730,7 +765,8 @@ async def predict_zip_url(req: ZipUrlRequest):
             job_id=job_id,
             job_dir=job_dir,
             img_dir=img_dir,
-            out_dir=out_dir
+            out_dir=out_dir,
+            object_removal_info=object_removal_info,
         )
         return meta
     except Exception as e:
@@ -755,6 +791,7 @@ async def predict_zip_url_form(
     clean_voxel: float = Form(DEFAULT_CLEAN_VOXEL),
     clean_stat_neighbors: int = Form(DEFAULT_CLEAN_STAT_NEIGHBORS),
     clean_stat_std: float = Form(DEFAULT_CLEAN_STAT_STD),
+    remove_objects: bool = Form(True),
 ):
     job_id = str(uuid.uuid4())[:8]
     job_dir = os.path.join(BASE_DIR, job_id)
@@ -768,6 +805,14 @@ async def predict_zip_url_form(
         image_paths = download_and_extract_zip(zip_url, job_dir, img_dir)
         if not image_paths:
             return JSONResponse(status_code=400, content={"status": "error", "error": "No valid images found in the zip file"})
+
+        object_removal_info = {"enabled": False}
+        if remove_objects:
+            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
+            image_paths, object_removal_info = clean_room_images(
+                image_paths=image_paths,
+                output_dir=cleaned_img_dir,
+            )
 
         meta = run_inference_pipeline(
             image_paths=image_paths,
@@ -783,7 +828,8 @@ async def predict_zip_url_form(
             job_id=job_id,
             job_dir=job_dir,
             img_dir=img_dir,
-            out_dir=out_dir
+            out_dir=out_dir,
+            object_removal_info=object_removal_info,
         )
         return meta
     except Exception as e:

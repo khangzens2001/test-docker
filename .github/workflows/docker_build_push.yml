@@ -4,8 +4,10 @@ on:
   push:
     branches:
       - main
+      - V1.1
     tags:
       - 'v*'
+      - 'V*'
   workflow_dispatch: # Allows you to manually trigger the build from the GitHub UI
 
 jobs:
