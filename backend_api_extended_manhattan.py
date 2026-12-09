@@ -211,6 +211,7 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
     room_center = sample.mean(axis=0)
     diagonal = float(np.linalg.norm(np.ptp(sample, axis=0)))
     threshold = max(diagonal * 0.008, 0.012)
+    min_candidates = min(1000, max(40, int(len(sample) * 0.04)))
     best = None
 
     # VGGT uses OpenCV camera coordinates where +Y points DOWN (floor) and -Y
@@ -223,7 +224,7 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
             low = np.percentile(values, p_low)
             high = np.percentile(values, p_high)
             candidates = sample[(values >= low) & (values <= high)]
-            if len(candidates) < 1000:
+            if len(candidates) < min_candidates:
                 continue
 
             best_plane = None
@@ -262,7 +263,8 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
                 best = item
 
     if best is None:
-        raise RuntimeError("Could not detect a floor-like plane for Manhattan alignment")
+        # Fallback to canonical OpenCV Y-down -> Z-up orientation instead of failing the job
+        return 1, np.array([0.0, -1.0, 0.0]), 0, len(sample), 0.0, threshold
 
     _, up_axis, normal, inliers, candidates, angle, threshold = best
     return up_axis, normal, inliers, candidates, angle, threshold
