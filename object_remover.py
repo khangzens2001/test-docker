@@ -1,16 +1,20 @@
 import gc
 import os
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
 import torch
 from PIL import Image
 
-# ADE20K semantic class IDs to REMOVE (furniture, appliances, clutter, people, decor)
-# Preserves architectural structure (walls, floor, ceiling, doors, windows, columns, corners)
-# so VGGT retains sharp multi-view anchor features.
+# ADE20K classes that must NEVER be masked or overwritten (doors & windows)
+ADE20K_PROTECT_CLASS_IDS: Set[int] = {
+    8,    # windowpane
+    14,   # door
+}
+
+# ADE20K semantic class IDs to REMOVE (furniture, appliances, clutter, people)
 ADE20K_REMOVE_CLASS_IDS: Set[int] = {
     7,    # bed
     10,   # cabinet
@@ -43,6 +47,7 @@ ADE20K_REMOVE_CLASS_IDS: Set[int] = {
     75,   # swivel chair
     82,   # light / chandelier
     89,   # television
+    92,   # apparel / clothes
     97,   # ottoman
     99,   # bottle
     100,  # poster
@@ -56,19 +61,17 @@ ADE20K_REMOVE_CLASS_IDS: Set[int] = {
     134,  # sconce
     135,  # vase
     143,  # clock
-    144,  # microwave/appliance
-    148,  # glass / tableware
+    144,  # appliance
 }
 
-# Complementary open-vocab prompts for wall-mounted items not in ADE20K (e.g. AC unit)
+# Complementary open-vocab prompts (excluding "glass"/"mirror" so glass doors aren't hit)
 DEFAULT_REMOVAL_PROMPTS: List[str] = [
     "air conditioner",
-    "mirror",
-    "wall clock",
-    "television",
-    "cabinet",
     "wardrobe",
+    "cabinet",
     "refrigerator",
+    "bed",
+    "sofa",
 ]
 
 SEGFORMER_MODEL_ID = os.getenv(
@@ -86,32 +89,29 @@ SD_INPAINT_MODEL_ID = os.getenv(
 )
 
 INPAINT_PROMPT = (
-    "empty clean room interior, plain smooth painted wall, clean flat floor, "
-    "sharp wall and floor corner, realistic architectural photography, no furniture"
+    "empty unfurnished room interior, clean bare painted wall, clean flat bare floor, "
+    "sharp wall and floor intersection, realistic architectural photo, no furniture"
 )
 INPAINT_NEGATIVE_PROMPT = (
     "furniture, bed, cabinet, wardrobe, table, chair, sofa, refrigerator, "
-    "television, mirror, curtain, person, clutter, blurry, smudge, artifacts, text"
+    "television, mirror, curtain, person, clutter, blurry, smudge, patch, artifacts"
 )
 
 
 def reduce_glare_and_normalize(image_bgr: np.ndarray) -> np.ndarray:
     """
     Suppresses harsh ceiling-light glare / blown-out highlights and normalizes
-    local exposure using LAB CLAHE + soft highlight roll-off so VGGT receives
-    clean, evenly-lit wall & door textures.
+    local exposure using LAB CLAHE + soft highlight roll-off.
     """
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
 
-    # 1. Detect extreme blown-out glare hotspots (very high L + near-zero chroma)
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     sat = hsv[:, :, 1]
     glare_mask = ((l_chan >= 242) & (sat <= 25)).astype(np.uint8) * 255
     if np.any(glare_mask):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         glare_mask = cv2.dilate(glare_mask, kernel, iterations=1)
-        # Gently tone down glare cores by blending with an inpainted version
         glare_repaired = cv2.inpaint(
             image_bgr, glare_mask, inpaintRadius=7, flags=cv2.INPAINT_TELEA
         )
@@ -125,13 +125,11 @@ def reduce_glare_and_normalize(image_bgr: np.ndarray) -> np.ndarray:
         lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
         l_chan, a_chan, b_chan = cv2.split(lab)
 
-    # 2. Soft highlight compression for bright areas (L > 210)
     l_float = l_chan.astype(np.float32)
     bright_mask = l_float > 210.0
     if np.any(bright_mask):
         l_float[bright_mask] = 210.0 + (l_float[bright_mask] - 210.0) * 0.45
 
-    # 3. Mild CLAHE on L channel to recover wall detail in shadows without over-amplifying noise
     clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
     l_clahe = clahe.apply(np.clip(l_float, 0, 255).astype(np.uint8))
     l_blended = cv2.addWeighted(
@@ -142,17 +140,42 @@ def reduce_glare_and_normalize(image_bgr: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
 
+def _refine_solid_mask(mask_u8: np.ndarray, dilate_px: int) -> np.ndarray:
+    """
+    Cleans tiny noise specks, closes gaps, fills interior holes, and dilates
+    so the inpainter only sees clean wall/floor pixels at the mask boundary.
+    """
+    if not np.any(mask_u8):
+        return mask_u8
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    cleaned = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, k_open)
+
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
+
+    # Fill any interior holes inside detected furniture silhouettes
+    contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(cleaned)
+    min_area = max(100, int(cleaned.shape[0] * cleaned.shape[1] * 0.001))
+    for cnt in contours:
+        if cv2.contourArea(cnt) >= min_area:
+            cv2.drawContours(filled, [cnt], -1, 255, thickness=cv2.FILLED)
+
+    if dilate_px > 0 and np.any(filled):
+        k_dilate = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1)
+        )
+        filled = cv2.dilate(filled, k_dilate, iterations=1)
+
+    return filled
+
+
 class RoomObjectRemover:
     """
-    Removes all non-structural objects (furniture, cabinets, beds, fridges,
-    appliances, mirrors, people, wall clutter) while keeping ONLY walls, floor,
-    ceiling, and doors, and normalizes ceiling-light glare before VGGT.
-
-    Pipeline:
-      1. Glare suppression & LAB CLAHE exposure normalization
-      2. SegFormer ADE20K pixel-level mask: mask everything NOT in {wall, floor, ceiling, door}
-      3. GroundingDINO + SAM refinement for wall-mounted items (AC, mirror, glass, etc.)
-      4. LaMa inpainting to reconstruct clean walls/floors behind removed objects
+    Two-phase VRAM-safe pipeline:
+      Phase 1: Glare normalization + SegFormer + GroundingDINO/SAM -> solid masks (then unload)
+      Phase 2: Stable Diffusion 2 Inpainting -> reconstruct empty wall/floor (then unload)
     """
 
     def __init__(self, device: Optional[str] = None):
@@ -165,8 +188,10 @@ class RoomObjectRemover:
         self._sam_model = None
         self._sd_pipe = None
         self._lama = None
+        self.inpainter_used = "none"
+        self.inpainter_error: Optional[str] = None
 
-    def _load_models(self):
+    def _load_segmentation_models(self):
         from transformers import (
             AutoImageProcessor,
             AutoModelForSemanticSegmentation,
@@ -177,7 +202,7 @@ class RoomObjectRemover:
         )
 
         if self._seg_model is None:
-            print(f"[ObjectRemover] Loading {SEGFORMER_MODEL_ID} on {self.device}...")
+            print(f"[ObjectRemover] Loading {SEGFORMER_MODEL_ID} on {self.device}...", flush=True)
             self._seg_processor = AutoImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
             self._seg_model = AutoModelForSemanticSegmentation.from_pretrained(
                 SEGFORMER_MODEL_ID
@@ -186,7 +211,7 @@ class RoomObjectRemover:
 
         if self._gd_model is None or self._sam_model is None:
             try:
-                print(f"[ObjectRemover] Loading {GROUNDING_MODEL_ID} & {SAM_MODEL_ID}...")
+                print(f"[ObjectRemover] Loading {GROUNDING_MODEL_ID} & {SAM_MODEL_ID}...", flush=True)
                 self._gd_processor = AutoProcessor.from_pretrained(GROUNDING_MODEL_ID)
                 self._gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(
                     GROUNDING_MODEL_ID
@@ -197,15 +222,27 @@ class RoomObjectRemover:
                 self._sam_model = SamModel.from_pretrained(SAM_MODEL_ID).to(self.device)
                 self._sam_model.eval()
             except Exception as e:
-                print(f"[ObjectRemover] GroundingDINO/SAM unavailable ({e}), using SegFormer only.")
+                print(f"[ObjectRemover] GroundingDINO/SAM unavailable ({e}), using SegFormer only.", flush=True)
                 self._gd_model = False
                 self._sam_model = False
 
+    def _unload_segmentation_models(self):
+        self._seg_processor = None
+        self._seg_model = None
+        self._gd_processor = None
+        self._gd_model = None
+        self._sam_processor = None
+        self._sam_model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _load_inpainter(self):
         if self._sd_pipe is None:
             try:
                 from diffusers import DPMSolverMultistepScheduler, StableDiffusionInpaintPipeline
 
-                print(f"[ObjectRemover] Loading {SD_INPAINT_MODEL_ID} on {self.device}...")
+                print(f"[ObjectRemover] Loading {SD_INPAINT_MODEL_ID} on {self.device}...", flush=True)
                 sd_dtype = torch.float16 if self.device == "cuda" else torch.float32
                 pipe = StableDiffusionInpaintPipeline.from_pretrained(
                     SD_INPAINT_MODEL_ID,
@@ -217,8 +254,10 @@ class RoomObjectRemover:
                 pipe = pipe.to(self.device)
                 pipe.enable_attention_slicing()
                 self._sd_pipe = pipe
-                print("[ObjectRemover] Stable Diffusion Inpainting loaded.", flush=True)
+                self.inpainter_used = "sd2_inpaint"
+                print("[ObjectRemover] Stable Diffusion 2 Inpainting loaded.", flush=True)
             except Exception as e:
+                self.inpainter_error = str(e)
                 print(f"[ObjectRemover] SD Inpainting unavailable ({e}), falling back to LaMa/OpenCV.", flush=True)
                 self._sd_pipe = False
 
@@ -227,42 +266,42 @@ class RoomObjectRemover:
                 from simple_lama_inpainting import SimpleLama
 
                 self._lama = SimpleLama(device=torch.device(self.device))
-                print("[ObjectRemover] SimpleLama fallback loaded.")
+                self.inpainter_used = "lama_fallback"
+                print("[ObjectRemover] SimpleLama fallback loaded.", flush=True)
             except Exception as e:
-                print(f"[ObjectRemover] SimpleLama unavailable ({e}), using OpenCV inpaint fallback.")
+                print(f"[ObjectRemover] SimpleLama unavailable ({e}), using OpenCV inpaint.", flush=True)
                 self._lama = False
+                self.inpainter_used = "opencv_fallback"
 
     def unload_models(self):
         """Releases all object-removal models from GPU/RAM so VGGT has full VRAM."""
-        self._seg_processor = None
-        self._seg_model = None
-        self._gd_processor = None
-        self._gd_model = None
-        self._sam_processor = None
-        self._sam_model = None
+        self._unload_segmentation_models()
         self._sd_pipe = None
         self._lama = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        print("[ObjectRemover] Unloaded models and cleared CUDA cache.", flush=True)
+        print("[ObjectRemover] Unloaded all models and cleared CUDA cache.", flush=True)
 
-    def _segformer_non_structure_mask(self, image_pil: Image.Image) -> np.ndarray:
+    def _segformer_masks(self, image_pil: Image.Image) -> Tuple[np.ndarray, np.ndarray]:
+        """Returns (remove_mask, protect_door_window_mask)."""
         inputs = self._seg_processor(images=image_pil, return_tensors="pt").to(self.device)
         with torch.no_grad():
             outputs = self._seg_model(**inputs)
 
         logits = torch.nn.functional.interpolate(
             outputs.logits,
-            size=image_pil.size[::-1],  # (H, W)
+            size=image_pil.size[::-1],
             mode="bilinear",
             align_corners=False,
         )
         pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
-
-        # Remove ONLY explicit furniture/object classes; preserve walls, floor, ceiling, doors, windows & corners
         remove_mask = np.isin(pred_seg, list(ADE20K_REMOVE_CLASS_IDS)).astype(np.uint8) * 255
-        return remove_mask
+        protect_mask = np.isin(pred_seg, list(ADE20K_PROTECT_CLASS_IDS)).astype(np.uint8) * 255
+        if np.any(protect_mask):
+            k_prot = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+            protect_mask = cv2.dilate(protect_mask, k_prot, iterations=1)
+        return remove_mask, protect_mask
 
     def _grounding_sam_mask(
         self,
@@ -322,14 +361,12 @@ class RoomObjectRemover:
         if not np.any(mask_u8):
             return image_pil
 
-        # If > 85% of the image is masked, skip full-frame wipeout to protect VGGT geometry
         coverage = float(np.mean(mask_u8 > 0))
         if coverage > 0.85:
             return image_pil
 
         if self._sd_pipe and self._sd_pipe is not False:
             orig_w, orig_h = image_pil.size
-            # SD2 Inpainting works cleanly at multiples of 8 (target max side 768)
             scale = min(768.0 / max(orig_w, orig_h), 1.0)
             inf_w = max(256, int(round((orig_w * scale) / 8.0)) * 8)
             inf_h = max(256, int(round((orig_h * scale) / 8.0)) * 8)
@@ -347,13 +384,13 @@ class RoomObjectRemover:
                     mask_image=mask_resized,
                     width=inf_w,
                     height=inf_h,
-                    num_inference_steps=20,
+                    num_inference_steps=24,
                     guidance_scale=7.5,
+                    strength=1.0,
                     generator=generator,
                 ).images[0]
 
             out_full = out_pil.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
-            # Composite ONLY the masked region with soft 5px feathering so unmasked walls stay crisp
             soft_mask = cv2.GaussianBlur(mask_u8, (9, 9), 0).astype(np.float32) / 255.0
             alpha = soft_mask[..., None]
             orig_np = np.array(image_pil, dtype=np.float32)
@@ -370,57 +407,6 @@ class RoomObjectRemover:
         rgb = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
         return Image.fromarray(rgb)
 
-    def process_image(
-        self,
-        image_path: str,
-        output_path: str,
-        prompts: Optional[List[str]] = None,
-        box_threshold: float = 0.32,
-        text_threshold: float = 0.28,
-        mask_dilate_px: int = 12,
-    ) -> dict:
-        self._load_models()
-        prompt_list = prompts if prompts else DEFAULT_REMOVAL_PROMPTS
-
-        raw_bgr = cv2.imread(image_path)
-        if raw_bgr is None:
-            raise RuntimeError(f"Failed to read image: {image_path}")
-
-        normalized_bgr = reduce_glare_and_normalize(raw_bgr)
-        image_pil = Image.fromarray(cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2RGB))
-
-        seg_mask = self._segformer_non_structure_mask(image_pil)
-        dino_mask, count = self._grounding_sam_mask(
-            image_pil=image_pil,
-            prompts=prompt_list,
-            box_threshold=box_threshold,
-            text_threshold=text_threshold,
-        )
-
-        combined_mask = cv2.bitwise_or(seg_mask, dino_mask)
-
-        # Clean small isolated noise speckles (< 0.05% of frame) and dilate edges
-        if np.any(combined_mask):
-            kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, kernel_open)
-            if mask_dilate_px > 0:
-                kernel_dilate = cv2.getStructuringElement(
-                    cv2.MORPH_ELLIPSE,
-                    (mask_dilate_px * 2 + 1, mask_dilate_px * 2 + 1),
-                )
-                combined_mask = cv2.dilate(combined_mask, kernel_dilate, iterations=1)
-
-        cleaned_pil = self._inpaint(image_pil, combined_mask)
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        cleaned_pil.save(output_path, quality=95)
-
-        return {
-            "source": image_path,
-            "output": output_path,
-            "removed_count": count,
-            "mask_coverage": round(float(np.mean(combined_mask > 0)), 4),
-        }
-
 
 _remover_instance: Optional[RoomObjectRemover] = None
 
@@ -436,52 +422,114 @@ def clean_room_images(
     image_paths: List[str],
     output_dir: str,
     prompts: Optional[List[str]] = None,
-    box_threshold: float = 0.32,
-    text_threshold: float = 0.28,
-    mask_dilate_px: int = 12,
+    box_threshold: float = 0.40,
+    text_threshold: float = 0.32,
+    mask_dilate_px: int = 18,
 ) -> Tuple[List[str], dict]:
     """
-    Runs glare suppression + object removal on all extracted room images and returns:
-      (cleaned_image_paths, summary_stats)
+    Two-phase room cleaning:
+      1. Compute solid, hole-filled masks for all images -> unload segmentation models
+      2. Run Stable Diffusion 2 Inpainting on masked images -> unload SD2
     """
     os.makedirs(output_dir, exist_ok=True)
     remover = get_object_remover()
+    prompt_list = prompts if prompts else DEFAULT_REMOVAL_PROMPTS
 
-    cleaned_paths: List[str] = []
+    staged: List[Dict] = []
     total_removed = 0
     errors: List[str] = []
 
     try:
+        # Phase 1: Segmentation & solid mask generation
+        remover._load_segmentation_models()
         for src_path in sorted(image_paths):
             filename = Path(src_path).name
             dst_path = os.path.join(output_dir, filename)
             try:
-                info = remover.process_image(
-                    image_path=src_path,
-                    output_path=dst_path,
-                    prompts=prompts,
+                raw_bgr = cv2.imread(src_path)
+                if raw_bgr is None:
+                    raise RuntimeError(f"Failed to read image: {src_path}")
+
+                norm_bgr = reduce_glare_and_normalize(raw_bgr)
+                image_pil = Image.fromarray(cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2RGB))
+
+                seg_mask, protect_mask = remover._segformer_masks(image_pil)
+                dino_mask, count = remover._grounding_sam_mask(
+                    image_pil=image_pil,
+                    prompts=prompt_list,
                     box_threshold=box_threshold,
                     text_threshold=text_threshold,
-                    mask_dilate_px=mask_dilate_px,
                 )
-                print(
-                    f"[ObjectRemover] Cleaned {filename}: "
-                    f"mask_coverage={info['mask_coverage']}, dino_boxes={info['removed_count']}",
-                    flush=True,
+                combined_mask = _refine_solid_mask(
+                    cv2.bitwise_or(seg_mask, dino_mask),
+                    dilate_px=mask_dilate_px,
                 )
-                cleaned_paths.append(dst_path)
-                total_removed += info["removed_count"]
+                # Strictly protect doors & windows so they are NEVER erased or smudged
+                if np.any(protect_mask):
+                    combined_mask = cv2.bitwise_and(
+                        combined_mask, cv2.bitwise_not(protect_mask)
+                    )
+                staged.append({
+                    "filename": filename,
+                    "src_path": src_path,
+                    "dst_path": dst_path,
+                    "image_pil": image_pil,
+                    "mask_u8": combined_mask,
+                    "dino_count": count,
+                })
+                total_removed += count
             except Exception as e:
                 import traceback
-                print(f"[ObjectRemover] ERROR on {filename}: {e}", flush=True)
+                print(f"[ObjectRemover] Phase-1 ERROR on {filename}: {e}", flush=True)
                 traceback.print_exc()
                 errors.append(f"{filename}: {e}")
-                cleaned_paths.append(src_path)
+                staged.append({
+                    "filename": filename,
+                    "src_path": src_path,
+                    "dst_path": src_path,
+                    "image_pil": None,
+                    "mask_u8": None,
+                    "dino_count": 0,
+                })
+
+        remover._unload_segmentation_models()
+
+        # Phase 2: Context-aware Diffusion Inpainting
+        has_any_mask = any(
+            item["mask_u8"] is not None and np.any(item["mask_u8"])
+            for item in staged
+        )
+        if has_any_mask:
+            remover._load_inpainter()
+
+        cleaned_paths: List[str] = []
+        for item in staged:
+            if item["image_pil"] is None:
+                cleaned_paths.append(item["src_path"])
+                continue
+            try:
+                cleaned_pil = remover._inpaint(item["image_pil"], item["mask_u8"])
+                cleaned_pil.save(item["dst_path"], quality=95)
+                cov = round(float(np.mean(item["mask_u8"] > 0)), 4)
+                print(
+                    f"[ObjectRemover] {item['filename']}: "
+                    f"inpainter={remover.inpainter_used}, mask_coverage={cov}, dino_boxes={item['dino_count']}",
+                    flush=True,
+                )
+                cleaned_paths.append(item["dst_path"])
+            except Exception as e:
+                import traceback
+                print(f"[ObjectRemover] Phase-2 ERROR on {item['filename']}: {e}", flush=True)
+                traceback.print_exc()
+                errors.append(f"{item['filename']}: {e}")
+                cleaned_paths.append(item["src_path"])
     finally:
         remover.unload_models()
 
     return cleaned_paths, {
         "enabled": True,
+        "inpainter_used": remover.inpainter_used,
+        "inpainter_error": remover.inpainter_error,
         "processed_images": len(cleaned_paths),
         "removed_instances": total_removed,
         "errors": errors,
