@@ -8,32 +8,67 @@ import numpy as np
 import torch
 from PIL import Image
 
-# ADE20K semantic class IDs to KEEP (structural shell + doors only)
-# 0: wall, 3: floor, 5: ceiling, 14: door
-ADE20K_KEEP_CLASS_IDS: Set[int] = {0, 3, 5, 14}
+# ADE20K semantic class IDs to REMOVE (furniture, appliances, clutter, people, decor)
+# Preserves architectural structure (walls, floor, ceiling, doors, windows, columns, corners)
+# so VGGT retains sharp multi-view anchor features.
+ADE20K_REMOVE_CLASS_IDS: Set[int] = {
+    7,    # bed
+    10,   # cabinet
+    12,   # person
+    15,   # table
+    18,   # curtain
+    19,   # chair
+    22,   # painting / picture
+    23,   # sofa
+    24,   # shelf
+    27,   # mirror
+    28,   # rug / carpet
+    30,   # armchair
+    33,   # desk
+    36,   # lamp
+    39,   # cushion
+    41,   # box
+    44,   # chest of drawers
+    45,   # counter
+    50,   # refrigerator
+    57,   # pillow
+    62,   # bookcase
+    64,   # coffee table
+    65,   # toilet
+    67,   # book
+    70,   # countertop
+    71,   # stove
+    73,   # kitchen island
+    74,   # computer / monitor
+    75,   # swivel chair
+    82,   # light / chandelier
+    89,   # television
+    97,   # ottoman
+    99,   # bottle
+    100,  # poster
+    110,  # stool
+    112,  # washer
+    115,  # bag
+    118,  # oven
+    124,  # microwave
+    130,  # screen
+    131,  # blanket
+    134,  # sconce
+    135,  # vase
+    143,  # clock
+    144,  # microwave/appliance
+    148,  # glass / tableware
+}
 
-# Extra open-vocab prompts for wall-mounted items or reflective surfaces
-# that semantic segmentation might partially miss or classify as wall.
+# Complementary open-vocab prompts for wall-mounted items not in ADE20K (e.g. AC unit)
 DEFAULT_REMOVAL_PROMPTS: List[str] = [
-    "person",
+    "air conditioner",
+    "mirror",
+    "wall clock",
+    "television",
     "cabinet",
     "wardrobe",
     "refrigerator",
-    "bed",
-    "sofa",
-    "table",
-    "chair",
-    "mirror",
-    "glass",
-    "air conditioner",
-    "television",
-    "picture",
-    "painting",
-    "wall clock",
-    "curtain",
-    "shelf",
-    "ceiling light",
-    "lamp",
 ]
 
 SEGFORMER_MODEL_ID = os.getenv(
@@ -189,9 +224,8 @@ class RoomObjectRemover:
         )
         pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
 
-        # Keep ONLY wall (0), floor (3), ceiling (5), door (14). Mask everything else.
-        keep_mask = np.isin(pred_seg, list(ADE20K_KEEP_CLASS_IDS))
-        remove_mask = (~keep_mask).astype(np.uint8) * 255
+        # Remove ONLY explicit furniture/object classes; preserve walls, floor, ceiling, doors, windows & corners
+        remove_mask = np.isin(pred_seg, list(ADE20K_REMOVE_CLASS_IDS)).astype(np.uint8) * 255
         return remove_mask
 
     def _grounding_sam_mask(
@@ -271,9 +305,9 @@ class RoomObjectRemover:
         image_path: str,
         output_path: str,
         prompts: Optional[List[str]] = None,
-        box_threshold: float = 0.28,
-        text_threshold: float = 0.25,
-        mask_dilate_px: int = 12,
+        box_threshold: float = 0.32,
+        text_threshold: float = 0.28,
+        mask_dilate_px: int = 6,
     ) -> dict:
         self._load_models()
         prompt_list = prompts if prompts else DEFAULT_REMOVAL_PROMPTS
@@ -332,9 +366,9 @@ def clean_room_images(
     image_paths: List[str],
     output_dir: str,
     prompts: Optional[List[str]] = None,
-    box_threshold: float = 0.28,
-    text_threshold: float = 0.25,
-    mask_dilate_px: int = 12,
+    box_threshold: float = 0.32,
+    text_threshold: float = 0.28,
+    mask_dilate_px: int = 6,
 ) -> Tuple[List[str], dict]:
     """
     Runs glare suppression + object removal on all extracted room images and returns:

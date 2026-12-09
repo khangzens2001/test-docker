@@ -81,12 +81,16 @@ def handler(job):
                 print(f"--> Subsampled {len(idx)} evenly-spaced views for {total_vram_gb:.1f}GB GPU", flush=True)
 
         object_removal_info = {"enabled": False}
+        cleaned_image_urls = []
         if remove_objects:
             cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
             image_paths, object_removal_info = clean_room_images(
                 image_paths=image_paths,
                 output_dir=cleaned_img_dir,
                 prompts=removal_prompts,
+            )
+            cleaned_image_urls = backend_api_extended_manhattan.upload_cleaned_images_to_r2(
+                image_paths, batch_id, job_id
             )
 
         # Run the backend inference and R2 upload pipeline
@@ -106,6 +110,7 @@ def handler(job):
             img_dir=img_dir,
             out_dir=out_dir,
             object_removal_info=object_removal_info,
+            cleaned_image_urls=cleaned_image_urls,
         )
 
         presigned_url = meta["clean_ply"]["presigned_url"]
@@ -123,6 +128,7 @@ def handler(job):
             "floorplan_files": meta.get("floorplan_files", {}),
             "alignment": meta.get("alignment"),
             "object_removal": object_removal_info,
+            "cleaned_image_urls": cleaned_image_urls,
         }
 
     except Exception as e:

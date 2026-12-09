@@ -31,8 +31,8 @@ R2_BUCKET = os.getenv("R2_BUCKET", "3d-ply")
 R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "")
 R2_ENDPOINT_URL = os.getenv("R2_ENDPOINT_URL") or (f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else "")
 R2_PRESIGN_EXPIRES = int(os.getenv("R2_PRESIGN_EXPIRES", str(3 * 24 * 60 * 60)))
-DEFAULT_CONF_THRESHOLD = 0.45
-DEFAULT_CLEAN_VOXEL = 0.006
+DEFAULT_CONF_THRESHOLD = 1.0
+DEFAULT_CLEAN_VOXEL = 0.012
 DEFAULT_CLEAN_STAT_NEIGHBORS = 16
 DEFAULT_CLEAN_STAT_STD = 2.8
 
@@ -117,6 +117,22 @@ def upload_to_r2(local_path: str, key: str) -> dict:
         "presigned_url": url,
         "expires_in": R2_PRESIGN_EXPIRES,
     }
+
+
+def upload_cleaned_images_to_r2(image_paths: List[str], batch_id: str, job_id: str) -> List[str]:
+    urls: List[str] = []
+    object_prefix = f"{safe_object_part(batch_id)}/{job_id}"
+    for img_path in sorted(image_paths):
+        if not os.path.exists(img_path):
+            continue
+        try:
+            name = safe_name(os.path.basename(img_path))
+            res = upload_to_r2(img_path, f"cleaned_images/{object_prefix}/{name}")
+            if res.get("presigned_url"):
+                urls.append(res["presigned_url"])
+        except Exception as e:
+            print(f"[CleanedUpload] Warning failed to upload {img_path}: {e}", flush=True)
+    return urls
 
 
 def clean_ply_file(path: str, output_dir: str, voxel: float, stat_neighbors: int, stat_std: float) -> dict:
@@ -393,12 +409,7 @@ def export_point_cloud(predictions, image_names: list[str], out_dir: str, conf_t
         img = np.transpose(images[0, view_idx], (1, 2, 0))
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
-        valid = np.isfinite(pts).all(axis=-1) & np.isfinite(conf)
-        eff_thresh = float(conf_threshold)
-        if np.any(valid):
-            p20 = float(np.percentile(conf[valid], 20))
-            eff_thresh = min(eff_thresh, p20)
-        mask = valid & (conf >= eff_thresh)
+        mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
         name = image_names[view_idx] if view_idx < len(image_names) else f"view_{view_idx:03d}.jpg"
         safe_key = name.replace(".", "_").replace("/", "_").replace(" ", "_")
         per_view[f"view_points__{safe_key}"] = pts.astype(np.float32)
@@ -515,6 +526,7 @@ def run_inference_pipeline(
     img_dir: str,
     out_dir: str,
     object_removal_info: Optional[dict] = None,
+    cleaned_image_urls: Optional[List[str]] = None,
 ) -> dict:
     image_paths = sorted(image_paths)
     if max_images is not None and max_images > 0 and len(image_paths) > max_images:
@@ -591,6 +603,7 @@ def run_inference_pipeline(
         "room_metrics": room_metrics,
         "floorplan_files": floorplan_files,
         "object_removal": object_removal_info or {"enabled": False},
+        "cleaned_image_urls": cleaned_image_urls or [],
         "num_images": len(image_paths),
         "image_names": image_names,
         "device": device,
@@ -761,6 +774,7 @@ async def predict_zip_url(req: ZipUrlRequest):
             return JSONResponse(status_code=400, content={"status": "error", "error": "No valid images found in the zip file"})
 
         object_removal_info = {"enabled": False}
+        cleaned_image_urls: List[str] = []
         if req.remove_objects:
             cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
             image_paths, object_removal_info = clean_room_images(
@@ -768,6 +782,7 @@ async def predict_zip_url(req: ZipUrlRequest):
                 output_dir=cleaned_img_dir,
                 prompts=req.removal_prompts,
             )
+            cleaned_image_urls = upload_cleaned_images_to_r2(image_paths, req.batch_id, job_id)
 
         meta = run_inference_pipeline(
             image_paths=image_paths,
@@ -785,6 +800,7 @@ async def predict_zip_url(req: ZipUrlRequest):
             img_dir=img_dir,
             out_dir=out_dir,
             object_removal_info=object_removal_info,
+            cleaned_image_urls=cleaned_image_urls,
         )
         return meta
     except Exception as e:
