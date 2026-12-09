@@ -43,7 +43,7 @@ def handler(job):
         
     batch_id = job_input.get("batch_id", "batch")
     metadata = job_input.get("metadata", [])
-    conf_threshold = float(job_input.get("conf_threshold", 1.0))
+    conf_threshold = float(job_input.get("conf_threshold", backend_api_extended_manhattan.DEFAULT_CONF_THRESHOLD))
     max_points = int(job_input.get("max_points", 3000000))
     hard_max_points = int(job_input.get("hard_max_points", DEFAULT_HARD_MAX_POINTS))
     max_images = job_input.get("max_images")

@@ -31,7 +31,8 @@ R2_BUCKET = os.getenv("R2_BUCKET", "3d-ply")
 R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "")
 R2_ENDPOINT_URL = os.getenv("R2_ENDPOINT_URL") or (f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else "")
 R2_PRESIGN_EXPIRES = int(os.getenv("R2_PRESIGN_EXPIRES", str(3 * 24 * 60 * 60)))
-DEFAULT_CLEAN_VOXEL = 0.012
+DEFAULT_CONF_THRESHOLD = 0.45
+DEFAULT_CLEAN_VOXEL = 0.006
 DEFAULT_CLEAN_STAT_NEIGHBORS = 16
 DEFAULT_CLEAN_STAT_STD = 2.8
 
@@ -392,7 +393,12 @@ def export_point_cloud(predictions, image_names: list[str], out_dir: str, conf_t
         img = np.transpose(images[0, view_idx], (1, 2, 0))
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
-        mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+        valid = np.isfinite(pts).all(axis=-1) & np.isfinite(conf)
+        eff_thresh = float(conf_threshold)
+        if np.any(valid):
+            p20 = float(np.percentile(conf[valid], 20))
+            eff_thresh = min(eff_thresh, p20)
+        mask = valid & (conf >= eff_thresh)
         name = image_names[view_idx] if view_idx < len(image_names) else f"view_{view_idx:03d}.jpg"
         safe_key = name.replace(".", "_").replace("/", "_").replace(" ", "_")
         per_view[f"view_points__{safe_key}"] = pts.astype(np.float32)
@@ -631,7 +637,7 @@ async def predict_project_batch(
     files: List[UploadFile] = File(...),
     batch_id: str = Form("batch"),
     metadata_json: str = Form("[]"),
-    conf_threshold: float = Form(1.0),
+    conf_threshold: float = Form(DEFAULT_CONF_THRESHOLD),
     max_points: int = Form(3_000_000),
     hard_max_points: int = Form(DEFAULT_HARD_MAX_POINTS),
     max_images: Optional[int] = Form(None),
@@ -728,7 +734,7 @@ class ZipUrlRequest(BaseModel):
     zip_url: str
     batch_id: str = "batch"
     metadata: list = []
-    conf_threshold: float = 1.0
+    conf_threshold: float = DEFAULT_CONF_THRESHOLD
     max_points: int = 3000000
     hard_max_points: int = DEFAULT_HARD_MAX_POINTS
     max_images: Optional[int] = None
@@ -795,7 +801,7 @@ async def predict_zip_url_form(
     zip_url: str = Form(...),
     batch_id: str = Form("batch"),
     metadata_json: str = Form("[]"),
-    conf_threshold: float = Form(1.0),
+    conf_threshold: float = Form(DEFAULT_CONF_THRESHOLD),
     max_points: int = Form(3_000_000),
     hard_max_points: int = Form(DEFAULT_HARD_MAX_POINTS),
     max_images: Optional[int] = Form(None),
