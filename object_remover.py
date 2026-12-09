@@ -85,7 +85,7 @@ GROUNDING_MODEL_ID = os.getenv(
 SAM_MODEL_ID = os.getenv("SAM_MODEL", "facebook/sam-vit-base")
 SD_INPAINT_MODEL_ID = os.getenv(
     "SD_INPAINT_MODEL",
-    "stabilityai/stable-diffusion-2-inpainting",
+    "stable-diffusion-v1-5/stable-diffusion-inpainting",
 )
 
 INPAINT_PROMPT = (
@@ -254,10 +254,11 @@ class RoomObjectRemover:
                 pipe = pipe.to(self.device)
                 pipe.enable_attention_slicing()
                 self._sd_pipe = pipe
-                self.inpainter_used = "sd2_inpaint"
-                print("[ObjectRemover] Stable Diffusion 2 Inpainting loaded.", flush=True)
+                self.inpainter_used = "sd15_inpaint"
+                print("[ObjectRemover] Stable Diffusion 1.5 Inpainting loaded.", flush=True)
             except Exception as e:
-                self.inpainter_error = str(e)
+                import traceback
+                self.inpainter_error = f"{e}\n{traceback.format_exc()}"
                 print(f"[ObjectRemover] SD Inpainting unavailable ({e}), falling back to LaMa/OpenCV.", flush=True)
                 self._sd_pipe = False
 
