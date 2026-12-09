@@ -1,3 +1,4 @@
+import gc
 import os
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
@@ -160,6 +161,20 @@ class RoomObjectRemover:
             except Exception as e:
                 print(f"[ObjectRemover] SimpleLama unavailable ({e}), using OpenCV inpaint fallback.")
                 self._lama = False
+
+    def unload_models(self):
+        """Releases all object-removal models from GPU/RAM so VGGT has full VRAM."""
+        self._seg_processor = None
+        self._seg_model = None
+        self._gd_processor = None
+        self._gd_model = None
+        self._sam_processor = None
+        self._sam_model = None
+        self._lama = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print("[ObjectRemover] Unloaded models and cleared CUDA cache.", flush=True)
 
     def _segformer_non_structure_mask(self, image_pil: Image.Image) -> np.ndarray:
         inputs = self._seg_processor(images=image_pil, return_tensors="pt").to(self.device)
@@ -332,31 +347,34 @@ def clean_room_images(
     total_removed = 0
     errors: List[str] = []
 
-    for src_path in sorted(image_paths):
-        filename = Path(src_path).name
-        dst_path = os.path.join(output_dir, filename)
-        try:
-            info = remover.process_image(
-                image_path=src_path,
-                output_path=dst_path,
-                prompts=prompts,
-                box_threshold=box_threshold,
-                text_threshold=text_threshold,
-                mask_dilate_px=mask_dilate_px,
-            )
-            print(
-                f"[ObjectRemover] Cleaned {filename}: "
-                f"mask_coverage={info['mask_coverage']}, dino_boxes={info['removed_count']}",
-                flush=True,
-            )
-            cleaned_paths.append(dst_path)
-            total_removed += info["removed_count"]
-        except Exception as e:
-            import traceback
-            print(f"[ObjectRemover] ERROR on {filename}: {e}", flush=True)
-            traceback.print_exc()
-            errors.append(f"{filename}: {e}")
-            cleaned_paths.append(src_path)
+    try:
+        for src_path in sorted(image_paths):
+            filename = Path(src_path).name
+            dst_path = os.path.join(output_dir, filename)
+            try:
+                info = remover.process_image(
+                    image_path=src_path,
+                    output_path=dst_path,
+                    prompts=prompts,
+                    box_threshold=box_threshold,
+                    text_threshold=text_threshold,
+                    mask_dilate_px=mask_dilate_px,
+                )
+                print(
+                    f"[ObjectRemover] Cleaned {filename}: "
+                    f"mask_coverage={info['mask_coverage']}, dino_boxes={info['removed_count']}",
+                    flush=True,
+                )
+                cleaned_paths.append(dst_path)
+                total_removed += info["removed_count"]
+            except Exception as e:
+                import traceback
+                print(f"[ObjectRemover] ERROR on {filename}: {e}", flush=True)
+                traceback.print_exc()
+                errors.append(f"{filename}: {e}")
+                cleaned_paths.append(src_path)
+    finally:
+        remover.unload_models()
 
     return cleaned_paths, {
         "enabled": True,

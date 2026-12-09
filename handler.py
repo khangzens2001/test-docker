@@ -1,6 +1,9 @@
 import os
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import uuid
 import traceback
+import numpy as np
 import runpod
 import torch
 from vggt.models.vggt import VGGT
@@ -68,6 +71,14 @@ def handler(job):
         image_paths = backend_api_extended_manhattan.download_and_extract_zip(zip_url, job_dir, img_dir)
         if not image_paths:
             return {"status": "error", "error": "No valid images found in the zip file"}
+
+        # Guard 20GB GPUs (e.g., RTX A4500) against VGGT global-attention OOM on >24 photos
+        if max_images is None and torch.cuda.is_available():
+            total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if total_vram_gb <= 22.0 and len(image_paths) > 24:
+                idx = np.linspace(0, len(image_paths) - 1, 24, dtype=int)
+                image_paths = [image_paths[i] for i in idx]
+                print(f"--> Subsampled {len(idx)} evenly-spaced views for {total_vram_gb:.1f}GB GPU", flush=True)
 
         object_removal_info = {"enabled": False}
         if remove_objects:

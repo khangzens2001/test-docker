@@ -517,8 +517,9 @@ def run_inference_pipeline(
     object_removal_info: Optional[dict] = None,
 ) -> dict:
     image_paths = sorted(image_paths)
-    if max_images is not None and max_images > 0:
-        image_paths = image_paths[:max_images]
+    if max_images is not None and max_images > 0 and len(image_paths) > max_images:
+        idx = np.linspace(0, len(image_paths) - 1, max_images, dtype=int)
+        image_paths = [image_paths[i] for i in idx]
     if not image_paths:
         raise RuntimeError("No valid images found for processing")
 
