@@ -39,7 +39,7 @@ RUN conda install -y -c conda-forge libstdcxx-ng && \
     pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
     pip install --no-cache-dir -r requirements_demo.txt && \
-    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" safetensors opencv-python-headless scipy matplotlib shapely "transformers==4.46.3" timm simple-lama-inpainting
+    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" safetensors opencv-python-headless scipy matplotlib shapely "transformers==4.46.3" "diffusers==0.31.0" "accelerate>=0.33.0,<1.3.0" timm simple-lama-inpainting
 
 # 5. Tải trước trọng số model VGGT-1B từ Hugging Face và lưu vào cache (không load vào RAM để tránh OOM)
 # (Các model nhẹ của Object Remover như GroundingDINO/SAM/LaMa sẽ tự tải vào HF_HOME khi chạy lần đầu trên GPU server)

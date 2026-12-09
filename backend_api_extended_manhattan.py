@@ -215,52 +215,52 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
     best = None
 
     # VGGT uses OpenCV camera coordinates where +Y points DOWN (floor) and -Y
-    # points UP (ceiling). Check both high (75..98%) and low (2..25%) bands,
-    # preferring the +Y floor band on axis 1 so the room is never inverted.
-    for up_axis in range(3):
-        values = sample[:, up_axis]
-        bands = [(75, 98, True), (2, 25, False)] if up_axis == 1 else [(2, 25, False), (75, 98, True)]
-        for p_low, p_high, is_high_band in bands:
-            low = np.percentile(values, p_low)
-            high = np.percentile(values, p_high)
-            candidates = sample[(values >= low) & (values <= high)]
-            if len(candidates) < min_candidates:
+    # points UP (ceiling). Restrict up_axis to Y (axis 1) so a large flat wall
+    # along X or Z is never mistaken for the floor and flips the room 90 deg.
+    up_axis = 1
+    values = sample[:, up_axis]
+    bands = [(75, 98, True), (2, 25, False)]
+    for p_low, p_high, is_high_band in bands:
+        low = np.percentile(values, p_low)
+        high = np.percentile(values, p_high)
+        candidates = sample[(values >= low) & (values <= high)]
+        if len(candidates) < min_candidates:
+            continue
+
+        best_plane = None
+        for _ in range(1800):
+            ids = rng.choice(len(candidates), 3, replace=False)
+            a, b, c = candidates[ids]
+            normal = np.cross(b - a, c - a)
+            norm = np.linalg.norm(normal)
+            if norm < 1e-9:
                 continue
 
-            best_plane = None
-            for _ in range(1800):
-                ids = rng.choice(len(candidates), 3, replace=False)
-                a, b, c = candidates[ids]
-                normal = np.cross(b - a, c - a)
-                norm = np.linalg.norm(normal)
-                if norm < 1e-9:
-                    continue
+            normal /= norm
+            distances = np.abs((candidates - a) @ normal)
+            inlier_mask = distances < threshold
+            count = int(inlier_mask.sum())
+            if best_plane is None or count > best_plane[0]:
+                best_plane = (count, inlier_mask)
 
-                normal /= norm
-                distances = np.abs((candidates - a) @ normal)
-                inlier_mask = distances < threshold
-                count = int(inlier_mask.sum())
-                if best_plane is None or count > best_plane[0]:
-                    best_plane = (count, inlier_mask)
+        if best_plane is None:
+            continue
 
-            if best_plane is None:
-                continue
+        count, inlier_mask = best_plane
+        inlier_pts = candidates[inlier_mask]
+        refined = fit_plane_svd(inlier_pts)
+        plane_center = inlier_pts.mean(axis=0)
+        # Point normal inward from the floor plane toward the room centroid
+        if np.dot(refined, room_center - plane_center) < 0:
+            refined = -refined
 
-            count, inlier_mask = best_plane
-            inlier_pts = candidates[inlier_mask]
-            refined = fit_plane_svd(inlier_pts)
-            plane_center = inlier_pts.mean(axis=0)
-            # Point normal inward from the floor plane toward the room centroid
-            if np.dot(refined, room_center - plane_center) < 0:
-                refined = -refined
-
-            _, angle = angle_to_axis(refined)
-            # Bias toward +Y (OpenCV floor) when evaluating axis 1
-            axis_bias = 1.35 if (up_axis == 1 and is_high_band) else 1.0
-            score = (count * axis_bias) / max(angle + 1.0, 1.0)
-            item = (score, up_axis, refined, count, len(candidates), angle, threshold)
-            if best is None or item[0] > best[0]:
-                best = item
+        _, angle = angle_to_axis(refined)
+        # Strongly prefer +Y (OpenCV floor) over -Y (ceiling)
+        axis_bias = 1.5 if is_high_band else 1.0
+        score = (count * axis_bias) / max(angle + 1.0, 1.0)
+        item = (score, up_axis, refined, count, len(candidates), angle, threshold)
+        if best is None or item[0] > best[0]:
+            best = item
 
     if best is None:
         # Fallback to canonical OpenCV Y-down -> Z-up orientation instead of failing the job

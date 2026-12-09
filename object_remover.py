@@ -80,6 +80,19 @@ GROUNDING_MODEL_ID = os.getenv(
     "IDEA-Research/grounding-dino-tiny",
 )
 SAM_MODEL_ID = os.getenv("SAM_MODEL", "facebook/sam-vit-base")
+SD_INPAINT_MODEL_ID = os.getenv(
+    "SD_INPAINT_MODEL",
+    "stabilityai/stable-diffusion-2-inpainting",
+)
+
+INPAINT_PROMPT = (
+    "empty clean room interior, plain smooth painted wall, clean flat floor, "
+    "sharp wall and floor corner, realistic architectural photography, no furniture"
+)
+INPAINT_NEGATIVE_PROMPT = (
+    "furniture, bed, cabinet, wardrobe, table, chair, sofa, refrigerator, "
+    "television, mirror, curtain, person, clutter, blurry, smudge, artifacts, text"
+)
 
 
 def reduce_glare_and_normalize(image_bgr: np.ndarray) -> np.ndarray:
@@ -150,6 +163,7 @@ class RoomObjectRemover:
         self._gd_model = None
         self._sam_processor = None
         self._sam_model = None
+        self._sd_pipe = None
         self._lama = None
 
     def _load_models(self):
@@ -187,12 +201,33 @@ class RoomObjectRemover:
                 self._gd_model = False
                 self._sam_model = False
 
-        if self._lama is None:
+        if self._sd_pipe is None:
+            try:
+                from diffusers import DPMSolverMultistepScheduler, StableDiffusionInpaintPipeline
+
+                print(f"[ObjectRemover] Loading {SD_INPAINT_MODEL_ID} on {self.device}...")
+                sd_dtype = torch.float16 if self.device == "cuda" else torch.float32
+                pipe = StableDiffusionInpaintPipeline.from_pretrained(
+                    SD_INPAINT_MODEL_ID,
+                    torch_dtype=sd_dtype,
+                    safety_checker=None,
+                    requires_safety_checker=False,
+                )
+                pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
+                pipe = pipe.to(self.device)
+                pipe.enable_attention_slicing()
+                self._sd_pipe = pipe
+                print("[ObjectRemover] Stable Diffusion Inpainting loaded.", flush=True)
+            except Exception as e:
+                print(f"[ObjectRemover] SD Inpainting unavailable ({e}), falling back to LaMa/OpenCV.", flush=True)
+                self._sd_pipe = False
+
+        if self._sd_pipe is False and self._lama is None:
             try:
                 from simple_lama_inpainting import SimpleLama
 
                 self._lama = SimpleLama(device=torch.device(self.device))
-                print("[ObjectRemover] SimpleLama loaded.")
+                print("[ObjectRemover] SimpleLama fallback loaded.")
             except Exception as e:
                 print(f"[ObjectRemover] SimpleLama unavailable ({e}), using OpenCV inpaint fallback.")
                 self._lama = False
@@ -205,6 +240,7 @@ class RoomObjectRemover:
         self._gd_model = None
         self._sam_processor = None
         self._sam_model = None
+        self._sd_pipe = None
         self._lama = None
         gc.collect()
         if torch.cuda.is_available():
@@ -291,6 +327,40 @@ class RoomObjectRemover:
         if coverage > 0.85:
             return image_pil
 
+        if self._sd_pipe and self._sd_pipe is not False:
+            orig_w, orig_h = image_pil.size
+            # SD2 Inpainting works cleanly at multiples of 8 (target max side 768)
+            scale = min(768.0 / max(orig_w, orig_h), 1.0)
+            inf_w = max(256, int(round((orig_w * scale) / 8.0)) * 8)
+            inf_h = max(256, int(round((orig_h * scale) / 8.0)) * 8)
+
+            img_resized = image_pil.resize((inf_w, inf_h), Image.Resampling.LANCZOS)
+            mask_pil = Image.fromarray(mask_u8).convert("L")
+            mask_resized = mask_pil.resize((inf_w, inf_h), Image.Resampling.NEAREST)
+
+            generator = torch.Generator(device=self.device).manual_seed(42)
+            with torch.inference_mode():
+                out_pil = self._sd_pipe(
+                    prompt=INPAINT_PROMPT,
+                    negative_prompt=INPAINT_NEGATIVE_PROMPT,
+                    image=img_resized,
+                    mask_image=mask_resized,
+                    width=inf_w,
+                    height=inf_h,
+                    num_inference_steps=20,
+                    guidance_scale=7.5,
+                    generator=generator,
+                ).images[0]
+
+            out_full = out_pil.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+            # Composite ONLY the masked region with soft 5px feathering so unmasked walls stay crisp
+            soft_mask = cv2.GaussianBlur(mask_u8, (9, 9), 0).astype(np.float32) / 255.0
+            alpha = soft_mask[..., None]
+            orig_np = np.array(image_pil, dtype=np.float32)
+            out_np = np.array(out_full, dtype=np.float32)
+            blended = np.clip(orig_np * (1.0 - alpha) + out_np * alpha, 0, 255).astype(np.uint8)
+            return Image.fromarray(blended)
+
         if self._lama and self._lama is not False:
             mask_pil = Image.fromarray(mask_u8).convert("L")
             return self._lama(image_pil, mask_pil)
@@ -307,7 +377,7 @@ class RoomObjectRemover:
         prompts: Optional[List[str]] = None,
         box_threshold: float = 0.32,
         text_threshold: float = 0.28,
-        mask_dilate_px: int = 6,
+        mask_dilate_px: int = 12,
     ) -> dict:
         self._load_models()
         prompt_list = prompts if prompts else DEFAULT_REMOVAL_PROMPTS
@@ -368,7 +438,7 @@ def clean_room_images(
     prompts: Optional[List[str]] = None,
     box_threshold: float = 0.32,
     text_threshold: float = 0.28,
-    mask_dilate_px: int = 6,
+    mask_dilate_px: int = 12,
 ) -> Tuple[List[str], dict]:
     """
     Runs glare suppression + object removal on all extracted room images and returns:
