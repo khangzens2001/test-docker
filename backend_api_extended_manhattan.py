@@ -201,25 +201,67 @@ def fit_plane_svd(points: np.ndarray) -> np.ndarray:
     return normal / (np.linalg.norm(normal) + 1e-9)
 
 
-def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
+def detect_floor_normal(
+    points: np.ndarray,
+    colors: Optional[np.ndarray] = None,
+    max_sample: int = 220_000,
+):
     rng = np.random.default_rng(7)
     sample = points
+    sample_cols = colors
     if len(sample) > max_sample:
-        sample = sample[rng.choice(len(sample), max_sample, replace=False)]
+        idx = rng.choice(len(sample), max_sample, replace=False)
+        sample = sample[idx]
+        if sample_cols is not None and len(sample_cols) == len(points):
+            sample_cols = sample_cols[idx]
 
     room_center = sample.mean(axis=0)
     diagonal = float(np.linalg.norm(np.ptp(sample, axis=0)))
     threshold = max(diagonal * 0.008, 0.012)
     min_candidates = min(1000, max(40, int(len(sample) * 0.04)))
-    best = None
 
-    # VGGT uses OpenCV camera coordinates where +Y points DOWN (floor) and -Y
-    # points UP (ceiling). Restrict up_axis to Y (axis 1) so a large flat wall
-    # along X or Z is never mistaken for the floor and flips the room 90 deg.
-    up_axis = 1
-    values = sample[:, up_axis]
-    bands = [(75, 98, True), (2, 25, False)]
-    for p_low, p_high, is_high_band in bands:
+    # Score all 3 axes to identify the true Floor <-> Ceiling axis:
+    # The Ceiling is the flattest bright slab (often with ceiling light hotspots),
+    # and the Floor is the planar slab directly opposite the Ceiling.
+    axis_candidates = []
+    for ax in range(3):
+        vals = sample[:, ax]
+        lo, hi = np.percentile(vals, [2, 98])
+        span = max(float(hi - lo), 1e-6)
+        m_lo = vals <= lo + 0.14 * span
+        m_hi = vals >= hi - 0.14 * span
+        if int(m_lo.sum()) < min_candidates or int(m_hi.sum()) < min_candidates:
+            continue
+
+        flat_lo = float((np.abs(vals[m_lo] - np.median(vals[m_lo])) < 0.035).mean())
+        flat_hi = float((np.abs(vals[m_hi] - np.median(vals[m_hi])) < 0.035).mean())
+
+        bright_lo = 0.0
+        bright_hi = 0.0
+        if sample_cols is not None and len(sample_cols) == len(sample):
+            col_arr = np.asarray(sample_cols, dtype=np.float64)
+            if col_arr.max() > 1.5:
+                col_arr = col_arr / 255.0
+            bright_lo = float((col_arr[m_lo].mean(axis=1) > 0.88).mean())
+            bright_hi = float((col_arr[m_hi].mean(axis=1) > 0.88).mean())
+
+        prior = 1.12 if ax == 1 else 1.0
+        # If high end is Ceiling, Floor is at low end (is_high_band=False)
+        score_ceil_hi = prior * (flat_hi * (1.0 + 18.0 * bright_hi) + 0.6 * flat_lo)
+        # If low end is Ceiling, Floor is at high end (is_high_band=True)
+        score_ceil_lo = prior * (flat_lo * (1.0 + 18.0 * bright_lo) + 0.6 * flat_hi)
+
+        axis_candidates.append((score_ceil_hi, ax, False))
+        axis_candidates.append((score_ceil_lo, ax, True))
+
+    axis_candidates.sort(reverse=True, key=lambda x: x[0])
+    if not axis_candidates:
+        axis_candidates = [(1.0, 1, True), (0.8, 1, False)]
+
+    best = None
+    for _, up_axis, is_high_band in axis_candidates[:2]:
+        values = sample[:, up_axis]
+        p_low, p_high = (78, 98) if is_high_band else (2, 22)
         low = np.percentile(values, p_low)
         high = np.percentile(values, p_high)
         candidates = sample[(values >= low) & (values <= high)]
@@ -254,19 +296,13 @@ def detect_floor_normal(points: np.ndarray, max_sample: int = 220_000):
             refined = -refined
 
         _, angle = angle_to_axis(refined)
-        # Strongly prefer +Y (OpenCV floor) over -Y (ceiling)
-        axis_bias = 1.5 if is_high_band else 1.0
-        score = (count * axis_bias) / max(angle + 1.0, 1.0)
-        item = (score, up_axis, refined, count, len(candidates), angle, threshold)
-        if best is None or item[0] > best[0]:
-            best = item
+        best = (up_axis, refined, count, len(candidates), angle, threshold)
+        break
 
     if best is None:
-        # Fallback to canonical OpenCV Y-down -> Z-up orientation instead of failing the job
         return 1, np.array([0.0, -1.0, 0.0]), 0, len(sample), 0.0, threshold
 
-    _, up_axis, normal, inliers, candidates, angle, threshold = best
-    return up_axis, normal, inliers, candidates, angle, threshold
+    return best
 
 
 def yaw_rotation_matrix(up_axis: int, angle_deg: float) -> np.ndarray:
@@ -310,8 +346,9 @@ def align_clean_ply_to_manhattan(path: str, extra_points: Optional[np.ndarray] =
         raise RuntimeError(f"Cannot read clean point cloud: {clean_path}")
 
     points = np.asarray(pcd.points)
+    colors = np.asarray(pcd.colors) if pcd.has_colors() else None
     center = points.mean(axis=0)
-    up_axis, normal, inliers, candidates, floor_tilt, threshold = detect_floor_normal(points)
+    up_axis, normal, inliers, candidates, floor_tilt, threshold = detect_floor_normal(points, colors=colors)
 
     target = np.zeros(3)
     target[up_axis] = 1.0

@@ -7,33 +7,32 @@ import numpy as np
 
 def _dominant_wall_angle_deg(p2d_mm: np.ndarray) -> float:
     """
-    Finds the dominant wall orientation in [-45, 45) degrees by maximizing
-    the sharpness of X/Y coordinate projections (Manhattan wall alignment).
+    Finds the dominant Manhattan orientation (in [-45, 45) deg) of 2D points
+    using a fast histogram of local edge/PCA tangents or minimum-spread projection.
     """
-    if len(p2d_mm) < 50:
+    if len(p2d_mm) < 30:
         return 0.0
 
-    sample = p2d_mm
-    if len(sample) > 30_000:
-        rng = np.random.default_rng(42)
-        sample = sample[rng.choice(len(sample), 30_000, replace=False)]
+    pts = p2d_mm
+    if len(pts) > 60_000:
+        rng = np.random.default_rng(7)
+        pts = pts[rng.choice(len(pts), 60_000, replace=False)]
 
-    center = sample.mean(axis=0)
-    centered = sample - center
+    center = pts.mean(axis=0)
+    centered = pts - center
 
+    # Score candidate angles in [-45, 45) by sharpness of 1D X & Y density histograms
+    # (Manhattan walls produce sharp peaks when projected onto X and Y axes).
     best_angle = 0.0
     best_score = -1.0
-    bin_size_mm = 40.0
-
     for angle in np.linspace(-45.0, 44.5, 180):
-        rad = math.radians(angle)
-        c, s = math.cos(rad), math.sin(rad)
+        theta = math.radians(angle)
+        c, s = math.cos(theta), math.sin(theta)
         rx = centered[:, 0] * c - centered[:, 1] * s
         ry = centered[:, 0] * s + centered[:, 1] * c
-
-        # Sharp walls produce tall, narrow histogram peaks along X and Y
-        hx, _ = np.histogram(rx, bins=max(16, int(np.ptp(rx) / bin_size_mm) + 1))
-        hy, _ = np.histogram(ry, bins=max(16, int(np.ptp(ry) / bin_size_mm) + 1))
+        hx, _ = np.histogram(rx, bins=80)
+        hy, _ = np.histogram(ry, bins=80)
+        # L2 energy of histogram peaks rewards crisp axis-aligned walls
         score = float(np.sum(hx.astype(np.float64) ** 2) + np.sum(hy.astype(np.float64) ** 2))
         if score > best_score:
             best_score = score
@@ -43,81 +42,102 @@ def _dominant_wall_angle_deg(p2d_mm: np.ndarray) -> float:
 
 
 def _rotate_points_2d(pts: np.ndarray, angle_deg: float) -> np.ndarray:
-    if abs(angle_deg) < 1e-4:
+    if abs(angle_deg) < 1e-6:
         return pts
-    rad = math.radians(angle_deg)
-    c, s = math.cos(rad), math.sin(rad)
+    theta = math.radians(angle_deg)
+    c, s = math.cos(theta), math.sin(theta)
     rot = np.array([[c, -s], [s, c]], dtype=np.float64)
     return pts @ rot.T
 
 
 def _snap_and_simplify_polygon(
     pts_mm: np.ndarray,
-    ortho_tol_deg: float = 15.0,
-    min_edge_mm: float = 220.0,
+    ortho_tol_deg: float = 28.0,
+    min_edge_mm: float = 90.0,
 ) -> Tuple[List[List[float]], np.ndarray]:
     """
-    Snaps nearly-axis-aligned edges to exact horizontal/vertical lines,
-    merges collinear segments, and drops tiny noise edges.
+    Converts a 2D contour into a strictly rectilinear (90-degree Manhattan)
+    polygon by classifying edges as H or V, merging consecutive same-axis
+    edges, absorbing steps shorter than `min_edge_mm`, and computing every
+    corner from exact H/V line intersections.
     """
     if len(pts_mm) < 3:
         return [[float(x), float(y)] for x, y in pts_mm], np.zeros(2, dtype=np.float64)
 
-    verts = [[float(x), float(y)] for x, y in pts_mm]
-
-    # 1. Orthogonalize edges within ortho_tol_deg of 0/90 degrees
-    n = len(verts)
+    n = len(pts_mm)
+    edges = []  # list of [axis ('H'|'V'), coord_val, length_weight]
     for i in range(n):
-        p1 = verts[i]
-        p2 = verts[(i + 1) % n]
-        dx = p2[0] - p1[0]
-        dy = p2[1] - p1[1]
-        if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+        p1 = pts_mm[i]
+        p2 = pts_mm[(i + 1) % n]
+        dx = float(p2[0] - p1[0])
+        dy = float(p2[1] - p1[1])
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1.0:
             continue
-        ang = abs(math.degrees(math.atan2(dy, dx)))
-        if ang <= ortho_tol_deg or abs(ang - 180.0) <= ortho_tol_deg:
-            mid_y = 0.5 * (p1[1] + p2[1])
-            p1[1] = mid_y
-            p2[1] = mid_y
-        elif abs(ang - 90.0) <= ortho_tol_deg:
-            mid_x = 0.5 * (p1[0] + p2[0])
-            p1[0] = mid_x
-            p2[0] = mid_x
+        axis = "H" if abs(dx) >= abs(dy) else "V"
+        coord = 0.5 * (p1[1] + p2[1]) if axis == "H" else 0.5 * (p1[0] + p2[0])
+        edges.append([axis, float(coord), float(seg_len)])
 
-    # 2. Iteratively remove very short edges & merge collinear vertices
-    changed = True
-    while changed and len(verts) > 3:
-        changed = False
-        cleaned: List[List[float]] = []
-        m = len(verts)
-        for i in range(m):
-            prev_p = verts[(i - 1) % m]
-            curr_p = verts[i]
-            next_p = verts[(i + 1) % m]
+    if len(edges) < 4:
+        return [[float(x), float(y)] for x, y in pts_mm], np.zeros(2, dtype=np.float64)
 
-            seg_len = math.hypot(next_p[0] - curr_p[0], next_p[1] - curr_p[1])
-            if seg_len < min_edge_mm and m > 4:
-                changed = True
-                continue
-
-            # Check collinearity
-            v1x, v1y = curr_p[0] - prev_p[0], curr_p[1] - prev_p[1]
-            v2x, v2y = next_p[0] - curr_p[0], next_p[1] - curr_p[1]
-            l1 = math.hypot(v1x, v1y)
-            l2 = math.hypot(v2x, v2y)
-            if l1 > 1e-3 and l2 > 1e-3:
-                cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cos_a > 0.996:  # < ~5 deg bend -> collinear
+    def _merge_same_axis(edge_list):
+        changed = True
+        while changed and len(edge_list) >= 4:
+            changed = False
+            out = []
+            for e in edge_list:
+                if out and out[-1][0] == e[0]:
+                    w1, w2 = out[-1][2], e[2]
+                    out[-1][1] = (out[-1][1] * w1 + e[1] * w2) / max(w1 + w2, 1e-6)
+                    out[-1][2] = w1 + w2
                     changed = True
-                    continue
+                else:
+                    out.append(list(e))
+            if len(out) > 1 and out[0][0] == out[-1][0]:
+                w1, w2 = out[0][2], out[-1][2]
+                out[0][1] = (out[0][1] * w1 + out[-1][1] * w2) / max(w1 + w2, 1e-6)
+                out[0][2] = w1 + w2
+                out.pop()
+                changed = True
+            edge_list = out
+        return edge_list
 
-            cleaned.append(curr_p)
-        if len(cleaned) >= 3:
-            verts = cleaned
-        else:
+    edges = _merge_same_axis(edges)
+
+    # Absorb short micro-steps (< min_edge_mm) while keeping >= 4 alternating edges
+    while len(edges) > 4:
+        # Compute actual corner-to-corner lengths of current H/V lines
+        m = len(edges)
+        corners = []
+        for i in range(m):
+            prev_e = edges[i - 1]
+            curr_e = edges[i]
+            x = curr_e[1] if curr_e[0] == "V" else prev_e[1]
+            y = curr_e[1] if curr_e[0] == "H" else prev_e[1]
+            corners.append((x, y))
+        actual_lens = [
+            math.hypot(
+                corners[(i + 1) % m][0] - corners[i][0],
+                corners[(i + 1) % m][1] - corners[i][1],
+            )
+            for i in range(m)
+        ]
+        min_idx = int(np.argmin(actual_lens))
+        if actual_lens[min_idx] >= min_edge_mm:
             break
+        edges.pop(min_idx)
+        edges = _merge_same_axis(edges)
 
-    # Ensure counter-clockwise winding and shift origin to (0, 0) min-corner
+    m = len(edges)
+    verts = []
+    for i in range(m):
+        prev_e = edges[i - 1]
+        curr_e = edges[i]
+        x = curr_e[1] if curr_e[0] == "V" else prev_e[1]
+        y = curr_e[1] if curr_e[0] == "H" else prev_e[1]
+        verts.append([x, y])
+
     arr = np.asarray(verts, dtype=np.float64)
     min_xy = arr.min(axis=0)
     arr -= min_xy
@@ -127,22 +147,17 @@ def _snap_and_simplify_polygon(
 def extract_topdown_floorplan_polygon(
     points_3d_m: np.ndarray,
     normals_3d: Optional[np.ndarray] = None,
-    slice_min_ratio: float = 0.20,
-    slice_max_ratio: float = 0.78,
-    grid_res_mm: float = 20.0,
+    slice_min_ratio: float = 0.18,
+    slice_max_ratio: float = 0.80,
+    grid_res_mm: float = 10.0,
 ) -> Tuple[List[List[float]], np.ndarray, Dict]:
     """
-    True top-down floorplan projection & polygon reconstruction from a Z-up
-    3D point cloud (in meters).
+    Scale-adaptive top-down floorplan projection & rectilinear polygon extraction
+    from a Z-up 3D point cloud (in meters).
 
-    Steps:
-      1. Use vertical wall band [slice_min_ratio..slice_max_ratio] to find the
-         dominant Manhattan wall orientation (yaw_deg).
-      2. Project ALL room points (floor + walls + ceiling) onto XY so open
-         doorways or sparse wall bands never drop whole room wings.
-      3. Rasterize into a 2D density grid, filter sparse VGGT noise, and close
-         only tiny interior pinholes (~180mm) so L/U/T notches stay crisp.
-      4. Extract largest contour, simplify, and orthogonalize into clean mm vertices.
+    Uses proportional morphological kernels (based on room span rather than fixed
+    180mm constants) so concave L-shape/alcove notches are preserved accurately
+    even on non-metric VGGT reconstructions.
     """
     if len(points_3d_m) < 50:
         raise RuntimeError("Point cloud has too few points for top-down projection")
@@ -153,7 +168,7 @@ def extract_topdown_floorplan_polygon(
     height_m = max(z_ceil - z_floor, 0.5)
     height_mm = height_m * 1000.0
 
-    # 1. Use mid-height wall slice for crisp dominant wall orientation
+    # 1. Wall slice for crisp Manhattan orientation
     z_low = z_floor + height_m * slice_min_ratio
     z_high = z_floor + height_m * slice_max_ratio
     wall_mask = (z >= z_low) & (z <= z_high)
@@ -166,33 +181,35 @@ def extract_topdown_floorplan_polygon(
     if len(wall_pts) < 300:
         wall_pts = points_3d_m
 
-    # Project ALL room points within [z_floor..z_ceil] for complete 2D room footprint
-    room_z_mask = (z >= z_floor - 0.05) & (z <= z_ceil + 0.05)
-    footprint_pts = points_3d_m[room_z_mask] if int(room_z_mask.sum()) >= 300 else points_3d_m
+    # 2. Project floor + walls + ceiling (ceiling spans over floor-standing wardrobes/cabinets
+    #    so furniture against a wall doesn't create false inward dents in the floorplan)
+    body_z_mask = (z >= z_floor - 0.04) & (z <= z_ceil + 0.02)
+    footprint_pts = points_3d_m[body_z_mask] if int(body_z_mask.sum()) >= 300 else points_3d_m
 
     p2d_mm = footprint_pts[:, :2].astype(np.float64) * 1000.0
     wall_2d_mm = wall_pts[:, :2].astype(np.float64) * 1000.0
 
-    # Robust outlier trim (0.5%..99.5% per axis) to drop far VGGT stray points
+    # Gentle outlier trim (0.3%..99.7%)
     for axis in (0, 1):
-        lo, hi = np.percentile(p2d_mm[:, axis], [0.5, 99.5])
+        lo, hi = np.percentile(p2d_mm[:, axis], [0.3, 99.7])
         if hi > lo:
             keep = (p2d_mm[:, axis] >= lo) & (p2d_mm[:, axis] <= hi)
             if int(keep.sum()) >= 200:
                 p2d_mm = p2d_mm[keep]
 
-    # 2. Align to dominant wall orientation
+    # 3. Align to dominant Manhattan wall orientation
     yaw_deg = _dominant_wall_angle_deg(wall_2d_mm)
     p2d_aligned = _rotate_points_2d(p2d_mm, yaw_deg)
 
-    # 3. Rasterize full footprint onto 2D density grid
+    # 4. Rasterize with scale-adaptive resolution & morphology
     margin_px = 24
     x_min, y_min = p2d_aligned.min(axis=0)
     x_max, y_max = p2d_aligned.max(axis=0)
     span_x = max(x_max - x_min, 500.0)
     span_y = max(y_max - y_min, 500.0)
+    room_span = min(span_x, span_y)
 
-    eff_res = max(grid_res_mm, max(span_x, span_y) / 900.0)
+    eff_res = max(5.0, min(grid_res_mm, room_span / 200.0))
     w = int(math.ceil(span_x / eff_res)) + 2 * margin_px
     h = int(math.ceil(span_y / eff_res)) + 2 * margin_px
 
@@ -211,21 +228,23 @@ def extract_topdown_floorplan_polygon(
     np.add.at(density, (iy, ix), 1)
 
     nonzero = density[density > 0]
-    min_hits = max(2, int(np.percentile(nonzero, 10))) if len(nonzero) > 20 else 1
+    min_hits = max(1, int(np.percentile(nonzero, 8))) if len(nonzero) > 30 else 1
     occ = ((density >= min_hits).astype(np.uint8)) * 255
     if int(np.count_nonzero(occ)) < 40:
         occ = ((density > 0).astype(np.uint8)) * 255
 
-    # Close small scan-line gaps first (~180mm), then drop isolated outside specks
-    close_px = max(5, int(round(180.0 / eff_res)) | 1)
+    # Proportional kernels (~2.5% of room width) so L-notches (>= 15% width) are NEVER bridged
+    close_mm = max(25.0, min(70.0, room_span * 0.025))
+    close_px = max(3, int(round(close_mm / eff_res)) | 1)
     k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (close_px, close_px))
     room_mask = cv2.morphologyEx(occ, cv2.MORPH_CLOSE, k_close)
 
-    speck_px = max(3, int(round(100.0 / eff_res)) | 1)
+    speck_mm = max(20.0, min(55.0, room_span * 0.020))
+    speck_px = max(3, int(round(speck_mm / eff_res)) | 1)
     k_speck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (speck_px, speck_px))
     room_mask = cv2.morphologyEx(room_mask, cv2.MORPH_OPEN, k_speck)
 
-    # Also fill any enclosed interior holes (e.g., center of room if floor was sparse)
+    # Fill enclosed interior holes only (flood-fill from outside keeps concave L-notches open)
     flood = room_mask.copy()
     ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
     cv2.floodFill(flood, ff_mask, (0, 0), 128)
@@ -237,8 +256,8 @@ def extract_topdown_floorplan_polygon(
         raise RuntimeError("No room contour found in top-down projection")
 
     largest = max(contours, key=cv2.contourArea)
-    peri_px = cv2.arcLength(largest, True)
-    eps_px = max(2.0, min(peri_px * 0.012, 110.0 / eff_res))
+    eps_mm = max(15.0, min(45.0, room_span * 0.018))
+    eps_px = max(1.5, eps_mm / eff_res)
     approx = cv2.approxPolyDP(largest, eps_px, True).reshape(-1, 2)
 
     if len(approx) < 3:
@@ -250,8 +269,9 @@ def extract_topdown_floorplan_polygon(
         (approx[:, 1].astype(np.float64) - margin_px) * eff_res + y_min,
     ])
 
+    min_edge_mm = max(140.0, min(220.0, room_span * 0.11))
     verts_mm, min_xy = _snap_and_simplify_polygon(
-        pts_mm, ortho_tol_deg=18.0, min_edge_mm=180.0
+        pts_mm, ortho_tol_deg=28.0, min_edge_mm=min_edge_mm
     )
     verts_aligned_mm = np.asarray(verts_mm, dtype=np.float64) + min_xy
     verts_world_m = (_rotate_points_2d(verts_aligned_mm, -yaw_deg) / 1000.0).tolist()
