@@ -39,17 +39,15 @@ RUN conda install -y -c conda-forge libstdcxx-ng && \
     pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
     pip install --no-cache-dir -r requirements_demo.txt && \
-    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" safetensors opencv-python-headless scipy matplotlib shapely "transformers==4.46.3" "diffusers==0.31.0" "accelerate>=0.33.0,<1.3.0" timm simple-lama-inpainting
+    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" safetensors opencv-python-headless scipy matplotlib shapely
 
 # 5. Tải trước trọng số model VGGT-1B từ Hugging Face và lưu vào cache (không load vào RAM để tránh OOM)
-# (Các model nhẹ của Object Remover như GroundingDINO/SAM/LaMa sẽ tự tải vào HF_HOME khi chạy lần đầu trên GPU server)
 ARG HF_TOKEN
 RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='facebook/VGGT-1B-Commercial', token='${HF_TOKEN}')"
 
-# 6. Copy floorplan generator, icons, file API Server chính, object_remover và handler vào thư mục space
+# 6. Copy floorplan generator, icons, file API Server chính và handler vào thư mục space
 COPY floorplan_generator /app/vggt-space/floorplan_generator
 COPY icon /app/vggt-space/icon
-COPY object_remover.py /app/vggt-space/object_remover.py
 COPY backend_api_extended_manhattan.py /app/vggt-space/backend_api_extended_manhattan.py
 COPY handler.py /app/vggt-space/handler.py
 

@@ -136,13 +136,13 @@ def extract_topdown_floorplan_polygon(
     3D point cloud (in meters).
 
     Steps:
-      1. Slice vertical wall band [slice_min_ratio..slice_max_ratio] of room height
-         (and keep vertical-normal points when normals exist).
-      2. Align XY to dominant wall orientation.
-      3. Rasterize into 2D density grid and remove sparse VGGT floating noise.
-      4. Close small doorway/window gaps and flood-fill exterior to extract
-         the exact interior room footprint (works for Rect, L, U, T, Polygon).
-      5. Simplify & orthogonalize contour into clean floorplan vertices (mm).
+      1. Use vertical wall band [slice_min_ratio..slice_max_ratio] to find the
+         dominant Manhattan wall orientation (yaw_deg).
+      2. Project ALL room points (floor + walls + ceiling) onto XY so open
+         doorways or sparse wall bands never drop whole room wings.
+      3. Rasterize into a 2D density grid, filter sparse VGGT noise, and close
+         only tiny interior pinholes (~180mm) so L/U/T notches stay crisp.
+      4. Extract largest contour, simplify, and orthogonalize into clean mm vertices.
     """
     if len(points_3d_m) < 50:
         raise RuntimeError("Point cloud has too few points for top-down projection")
@@ -153,12 +153,10 @@ def extract_topdown_floorplan_polygon(
     height_m = max(z_ceil - z_floor, 0.5)
     height_mm = height_m * 1000.0
 
-    # 1. Height slice to isolate walls and drop floor/ceiling clutter
+    # 1. Use mid-height wall slice for crisp dominant wall orientation
     z_low = z_floor + height_m * slice_min_ratio
     z_high = z_floor + height_m * slice_max_ratio
     wall_mask = (z >= z_low) & (z <= z_high)
-
-    # Also filter by vertical surface normals if available (|nz| < 0.55)
     if normals_3d is not None and len(normals_3d) == len(points_3d_m):
         vert_mask = np.abs(normals_3d[:, 2]) < 0.55
         if int((wall_mask & vert_mask).sum()) >= 300:
@@ -168,9 +166,14 @@ def extract_topdown_floorplan_polygon(
     if len(wall_pts) < 300:
         wall_pts = points_3d_m
 
-    p2d_mm = wall_pts[:, :2].astype(np.float64) * 1000.0
+    # Project ALL room points within [z_floor..z_ceil] for complete 2D room footprint
+    room_z_mask = (z >= z_floor - 0.05) & (z <= z_ceil + 0.05)
+    footprint_pts = points_3d_m[room_z_mask] if int(room_z_mask.sum()) >= 300 else points_3d_m
 
-    # Robust outlier trim (1%..99% per axis) to drop far VGGT stray points
+    p2d_mm = footprint_pts[:, :2].astype(np.float64) * 1000.0
+    wall_2d_mm = wall_pts[:, :2].astype(np.float64) * 1000.0
+
+    # Robust outlier trim (0.5%..99.5% per axis) to drop far VGGT stray points
     for axis in (0, 1):
         lo, hi = np.percentile(p2d_mm[:, axis], [0.5, 99.5])
         if hi > lo:
@@ -179,17 +182,16 @@ def extract_topdown_floorplan_polygon(
                 p2d_mm = p2d_mm[keep]
 
     # 2. Align to dominant wall orientation
-    yaw_deg = _dominant_wall_angle_deg(p2d_mm)
+    yaw_deg = _dominant_wall_angle_deg(wall_2d_mm)
     p2d_aligned = _rotate_points_2d(p2d_mm, yaw_deg)
 
-    # 3. Rasterize into 2D density grid with generous border margin for flood-fill
+    # 3. Rasterize full footprint onto 2D density grid
     margin_px = 24
     x_min, y_min = p2d_aligned.min(axis=0)
     x_max, y_max = p2d_aligned.max(axis=0)
     span_x = max(x_max - x_min, 500.0)
     span_y = max(y_max - y_min, 500.0)
 
-    # Cap max grid dimension to 1000px for speed & consistent morphology scale
     eff_res = max(grid_res_mm, max(span_x, span_y) / 900.0)
     w = int(math.ceil(span_x / eff_res)) + 2 * margin_px
     h = int(math.ceil(span_y / eff_res)) + 2 * margin_px
@@ -209,49 +211,26 @@ def extract_topdown_floorplan_polygon(
     np.add.at(density, (iy, ix), 1)
 
     nonzero = density[density > 0]
-    min_hits = max(2, int(np.percentile(nonzero, 20))) if len(nonzero) > 20 else 1
-    wall_bin = ((density >= min_hits).astype(np.uint8)) * 255
-    if int(np.count_nonzero(wall_bin)) < 40:
-        wall_bin = ((density > 0).astype(np.uint8)) * 255
+    min_hits = max(2, int(np.percentile(nonzero, 10))) if len(nonzero) > 20 else 1
+    occ = ((density >= min_hits).astype(np.uint8)) * 255
+    if int(np.count_nonzero(occ)) < 40:
+        occ = ((density > 0).astype(np.uint8)) * 255
 
-    # Remove tiny isolated specks, then progressively close doorway/window gaps
-    k_speck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    wall_bin = cv2.morphologyEx(wall_bin, cv2.MORPH_OPEN, k_speck)
+    # Close small scan-line gaps first (~180mm), then drop isolated outside specks
+    close_px = max(5, int(round(180.0 / eff_res)) | 1)
+    k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (close_px, close_px))
+    room_mask = cv2.morphologyEx(occ, cv2.MORPH_CLOSE, k_close)
 
-    room_mask = None
-    used_flood_fill = False
-    for gap_mm in (400.0, 750.0, 1050.0):
-        gap_px = max(5, int(round(gap_mm / eff_res)) | 1)
-        k_gap = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_px, gap_px))
-        wall_closed = cv2.morphologyEx(wall_bin, cv2.MORPH_CLOSE, k_gap)
+    speck_px = max(3, int(round(100.0 / eff_res)) | 1)
+    k_speck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (speck_px, speck_px))
+    room_mask = cv2.morphologyEx(room_mask, cv2.MORPH_OPEN, k_speck)
 
-        flood = wall_closed.copy()
-        ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
-        cv2.floodFill(flood, ff_mask, (0, 0), 128)
-        interior = np.where(flood == 0, 255, 0).astype(np.uint8)
-
-        # Verify enclosed interior is substantial relative to wall bounding box
-        ys_w, xs_w = np.nonzero(wall_closed)
-        bbox_area = max((int(xs_w.max() - xs_w.min()) + 1) * (int(ys_w.max() - ys_w.min()) + 1), 1)
-        if float(np.count_nonzero(interior)) / bbox_area > 0.15:
-            room_mask = cv2.bitwise_or(interior, wall_closed)
-            used_flood_fill = True
-            break
-
-    # Fallback if room has a wide open missing wall (>1m): fill convex hull of walls
-    if room_mask is None:
-        ys_w, xs_w = np.nonzero(wall_bin)
-        wall_pts_px = np.column_stack([xs_w, ys_w]).astype(np.int32)
-        room_mask = np.zeros((h, w), dtype=np.uint8)
-        if len(wall_pts_px) >= 3:
-            hull = cv2.convexHull(wall_pts_px)
-            cv2.fillPoly(room_mask, [hull], 255)
-        else:
-            room_mask = wall_bin
-
-    # Smooth small jagged protrusions while keeping true concavities
-    k_clean = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    room_mask = cv2.morphologyEx(room_mask, cv2.MORPH_OPEN, k_clean)
+    # Also fill any enclosed interior holes (e.g., center of room if floor was sparse)
+    flood = room_mask.copy()
+    ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    cv2.floodFill(flood, ff_mask, (0, 0), 128)
+    interior = np.where(flood == 0, 255, 0).astype(np.uint8)
+    room_mask = cv2.bitwise_or(room_mask, interior)
 
     contours, _ = cv2.findContours(room_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -259,30 +238,31 @@ def extract_topdown_floorplan_polygon(
 
     largest = max(contours, key=cv2.contourArea)
     peri_px = cv2.arcLength(largest, True)
-    eps_px = max(2.5, min(peri_px * 0.018, 180.0 / eff_res))
+    eps_px = max(2.0, min(peri_px * 0.012, 110.0 / eff_res))
     approx = cv2.approxPolyDP(largest, eps_px, True).reshape(-1, 2)
 
     if len(approx) < 3:
         x, y, bw, bh = cv2.boundingRect(largest)
         approx = np.array([[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]])
 
-    # Convert pixel coords back to mm
     pts_mm = np.column_stack([
         (approx[:, 0].astype(np.float64) - margin_px) * eff_res + x_min,
         (approx[:, 1].astype(np.float64) - margin_px) * eff_res + y_min,
     ])
 
-    verts_mm, min_xy = _snap_and_simplify_polygon(pts_mm)
+    verts_mm, min_xy = _snap_and_simplify_polygon(
+        pts_mm, ortho_tol_deg=18.0, min_edge_mm=180.0
+    )
     verts_aligned_mm = np.asarray(verts_mm, dtype=np.float64) + min_xy
     verts_world_m = (_rotate_points_2d(verts_aligned_mm, -yaw_deg) / 1000.0).tolist()
 
     info = {
-        "method": "topdown_wall_slice_floodfill",
+        "method": "topdown_full_footprint",
         "height_mm": float(height_mm),
-        "wall_points_used": int(len(wall_pts)),
+        "wall_points_used": int(len(p2d_mm)),
         "yaw_alignment_deg": float(yaw_deg),
         "grid_resolution_mm": float(eff_res),
-        "used_flood_fill": used_flood_fill,
+        "used_flood_fill": True,
         "vertices_count": len(verts_mm),
         "vertices_world_m": verts_world_m,
     }

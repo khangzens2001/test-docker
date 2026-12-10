@@ -608,13 +608,22 @@ def clean_room_images(
 def compute_structure_keep_masks(
     image_paths: List[str],
     target_hw: Optional[Tuple[int, int]] = None,
+    vggt_images_np: Optional[np.ndarray] = None,
+    dilate_object_px: int = 9,
 ) -> Tuple[List[Optional[np.ndarray]], dict]:
     """
     Computes pixel-level boolean masks keeping ONLY structural room surfaces
-    (wall, floor, ceiling, door, window, column) using SegFormer-b2 ADE20K.
-    Used to filter 3D points AFTER VGGT runs on original crisp photos.
+    (wall, floor, ceiling, door, window, column) directly on VGGT's preprocessed
+    view tensors (1:1 pixel alignment with world_points), combining SegFormer-b2
+    ADE20K + GroundingDINO boxes and dilating object masks so no furniture rim
+    survives in the structural point cloud.
     """
-    from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
+    from transformers import (
+        AutoImageProcessor,
+        AutoModelForSemanticSegmentation,
+        AutoModelForZeroShotObjectDetection,
+        AutoProcessor,
+    )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     masks: List[Optional[np.ndarray]] = []
@@ -623,6 +632,8 @@ def compute_structure_keep_masks(
 
     processor = None
     seg_model = None
+    gd_processor = None
+    gd_model = None
     try:
         print(f"[StructureFilter3D] Loading {SEGFORMER_MODEL_ID} on {device}...", flush=True)
         processor = AutoImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
@@ -631,12 +642,39 @@ def compute_structure_keep_masks(
         ).to(device)
         seg_model.eval()
 
+        try:
+            gd_processor = AutoProcessor.from_pretrained(GROUNDING_MODEL_ID)
+            gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                GROUNDING_MODEL_ID
+            ).to(device)
+            gd_model.eval()
+        except Exception as e:
+            print(f"[StructureFilter3D] GroundingDINO optional load skipped: {e}", flush=True)
+            gd_model = None
+
         keep_ids = list(ADE20K_STRUCTURE_KEEP_IDS)
-        for src_path in sorted(image_paths):
-            filename = Path(src_path).name
+        protect_ids = list(ADE20K_PROTECT_CLASS_IDS)
+        text_query = ". ".join(DEFAULT_REMOVAL_PROMPTS) + "."
+
+        num_views = (
+            vggt_images_np.shape[1]
+            if (vggt_images_np is not None and vggt_images_np.ndim == 5)
+            else len(image_paths)
+        )
+
+        for idx in range(num_views):
+            filename = Path(image_paths[idx]).name if idx < len(image_paths) else f"view_{idx:03d}"
             try:
-                img_pil = Image.open(src_path).convert("RGB")
-                out_hw = target_hw if target_hw is not None else (img_pil.size[1], img_pil.size[0])
+                if vggt_images_np is not None and vggt_images_np.ndim == 5:
+                    # Exact 1:1 pixel match with VGGT world_points[0, idx]
+                    arr = np.transpose(vggt_images_np[0, idx], (1, 2, 0))
+                    arr = ((arr + 1.0) * 127.5) if arr.min() < 0 else (arr * 255.0)
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                    img_pil = Image.fromarray(arr)
+                    out_hw = (arr.shape[0], arr.shape[1])
+                else:
+                    img_pil = Image.open(image_paths[idx]).convert("RGB")
+                    out_hw = target_hw if target_hw is not None else (img_pil.size[1], img_pil.size[0])
 
                 inputs = processor(images=img_pil, return_tensors="pt").to(device)
                 with torch.no_grad():
@@ -649,11 +687,50 @@ def compute_structure_keep_masks(
                     align_corners=False,
                 )
                 pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
-                keep_mask = np.isin(pred_seg, keep_ids)
+                obj_mask = (~np.isin(pred_seg, keep_ids)).astype(np.uint8) * 255
+                door_win_mask = np.isin(pred_seg, protect_ids).astype(np.uint8) * 255
 
-                # Safety guard: if < 15% of view is classified as structure, keep whole view
+                # Add GroundingDINO detections for hanging clothes, wardrobes, kitchen shelves, AC, etc.
+                if gd_model is not None:
+                    gd_in = gd_processor(images=img_pil, text=text_query, return_tensors="pt").to(device)
+                    with torch.no_grad():
+                        gd_out = gd_model(**gd_in)
+                    res = gd_processor.post_process_grounded_object_detection(
+                        gd_out,
+                        gd_in.input_ids,
+                        box_threshold=0.30,
+                        text_threshold=0.25,
+                        target_sizes=[out_hw],
+                    )[0]
+                    boxes = res.get("boxes")
+                    if boxes is not None and len(boxes) > 0:
+                        dino_box_mask = np.zeros(out_hw, dtype=np.uint8)
+                        for bx in boxes.detach().cpu().numpy():
+                            x0, y0, x1, y1 = [int(round(v)) for v in bx]
+                            x0, y0 = max(0, x0), max(0, y0)
+                            x1, y1 = min(out_hw[1], x1), min(out_hw[0], y1)
+                            if x1 > x0 and y1 > y0:
+                                dino_box_mask[y0:y1, x0:x1] = 255
+                        # Protect genuine doors/windows from rough box overlap
+                        if np.any(door_win_mask):
+                            dino_box_mask = cv2.bitwise_and(
+                                dino_box_mask, cv2.bitwise_not(door_win_mask)
+                            )
+                        obj_mask = cv2.bitwise_or(obj_mask, dino_box_mask)
+
+                # Dilate object mask so NO furniture rim pixels remain in structure points
+                if dilate_object_px > 0 and np.any(obj_mask):
+                    k = cv2.getStructuringElement(
+                        cv2.MORPH_ELLIPSE,
+                        (dilate_object_px * 2 + 1, dilate_object_px * 2 + 1),
+                    )
+                    obj_mask = cv2.dilate(obj_mask, k, iterations=1)
+                    if np.any(door_win_mask):
+                        obj_mask = cv2.bitwise_and(obj_mask, cv2.bitwise_not(door_win_mask))
+
+                keep_mask = obj_mask == 0
                 ratio = float(np.mean(keep_mask))
-                if ratio < 0.15:
+                if ratio < 0.08:
                     masks.append(None)
                 else:
                     masks.append(keep_mask)
@@ -663,7 +740,7 @@ def compute_structure_keep_masks(
                 errors.append(f"{filename}: {e}")
                 masks.append(None)
     finally:
-        del processor, seg_model
+        del processor, seg_model, gd_processor, gd_model
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -675,8 +752,8 @@ def compute_structure_keep_masks(
     )
     return masks, {
         "enabled": True,
-        "mode": "3d_structure_filter",
-        "inpainter_used": "3d_segformer_filter",
+        "mode": "3d_analytical_plane_flatten",
+        "inpainter_used": "3d_plane_flatten",
         "inpainter_error": None,
         "processed_images": len(masks),
         "avg_structure_kept_ratio": avg_kept,
