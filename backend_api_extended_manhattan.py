@@ -622,12 +622,27 @@ def run_inference_pipeline(
         clean_info["output"],
         f"ply_clean/{object_prefix}/project_point_cloud_original.ply",
     )
+    original_glb_r2 = None
+    try:
+        from floorplan_generator.core.glb_exporter import pointcloud_to_glb
+
+        orig_glb_path = os.path.join(orig_clean_dir, "project_point_cloud_original.glb")
+        orig_glb_info = pointcloud_to_glb(clean_info["output"], orig_glb_path)
+        if orig_glb_info and os.path.exists(orig_glb_path):
+            original_glb_r2 = upload_to_r2(
+                orig_glb_path,
+                f"ply_clean/{object_prefix}/project_point_cloud_original.glb",
+            )
+            print(f"[OriginalGLB] {orig_glb_info}", flush=True)
+    except Exception as exc:
+        print(f"Warning: Failed to export original GLB: {exc}", flush=True)
     try:
         os.remove(cloud_info["ply_path"])
     except OSError:
         pass
 
     clean_ply_path = os.path.join(clean_dir, "project_point_cloud_clean.ply")
+    clean_glb_path = os.path.join(clean_dir, "project_point_cloud_clean.glb")
     shutil.copy2(clean_info["output"], clean_ply_path)
 
     # 2. Extract 2D Floorplan & outer wall polygon (vertices_world_m)
@@ -682,6 +697,7 @@ def run_inference_pipeline(
         traceback.print_exc()
 
     # 3. Pure 3D Geometric RANSAC Multi-Plane Shell Segmentation & Flattening
+    clean_glb_r2 = None
     if filter_3d_structure:
         try:
             from floorplan_generator.core.hole_filler import segment_and_flatten_3d_room
@@ -689,12 +705,13 @@ def run_inference_pipeline(
             flatten_info = segment_and_flatten_3d_room(
                 ply_path=clean_ply_path,
                 vertices_world_m=verts_world,
+                output_glb_path=clean_glb_path,
                 voxel_size=clean_voxel,
             )
             print(f"[RansacFlatten3D] {flatten_info}", flush=True)
             object_removal_info = {
                 "enabled": True,
-                "mode": "3d_ransac_shell_flatten",
+                "mode": "parametric_room_shell_texture_projection",
                 "flatten_3d": flatten_info,
                 "errors": [],
             }
@@ -703,7 +720,7 @@ def run_inference_pipeline(
             traceback.print_exc()
             object_removal_info = {
                 "enabled": True,
-                "mode": "3d_ransac_shell_flatten",
+                "mode": "parametric_room_shell_texture_projection",
                 "errors": [str(exc)],
             }
 
@@ -711,8 +728,14 @@ def run_inference_pipeline(
             clean_ply_path,
             f"ply_clean/{object_prefix}/project_point_cloud_clean.ply",
         )
+        if os.path.exists(clean_glb_path):
+            clean_glb_r2 = upload_to_r2(
+                clean_glb_path,
+                f"ply_clean/{object_prefix}/project_point_cloud_clean.glb",
+            )
     else:
         clean_r2 = original_r2
+        clean_glb_r2 = original_glb_r2
 
     meta = {
         "status": "success",
@@ -751,6 +774,10 @@ def run_inference_pipeline(
         "clean_ply": clean_r2,
         "original_ply": original_r2,
         "original_ply_url": original_r2["presigned_url"],
+        "clean_glb": clean_glb_r2,
+        "original_glb": original_glb_r2,
+        "clean_glb_url": clean_glb_r2["presigned_url"] if clean_glb_r2 else None,
+        "original_glb_url": original_glb_r2["presigned_url"] if original_glb_r2 else None,
         "prediction_keys": list(predictions.keys()),
         "shape_info": prediction_shapes(predictions),
         "download_url": f"/download/{job_id}",

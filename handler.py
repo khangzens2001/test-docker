@@ -102,6 +102,8 @@ def handler(job):
         presigned_url = meta["clean_ply"]["presigned_url"]
         r2_key = meta["clean_ply"]["key"]
         orig_ply = meta.get("original_ply") or {}
+        clean_glb = meta.get("clean_glb") or {}
+        orig_glb = meta.get("original_glb") or {}
 
         return {
             "status": "success",
@@ -116,6 +118,16 @@ def handler(job):
                 "r2_key": orig_ply.get("key"),
             },
             "original_ply_url": orig_ply.get("presigned_url"),
+            "clean_glb": {
+                "presigned_url": clean_glb.get("presigned_url"),
+                "r2_key": clean_glb.get("key"),
+            } if clean_glb else None,
+            "original_glb": {
+                "presigned_url": orig_glb.get("presigned_url"),
+                "r2_key": orig_glb.get("key"),
+            } if orig_glb else None,
+            "clean_glb_url": clean_glb.get("presigned_url"),
+            "original_glb_url": orig_glb.get("presigned_url"),
             "room_metrics": meta.get("room_metrics"),
             "floorplan_files": meta.get("floorplan_files", {}),
             "alignment": meta.get("alignment"),
