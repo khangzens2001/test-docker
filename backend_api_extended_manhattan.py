@@ -304,7 +304,7 @@ def detect_manhattan_yaw(points: np.ndarray, up_axis: int, max_sample: int = 220
     return best_angle
 
 
-def align_clean_ply_to_manhattan(path: str) -> dict:
+def align_clean_ply_to_manhattan(path: str, extra_points: Optional[np.ndarray] = None) -> dict:
     clean_path = Path(path)
     pcd = o3d.io.read_point_cloud(str(clean_path))
     if pcd.is_empty():
@@ -329,11 +329,16 @@ def align_clean_ply_to_manhattan(path: str) -> dict:
     floor_z = float(np.percentile(aligned[:, 2], 2))
     aligned[:, 2] -= floor_z
 
+    combined_rotation = z_up_rotation @ yaw_rotation @ level_rotation
+    extra_aligned = None
+    if extra_points is not None and len(extra_points) > 0:
+        extra_aligned = (np.asarray(extra_points, dtype=np.float64) - center) @ combined_rotation.T + center
+        extra_aligned[:, 2] -= floor_z
+
     # Overwrite the clean file so there is only one final PLY artifact.
     pcd.points = o3d.utility.Vector3dVector(aligned)
     if pcd.has_normals():
         normals = np.asarray(pcd.normals)
-        combined_rotation = z_up_rotation @ yaw_rotation @ level_rotation
         pcd.normals = o3d.utility.Vector3dVector(normals @ combined_rotation.T)
     if not o3d.io.write_point_cloud(str(clean_path), pcd, write_ascii=False, compressed=False):
         raise RuntimeError(f"Could not write Manhattan-aligned point cloud: {clean_path}")
@@ -355,6 +360,8 @@ def align_clean_ply_to_manhattan(path: str) -> dict:
     report_path = clean_path.with_name(f"{clean_path.stem}_alignment.json")
     report_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
     info["report_path"] = str(report_path)
+    if extra_aligned is not None:
+        info["_extra_aligned"] = extra_aligned
     return info
 
 
@@ -405,13 +412,15 @@ def export_point_cloud(
     max_points: int,
     hard_max_points: int,
     keep_masks: Optional[List[Optional[np.ndarray]]] = None,
+    ply_filename: str = "project_point_cloud.ply",
+    save_npz: bool = True,
 ) -> dict:
     max_points = min(int(max_points), int(hard_max_points), DEFAULT_HARD_MAX_POINTS)
     world_points = tensor_to_numpy(predictions["world_points"])
     world_conf = tensor_to_numpy(predictions["world_points_conf"])
     images = tensor_to_numpy(predictions["images"])
 
-    pts_all, rgb_all, conf_all = [], [], []
+    pts_all, rgb_all, conf_all, obj_pts_all = [], [], [], []
     per_view = {}
     for view_idx in range(world_points.shape[1]):
         pts = world_points[0, view_idx]
@@ -419,13 +428,17 @@ def export_point_cloud(
         img = np.transpose(images[0, view_idx], (1, 2, 0))
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
-        mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+        base_mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+        mask = base_mask
         if keep_masks is not None and view_idx < len(keep_masks) and keep_masks[view_idx] is not None:
             km = keep_masks[view_idx]
             if km.shape[:2] != mask.shape[:2]:
                 import cv2
                 km = cv2.resize(km.astype(np.uint8), (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-            mask = mask & km
+            mask = base_mask & km
+            obj_mask = base_mask & (~km)
+            if np.any(obj_mask):
+                obj_pts_all.append(pts[obj_mask])
         name = image_names[view_idx] if view_idx < len(image_names) else f"view_{view_idx:03d}.jpg"
         safe_key = name.replace(".", "_").replace("/", "_").replace(" ", "_")
         per_view[f"view_points__{safe_key}"] = pts.astype(np.float32)
@@ -450,17 +463,29 @@ def export_point_cloud(
         points, colors, conf = points[idx], colors[idx], conf[idx]
 
     npz_path = os.path.join(out_dir, "project_point_cloud.npz")
-    ply_path = os.path.join(out_dir, "project_point_cloud.ply")
-    np.savez_compressed(
-        npz_path,
-        points=points,
-        colors=colors,
-        confidence=conf,
-        image_names=np.array(image_names),
-        **per_view,
-    )
+    ply_path = os.path.join(out_dir, ply_filename)
+    if save_npz:
+        np.savez_compressed(
+            npz_path,
+            points=points,
+            colors=colors,
+            confidence=conf,
+            image_names=np.array(image_names),
+            **per_view,
+        )
     write_binary_ply(ply_path, points, colors)
-    return {"num_points": int(len(points)), "npz_path": npz_path, "ply_path": ply_path, "max_points": int(max_points)}
+    excluded_points = (
+        np.concatenate(obj_pts_all, axis=0).astype(np.float32)
+        if obj_pts_all
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    return {
+        "num_points": int(len(points)),
+        "npz_path": npz_path,
+        "ply_path": ply_path,
+        "max_points": int(max_points),
+        "excluded_points": excluded_points,
+    }
 
 
 def prediction_shapes(predictions) -> dict:
@@ -577,38 +602,89 @@ def run_inference_pipeline(
         )
 
     image_names = [os.path.basename(p) for p in image_paths]
-    cloud_info = export_point_cloud(
+    clean_dir = os.path.join(out_dir, "clean")
+    object_prefix = f"{safe_object_part(batch_id)}/{job_id}"
+
+    # 1. Export, clean, align, and upload ORIGINAL (unfiltered) PLY
+    orig_cloud_info = export_point_cloud(
         predictions,
         image_names,
         out_dir,
         conf_threshold,
         max_points,
         hard_max_points,
-        keep_masks=keep_masks,
+        keep_masks=None,
+        ply_filename="project_point_cloud_original_raw.ply",
+        save_npz=False,
     )
-    clean_dir = os.path.join(out_dir, "clean")
-    clean_info = clean_ply_file(
-        cloud_info["ply_path"],
-        clean_dir,
+    orig_clean_dir = os.path.join(out_dir, "clean_original")
+    orig_clean_info = clean_ply_file(
+        orig_cloud_info["ply_path"],
+        orig_clean_dir,
         clean_voxel,
         clean_stat_neighbors,
         clean_stat_std,
     )
-
-    alignment_info = align_clean_ply_to_manhattan(clean_info["output"])
-
-    object_prefix = f"{safe_object_part(batch_id)}/{job_id}"
+    orig_alignment_info = align_clean_ply_to_manhattan(orig_clean_info["output"])
+    original_r2 = upload_to_r2(
+        orig_clean_info["output"],
+        f"ply_clean/{object_prefix}/project_point_cloud_original.ply",
+    )
     try:
-        os.remove(cloud_info["ply_path"])
+        os.remove(orig_cloud_info["ply_path"])
     except OSError:
         pass
+
+    # 2. Export, clean, and align FILTERED (structure-only) PLY if enabled
+    if filter_3d_structure and keep_masks is not None:
+        cloud_info = export_point_cloud(
+            predictions,
+            image_names,
+            out_dir,
+            conf_threshold,
+            max_points,
+            hard_max_points,
+            keep_masks=keep_masks,
+            ply_filename="project_point_cloud.ply",
+            save_npz=True,
+        )
+        clean_info = clean_ply_file(
+            cloud_info["ply_path"],
+            clean_dir,
+            clean_voxel,
+            clean_stat_neighbors,
+            clean_stat_std,
+        )
+        alignment_info = align_clean_ply_to_manhattan(
+            clean_info["output"],
+            extra_points=cloud_info.get("excluded_points"),
+        )
+        obj_aligned = alignment_info.pop("_extra_aligned", None)
+        if obj_aligned is not None and len(obj_aligned) > 0:
+            from floorplan_generator.core.hole_filler import flatten_objects_onto_structure
+
+            flatten_info = flatten_objects_onto_structure(
+                struct_ply_path=clean_info["output"],
+                obj_points=obj_aligned,
+                voxel_size=clean_voxel,
+            )
+            print(f"[Flatten3D] {flatten_info}", flush=True)
+            if object_removal_info is not None:
+                object_removal_info["flatten_3d"] = flatten_info
+        try:
+            os.remove(cloud_info["ply_path"])
+        except OSError:
+            pass
+    else:
+        cloud_info = orig_cloud_info
+        clean_info = orig_clean_info
+        alignment_info = orig_alignment_info
 
     # ── 3D to 2D Floorplan & Room Metrics Extraction ──
     room_metrics = None
     floorplan_files = {}
     try:
         from floorplan_generator.main import generate_floorplan_from_ply
-        from floorplan_generator.core.hole_filler import fill_3d_structure_holes
 
         fp_result = generate_floorplan_from_ply(
             pointcloud_path=clean_info["output"],
@@ -624,23 +700,6 @@ def run_inference_pipeline(
         room_metrics = fp_result.get("metrics")
         fp_files = fp_result.get("files", {})
 
-        # Fill floor & wall holes left by 3D object filtering before uploading PLY
-        if filter_3d_structure and isinstance(room_metrics, dict):
-            topdown_meta = (
-                room_metrics.get("projection_cleaning", {}).get("topdown", {})
-            )
-            verts_world = topdown_meta.get("vertices_world_m")
-            h_mm = room_metrics.get("height_mm", 0)
-            if verts_world and h_mm > 100:
-                fill_info = fill_3d_structure_holes(
-                    ply_path=clean_info["output"],
-                    vertices_world_m=verts_world,
-                    height_mm=float(h_mm),
-                )
-                print(f"[HoleFiller3D] {fill_info}", flush=True)
-                if object_removal_info is not None:
-                    object_removal_info["hole_filling"] = fill_info
-
         # Upload metrics.json only (drawings are rendered client-side in the app)
         if fp_files.get("metrics_json") and os.path.exists(fp_files["metrics_json"]):
             floorplan_files["metrics_json"] = upload_to_r2(
@@ -650,10 +709,13 @@ def run_inference_pipeline(
         print(f"Warning: Failed to extract 2D floorplan metrics on AI server: {exc}")
         traceback.print_exc()
 
-    clean_r2 = upload_to_r2(
-        clean_info["output"],
-        f"ply_clean/{object_prefix}/project_point_cloud_clean.ply",
-    )
+    if filter_3d_structure and keep_masks is not None:
+        clean_r2 = upload_to_r2(
+            clean_info["output"],
+            f"ply_clean/{object_prefix}/project_point_cloud_clean.ply",
+        )
+    else:
+        clean_r2 = original_r2
 
     meta = {
         "status": "success",
@@ -690,6 +752,8 @@ def run_inference_pipeline(
             "expires_days": round(R2_PRESIGN_EXPIRES / 86400, 2),
         },
         "clean_ply": clean_r2,
+        "original_ply": original_r2,
+        "original_ply_url": original_r2["presigned_url"],
         "prediction_keys": list(predictions.keys()),
         "shape_info": prediction_shapes(predictions),
         "download_url": f"/download/{job_id}",

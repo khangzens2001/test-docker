@@ -101,6 +101,7 @@ def handler(job):
 
         presigned_url = meta["clean_ply"]["presigned_url"]
         r2_key = meta["clean_ply"]["key"]
+        orig_ply = meta.get("original_ply") or {}
 
         return {
             "status": "success",
@@ -110,6 +111,11 @@ def handler(job):
                 "presigned_url": presigned_url,
                 "r2_key": r2_key
             },
+            "original_ply": {
+                "presigned_url": orig_ply.get("presigned_url"),
+                "r2_key": orig_ply.get("key"),
+            },
+            "original_ply_url": orig_ply.get("presigned_url"),
             "room_metrics": meta.get("room_metrics"),
             "floorplan_files": meta.get("floorplan_files", {}),
             "alignment": meta.get("alignment"),
