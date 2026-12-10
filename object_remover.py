@@ -1,5 +1,6 @@
 import gc
 import os
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -83,6 +84,10 @@ GROUNDING_MODEL_ID = os.getenv(
     "IDEA-Research/grounding-dino-tiny",
 )
 SAM_MODEL_ID = os.getenv("SAM_MODEL", "facebook/sam-vit-base")
+POWERPAINT_MODEL_ID = os.getenv(
+    "POWERPAINT_MODEL",
+    "Sanster/PowerPaint-v1-stable-diffusion-inpainting",
+)
 SD_INPAINT_MODEL_ID = os.getenv(
     "SD_INPAINT_MODEL",
     "stable-diffusion-v1-5/stable-diffusion-inpainting",
@@ -90,7 +95,7 @@ SD_INPAINT_MODEL_ID = os.getenv(
 
 INPAINT_PROMPT = (
     "empty unfurnished room interior, clean bare painted wall, clean flat bare floor, "
-    "sharp wall and floor intersection, realistic architectural photo, no furniture"
+    "sharp wall and floor intersection"
 )
 INPAINT_NEGATIVE_PROMPT = (
     "furniture, bed, cabinet, wardrobe, table, chair, sofa, refrigerator, "
@@ -239,11 +244,42 @@ class RoomObjectRemover:
 
     def _load_inpainter(self):
         if self._sd_pipe is None:
+            sd_dtype = torch.float16 if self.device == "cuda" else torch.float32
+            # 1. Try PowerPaint-v1 (dedicated Object Removal model using P_ctxt / P_obj tokens)
+            try:
+                from huggingface_hub import snapshot_download
+
+                print(f"[ObjectRemover] Loading {POWERPAINT_MODEL_ID} on {self.device}...", flush=True)
+                local_pp_dir = snapshot_download(repo_id=POWERPAINT_MODEL_ID)
+                if local_pp_dir not in sys.path:
+                    sys.path.insert(0, local_pp_dir)
+
+                from pipeline_PowerPaint import StableDiffusionInpaintPipeline as PowerPaintPipeline
+                from power_paint_tokenizer import PowerPaintTokenizer
+
+                pipe = PowerPaintPipeline.from_pretrained(
+                    local_pp_dir,
+                    torch_dtype=sd_dtype,
+                    safety_checker=None,
+                    variant="fp16" if self.device == "cuda" else None,
+                )
+                pipe.tokenizer = PowerPaintTokenizer(pipe.tokenizer)
+                pipe = pipe.to(self.device)
+                pipe.enable_attention_slicing()
+                self._sd_pipe = pipe
+                self.inpainter_used = "powerpaint_v1_obj_removal"
+                print("[ObjectRemover] PowerPaint-v1 Object Removal loaded.", flush=True)
+                return
+            except Exception as e:
+                import traceback
+                self.inpainter_error = f"PowerPaint: {e}\n{traceback.format_exc()}"
+                print(f"[ObjectRemover] PowerPaint unavailable ({e}), trying SD1.5...", flush=True)
+
+            # 2. Fallback to SD 1.5 Inpainting
             try:
                 from diffusers import DPMSolverMultistepScheduler, StableDiffusionInpaintPipeline
 
                 print(f"[ObjectRemover] Loading {SD_INPAINT_MODEL_ID} on {self.device}...", flush=True)
-                sd_dtype = torch.float16 if self.device == "cuda" else torch.float32
                 pipe = StableDiffusionInpaintPipeline.from_pretrained(
                     SD_INPAINT_MODEL_ID,
                     torch_dtype=sd_dtype,
@@ -258,7 +294,7 @@ class RoomObjectRemover:
                 print("[ObjectRemover] Stable Diffusion 1.5 Inpainting loaded.", flush=True)
             except Exception as e:
                 import traceback
-                self.inpainter_error = f"{e}\n{traceback.format_exc()}"
+                self.inpainter_error = f"{self.inpainter_error or ''}\nSD15: {e}\n{traceback.format_exc()}"
                 print(f"[ObjectRemover] SD Inpainting unavailable ({e}), falling back to LaMa/OpenCV.", flush=True)
                 self._sd_pipe = False
 
@@ -378,18 +414,35 @@ class RoomObjectRemover:
 
             generator = torch.Generator(device=self.device).manual_seed(42)
             with torch.inference_mode():
-                out_pil = self._sd_pipe(
-                    prompt=INPAINT_PROMPT,
-                    negative_prompt=INPAINT_NEGATIVE_PROMPT,
-                    image=img_resized,
-                    mask_image=mask_resized,
-                    width=inf_w,
-                    height=inf_h,
-                    num_inference_steps=24,
-                    guidance_scale=7.5,
-                    strength=1.0,
-                    generator=generator,
-                ).images[0]
+                if self.inpainter_used == "powerpaint_v1_obj_removal":
+                    out_pil = self._sd_pipe(
+                        promptA=f"{INPAINT_PROMPT} P_ctxt",
+                        promptB=f"{INPAINT_PROMPT} P_ctxt",
+                        tradoff=1.0,
+                        tradoff_nag=1.0,
+                        negative_promptA=f"{INPAINT_NEGATIVE_PROMPT} P_obj",
+                        negative_promptB=f"{INPAINT_NEGATIVE_PROMPT} P_obj",
+                        image=img_resized,
+                        mask_image=mask_resized.convert("RGB"),
+                        width=inf_w,
+                        height=inf_h,
+                        guidance_scale=7.5,
+                        num_inference_steps=25,
+                        generator=generator,
+                    ).images[0]
+                else:
+                    out_pil = self._sd_pipe(
+                        prompt=INPAINT_PROMPT,
+                        negative_prompt=INPAINT_NEGATIVE_PROMPT,
+                        image=img_resized,
+                        mask_image=mask_resized,
+                        width=inf_w,
+                        height=inf_h,
+                        num_inference_steps=24,
+                        guidance_scale=7.5,
+                        strength=1.0,
+                        generator=generator,
+                    ).images[0]
 
             out_full = out_pil.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
             soft_mask = cv2.GaussianBlur(mask_u8, (9, 9), 0).astype(np.float32) / 255.0
