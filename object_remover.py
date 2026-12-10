@@ -65,7 +65,7 @@ ADE20K_REMOVE_CLASS_IDS: Set[int] = {
     144,  # appliance
 }
 
-# Complementary open-vocab prompts (excluding "glass"/"mirror" so glass doors aren't hit)
+# Complementary open-vocab prompts to catch clutter, hanging clothes, kitchen shelves, wardrobes, etc.
 DEFAULT_REMOVAL_PROMPTS: List[str] = [
     "air conditioner",
     "wardrobe",
@@ -73,6 +73,18 @@ DEFAULT_REMOVAL_PROMPTS: List[str] = [
     "refrigerator",
     "bed",
     "sofa",
+    "kitchen shelf",
+    "range hood",
+    "hanging clothes",
+    "clothes",
+    "towel",
+    "shoes",
+    "bag",
+    "bottle",
+    "cup",
+    "helmet",
+    "appliance",
+    "person",
 ]
 
 SEGFORMER_MODEL_ID = os.getenv(
@@ -93,13 +105,11 @@ SD_INPAINT_MODEL_ID = os.getenv(
     "stable-diffusion-v1-5/stable-diffusion-inpainting",
 )
 
-INPAINT_PROMPT = (
-    "empty unfurnished room interior, clean bare painted wall, clean flat bare floor, "
-    "sharp wall and floor intersection"
-)
+INPAINT_PROMPT = "plain bare wall and flat bare floor"
 INPAINT_NEGATIVE_PROMPT = (
-    "furniture, bed, cabinet, wardrobe, table, chair, sofa, refrigerator, "
-    "television, mirror, curtain, person, clutter, blurry, smudge, patch, artifacts"
+    "object, furniture, bed, cabinet, wardrobe, table, chair, sofa, refrigerator, "
+    "plant, flowerpot, bush, tree, vase, clothes, hanger, shoes, bag, bottle, cup, "
+    "pot, shelf, appliance, television, mirror, curtain, person, clutter, artifacts"
 )
 
 
@@ -415,9 +425,10 @@ class RoomObjectRemover:
             generator = torch.Generator(device=self.device).manual_seed(42)
             with torch.inference_mode():
                 if self.inpainter_used == "powerpaint_v1_obj_removal":
+                    # Official PowerPaint object-removal uses pure P_ctxt / P_obj tokens
                     out_pil = self._sd_pipe(
-                        promptA=f"{INPAINT_PROMPT} P_ctxt",
-                        promptB=f"{INPAINT_PROMPT} P_ctxt",
+                        promptA="P_ctxt",
+                        promptB="P_ctxt",
                         tradoff=1.0,
                         tradoff_nag=1.0,
                         negative_promptA=f"{INPAINT_NEGATIVE_PROMPT} P_obj",
@@ -476,9 +487,9 @@ def clean_room_images(
     image_paths: List[str],
     output_dir: str,
     prompts: Optional[List[str]] = None,
-    box_threshold: float = 0.40,
-    text_threshold: float = 0.32,
-    mask_dilate_px: int = 18,
+    box_threshold: float = 0.28,
+    text_threshold: float = 0.24,
+    mask_dilate_px: int = 16,
 ) -> Tuple[List[str], dict]:
     """
     Two-phase room cleaning:
