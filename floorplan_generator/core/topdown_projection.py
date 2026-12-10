@@ -55,13 +55,13 @@ def _snap_and_simplify_polygon(
     pts_mm: np.ndarray,
     ortho_tol_deg: float = 15.0,
     min_edge_mm: float = 220.0,
-) -> List[List[float]]:
+) -> Tuple[List[List[float]], np.ndarray]:
     """
     Snaps nearly-axis-aligned edges to exact horizontal/vertical lines,
     merges collinear segments, and drops tiny noise edges.
     """
     if len(pts_mm) < 3:
-        return [[float(x), float(y)] for x, y in pts_mm]
+        return [[float(x), float(y)] for x, y in pts_mm], np.zeros(2, dtype=np.float64)
 
     verts = [[float(x), float(y)] for x, y in pts_mm]
 
@@ -121,7 +121,7 @@ def _snap_and_simplify_polygon(
     arr = np.asarray(verts, dtype=np.float64)
     min_xy = arr.min(axis=0)
     arr -= min_xy
-    return [[round(float(x), 1), round(float(y), 1)] for x, y in arr]
+    return [[round(float(x), 1), round(float(y), 1)] for x, y in arr], min_xy
 
 
 def extract_topdown_floorplan_polygon(
@@ -272,7 +272,9 @@ def extract_topdown_floorplan_polygon(
         (approx[:, 1].astype(np.float64) - margin_px) * eff_res + y_min,
     ])
 
-    verts_mm = _snap_and_simplify_polygon(pts_mm)
+    verts_mm, min_xy = _snap_and_simplify_polygon(pts_mm)
+    verts_aligned_mm = np.asarray(verts_mm, dtype=np.float64) + min_xy
+    verts_world_m = (_rotate_points_2d(verts_aligned_mm, -yaw_deg) / 1000.0).tolist()
 
     info = {
         "method": "topdown_wall_slice_floodfill",
@@ -282,5 +284,6 @@ def extract_topdown_floorplan_polygon(
         "grid_resolution_mm": float(eff_res),
         "used_flood_fill": used_flood_fill,
         "vertices_count": len(verts_mm),
+        "vertices_world_m": verts_world_m,
     }
     return verts_mm, p2d_aligned, info

@@ -9,6 +9,10 @@ import numpy as np
 import torch
 from PIL import Image
 
+# ADE20K structural classes to KEEP in the 3D point cloud:
+# 0: wall, 3: floor, 5: ceiling, 8: windowpane, 14: door, 42: column/pillar
+ADE20K_STRUCTURE_KEEP_IDS: Set[int] = {0, 3, 5, 8, 14, 42}
+
 # ADE20K classes that must NEVER be masked or overwritten (doors & windows)
 ADE20K_PROTECT_CLASS_IDS: Set[int] = {
     8,    # windowpane
@@ -597,5 +601,85 @@ def clean_room_images(
         "inpainter_error": remover.inpainter_error,
         "processed_images": len(cleaned_paths),
         "removed_instances": total_removed,
+        "errors": errors,
+    }
+
+
+def compute_structure_keep_masks(
+    image_paths: List[str],
+    target_hw: Optional[Tuple[int, int]] = None,
+) -> Tuple[List[Optional[np.ndarray]], dict]:
+    """
+    Computes pixel-level boolean masks keeping ONLY structural room surfaces
+    (wall, floor, ceiling, door, window, column) using SegFormer-b2 ADE20K.
+    Used to filter 3D points AFTER VGGT runs on original crisp photos.
+    """
+    from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    masks: List[Optional[np.ndarray]] = []
+    errors: List[str] = []
+    kept_ratios: List[float] = []
+
+    processor = None
+    seg_model = None
+    try:
+        print(f"[StructureFilter3D] Loading {SEGFORMER_MODEL_ID} on {device}...", flush=True)
+        processor = AutoImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
+        seg_model = AutoModelForSemanticSegmentation.from_pretrained(
+            SEGFORMER_MODEL_ID
+        ).to(device)
+        seg_model.eval()
+
+        keep_ids = list(ADE20K_STRUCTURE_KEEP_IDS)
+        for src_path in sorted(image_paths):
+            filename = Path(src_path).name
+            try:
+                img_pil = Image.open(src_path).convert("RGB")
+                out_hw = target_hw if target_hw is not None else (img_pil.size[1], img_pil.size[0])
+
+                inputs = processor(images=img_pil, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    outputs = seg_model(**inputs)
+
+                logits = torch.nn.functional.interpolate(
+                    outputs.logits,
+                    size=out_hw,
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
+                keep_mask = np.isin(pred_seg, keep_ids)
+
+                # Safety guard: if < 15% of view is classified as structure, keep whole view
+                ratio = float(np.mean(keep_mask))
+                if ratio < 0.15:
+                    masks.append(None)
+                else:
+                    masks.append(keep_mask)
+                    kept_ratios.append(ratio)
+            except Exception as e:
+                print(f"[StructureFilter3D] ERROR on {filename}: {e}", flush=True)
+                errors.append(f"{filename}: {e}")
+                masks.append(None)
+    finally:
+        del processor, seg_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    avg_kept = round(float(np.mean(kept_ratios)), 4) if kept_ratios else 1.0
+    print(
+        f"[StructureFilter3D] Processed {len(masks)} views, avg_structure_kept={avg_kept}",
+        flush=True,
+    )
+    return masks, {
+        "enabled": True,
+        "mode": "3d_structure_filter",
+        "inpainter_used": "3d_segformer_filter",
+        "inpainter_error": None,
+        "processed_images": len(masks),
+        "avg_structure_kept_ratio": avg_kept,
+        "removed_instances": len(masks),
         "errors": errors,
     }

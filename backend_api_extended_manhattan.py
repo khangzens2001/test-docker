@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from vggt.models.vggt import VGGT
 from vggt.utils.load_fn import load_and_preprocess_images
-from object_remover import clean_room_images
+from object_remover import compute_structure_keep_masks
 
 
 APP_NAME = "VGGT Room3D Extended Backend"
@@ -397,7 +397,15 @@ def write_binary_ply(path: str, points: np.ndarray, colors: np.ndarray) -> None:
         vertex.tofile(f)
 
 
-def export_point_cloud(predictions, image_names: list[str], out_dir: str, conf_threshold: float, max_points: int, hard_max_points: int) -> dict:
+def export_point_cloud(
+    predictions,
+    image_names: list[str],
+    out_dir: str,
+    conf_threshold: float,
+    max_points: int,
+    hard_max_points: int,
+    keep_masks: Optional[List[Optional[np.ndarray]]] = None,
+) -> dict:
     max_points = min(int(max_points), int(hard_max_points), DEFAULT_HARD_MAX_POINTS)
     world_points = tensor_to_numpy(predictions["world_points"])
     world_conf = tensor_to_numpy(predictions["world_points_conf"])
@@ -412,6 +420,12 @@ def export_point_cloud(predictions, image_names: list[str], out_dir: str, conf_t
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
         mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+        if keep_masks is not None and view_idx < len(keep_masks) and keep_masks[view_idx] is not None:
+            km = keep_masks[view_idx]
+            if km.shape[:2] != mask.shape[:2]:
+                import cv2
+                km = cv2.resize(km.astype(np.uint8), (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+            mask = mask & km
         name = image_names[view_idx] if view_idx < len(image_names) else f"view_{view_idx:03d}.jpg"
         safe_key = name.replace(".", "_").replace("/", "_").replace(" ", "_")
         per_view[f"view_points__{safe_key}"] = pts.astype(np.float32)
@@ -529,6 +543,7 @@ def run_inference_pipeline(
     out_dir: str,
     object_removal_info: Optional[dict] = None,
     cleaned_image_urls: Optional[List[str]] = None,
+    filter_3d_structure: bool = False,
 ) -> dict:
     image_paths = sorted(image_paths)
     if max_images is not None and max_images > 0 and len(image_paths) > max_images:
@@ -550,8 +565,27 @@ def run_inference_pipeline(
             predictions = m(images)
 
     torch.save(predictions, os.path.join(out_dir, "predictions.pt"))
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+    keep_masks = None
+    if filter_3d_structure:
+        h_v, w_v = predictions["world_points"].shape[2], predictions["world_points"].shape[3]
+        keep_masks, object_removal_info = compute_structure_keep_masks(
+            image_paths=image_paths,
+            target_hw=(h_v, w_v),
+        )
+
     image_names = [os.path.basename(p) for p in image_paths]
-    cloud_info = export_point_cloud(predictions, image_names, out_dir, conf_threshold, max_points, hard_max_points)
+    cloud_info = export_point_cloud(
+        predictions,
+        image_names,
+        out_dir,
+        conf_threshold,
+        max_points,
+        hard_max_points,
+        keep_masks=keep_masks,
+    )
     clean_dir = os.path.join(out_dir, "clean")
     clean_info = clean_ply_file(
         cloud_info["ply_path"],
@@ -564,7 +598,6 @@ def run_inference_pipeline(
     alignment_info = align_clean_ply_to_manhattan(clean_info["output"])
 
     object_prefix = f"{safe_object_part(batch_id)}/{job_id}"
-    clean_r2 = upload_to_r2(clean_info["output"], f"ply_clean/{object_prefix}/project_point_cloud_clean.ply")
     try:
         os.remove(cloud_info["ply_path"])
     except OSError:
@@ -575,6 +608,8 @@ def run_inference_pipeline(
     floorplan_files = {}
     try:
         from floorplan_generator.main import generate_floorplan_from_ply
+        from floorplan_generator.core.hole_filler import fill_3d_structure_holes
+
         fp_result = generate_floorplan_from_ply(
             pointcloud_path=clean_info["output"],
             output_dir=clean_dir,
@@ -589,6 +624,23 @@ def run_inference_pipeline(
         room_metrics = fp_result.get("metrics")
         fp_files = fp_result.get("files", {})
 
+        # Fill floor & wall holes left by 3D object filtering before uploading PLY
+        if filter_3d_structure and isinstance(room_metrics, dict):
+            topdown_meta = (
+                room_metrics.get("projection_cleaning", {}).get("topdown", {})
+            )
+            verts_world = topdown_meta.get("vertices_world_m")
+            h_mm = room_metrics.get("height_mm", 0)
+            if verts_world and h_mm > 100:
+                fill_info = fill_3d_structure_holes(
+                    ply_path=clean_info["output"],
+                    vertices_world_m=verts_world,
+                    height_mm=float(h_mm),
+                )
+                print(f"[HoleFiller3D] {fill_info}", flush=True)
+                if object_removal_info is not None:
+                    object_removal_info["hole_filling"] = fill_info
+
         # Upload metrics.json only (drawings are rendered client-side in the app)
         if fp_files.get("metrics_json") and os.path.exists(fp_files["metrics_json"]):
             floorplan_files["metrics_json"] = upload_to_r2(
@@ -597,6 +649,11 @@ def run_inference_pipeline(
     except Exception as exc:
         print(f"Warning: Failed to extract 2D floorplan metrics on AI server: {exc}")
         traceback.print_exc()
+
+    clean_r2 = upload_to_r2(
+        clean_info["output"],
+        f"ply_clean/{object_prefix}/project_point_cloud_clean.ply",
+    )
 
     meta = {
         "status": "success",
@@ -775,17 +832,6 @@ async def predict_zip_url(req: ZipUrlRequest):
         if not image_paths:
             return JSONResponse(status_code=400, content={"status": "error", "error": "No valid images found in the zip file"})
 
-        object_removal_info = {"enabled": False}
-        cleaned_image_urls: List[str] = []
-        if req.remove_objects:
-            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
-            image_paths, object_removal_info = clean_room_images(
-                image_paths=image_paths,
-                output_dir=cleaned_img_dir,
-                prompts=req.removal_prompts,
-            )
-            cleaned_image_urls = upload_cleaned_images_to_r2(image_paths, req.batch_id, job_id)
-
         meta = run_inference_pipeline(
             image_paths=image_paths,
             batch_id=req.batch_id,
@@ -801,8 +847,7 @@ async def predict_zip_url(req: ZipUrlRequest):
             job_dir=job_dir,
             img_dir=img_dir,
             out_dir=out_dir,
-            object_removal_info=object_removal_info,
-            cleaned_image_urls=cleaned_image_urls,
+            filter_3d_structure=req.remove_objects,
         )
         return meta
     except Exception as e:
@@ -842,14 +887,6 @@ async def predict_zip_url_form(
         if not image_paths:
             return JSONResponse(status_code=400, content={"status": "error", "error": "No valid images found in the zip file"})
 
-        object_removal_info = {"enabled": False}
-        if remove_objects:
-            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
-            image_paths, object_removal_info = clean_room_images(
-                image_paths=image_paths,
-                output_dir=cleaned_img_dir,
-            )
-
         meta = run_inference_pipeline(
             image_paths=image_paths,
             batch_id=batch_id,
@@ -865,7 +902,7 @@ async def predict_zip_url_form(
             job_dir=job_dir,
             img_dir=img_dir,
             out_dir=out_dir,
-            object_removal_info=object_removal_info,
+            filter_3d_structure=remove_objects,
         )
         return meta
     except Exception as e:

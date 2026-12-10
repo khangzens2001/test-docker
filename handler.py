@@ -7,7 +7,6 @@ import numpy as np
 import runpod
 import torch
 from vggt.models.vggt import VGGT
-from object_remover import clean_room_images
 
 # Define global constants matching backend
 MODEL_ID = "facebook/VGGT-1B-Commercial"
@@ -80,20 +79,8 @@ def handler(job):
                 image_paths = [image_paths[i] for i in idx]
                 print(f"--> Subsampled {len(idx)} evenly-spaced views for {total_vram_gb:.1f}GB GPU", flush=True)
 
-        object_removal_info = {"enabled": False}
-        cleaned_image_urls = []
-        if remove_objects:
-            cleaned_img_dir = os.path.join(job_dir, "images_cleaned")
-            image_paths, object_removal_info = clean_room_images(
-                image_paths=image_paths,
-                output_dir=cleaned_img_dir,
-                prompts=removal_prompts,
-            )
-            cleaned_image_urls = backend_api_extended_manhattan.upload_cleaned_images_to_r2(
-                image_paths, batch_id, job_id
-            )
-
-        # Run the backend inference and R2 upload pipeline
+        # Run VGGT on original crisp photos, then filter 3D points to keep ONLY
+        # walls, floor, ceiling, doors, and windows (no 2D inpainting artifacts).
         meta = backend_api_extended_manhattan.run_inference_pipeline(
             image_paths=image_paths,
             batch_id=batch_id,
@@ -109,8 +96,7 @@ def handler(job):
             job_dir=job_dir,
             img_dir=img_dir,
             out_dir=out_dir,
-            object_removal_info=object_removal_info,
-            cleaned_image_urls=cleaned_image_urls,
+            filter_3d_structure=remove_objects,
         )
 
         presigned_url = meta["clean_ply"]["presigned_url"]
@@ -127,8 +113,8 @@ def handler(job):
             "room_metrics": meta.get("room_metrics"),
             "floorplan_files": meta.get("floorplan_files", {}),
             "alignment": meta.get("alignment"),
-            "object_removal": object_removal_info,
-            "cleaned_image_urls": cleaned_image_urls,
+            "object_removal": meta.get("object_removal", {"enabled": False}),
+            "cleaned_image_urls": [],
         }
 
     except Exception as e:
