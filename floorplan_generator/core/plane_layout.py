@@ -314,33 +314,28 @@ def refine_room_metrics_with_planes(ply_path: str, room_metrics: Dict) -> Tuple[
     if len(wall_planes) < 3:
         return room_metrics, verts_world
 
-    corners, corner_src = compute_plane_corners(wall_planes)
-    orig_poly = np.asarray(verts_world, dtype=np.float64)
-    area_ratio = _polygon_area(corners) / max(_polygon_area(orig_poly), 1e-9)
-    if not (0.6 <= area_ratio <= 1.4) or not _is_simple_polygon(corners):
-        room_metrics = dict(room_metrics)
-        room_metrics["plane_layout"] = {
-            "applied": False,
-            "reason": "invalid_plane_polygon",
-            "area_ratio": float(area_ratio),
-        }
-        return room_metrics, verts_world
-
     z_floor, z_ceil = planes["z_floor"], planes["z_ceil"]
-    height_mm = (z_ceil - z_floor) * 1000.0
+    ransac_height_mm = (z_ceil - z_floor) * 1000.0
+    orig_height_mm = float(room_metrics.get("height_mm") or ransac_height_mm)
+    height_ratio = ransac_height_mm / max(orig_height_mm, 1e-6)
+    final_height_mm = ransac_height_mm if (0.75 <= height_ratio <= 1.25) else orig_height_mm
 
-    # Same 2D frame as the top-down floorplan: rotate by yaw, shift to origin
-    aligned_mm = _rotate_points_2d(corners * 1000.0, yaw_deg)
-    min_xy = aligned_mm.min(axis=0)
-    verts_mm = [[round(float(x), 1), round(float(y), 1)] for x, y in (aligned_mm - min_xy)]
-
-    metrics = RoomMetrics(verts_mm, height_mm)
+    # Keep the Manhattan-snapped top-down polygon intact (do NOT replace it with
+    # unaligned RANSAC line intersections which can skew/distort the floorplan).
     new_metrics = dict(room_metrics)
-    new_metrics["topdown_vertices_mm"] = room_metrics.get("vertices_mm")
-    new_metrics["topdown_height_mm"] = room_metrics.get("height_mm")
-    new_metrics.update(_metrics_dict(metrics))
+    new_metrics["height_mm"] = float(final_height_mm)
+    if new_metrics.get("walls") and orig_height_mm > 0 and final_height_mm != orig_height_mm:
+        scale_h = final_height_mm / orig_height_mm
+        new_metrics["walls"] = [
+            {**w, "area_m2": float(w["area_m2"]) * scale_h}
+            for w in new_metrics["walls"]
+        ]
 
-    doors = detect_doors(pts, cols, corners, wall_planes, z_floor, z_ceil)
+    # Use CCW-ordered original footprint corners for door detection
+    from floorplan_generator.core.hole_filler import _polygon_ccw_and_inward_normals
+    orig_poly = np.asarray(verts_world, dtype=np.float64)
+    poly_ccw, _ = _polygon_ccw_and_inward_normals(orig_poly)
+    doors = detect_doors(pts, cols, poly_ccw, wall_planes, z_floor, z_ceil)
     openings = []
     for i, dr in enumerate(doors):
         openings.append({
@@ -358,35 +353,14 @@ def refine_room_metrics_with_planes(ply_path: str, room_metrics: Dict) -> Tuple[
     new_metrics["openings"] = openings
     new_metrics["door_count"] = len(openings)
 
-    new_metrics["layout_confidence"] = {
-        "shape_model": "RANSAC_PLANE_INTERSECTION",
-        "source": "ransac_plane_intersection",
-        "vertices_count": len(verts_mm),
-        "corners_from_planes": int(sum(1 for s in corner_src if s == "plane_intersection")),
-        "corners_fallback": int(sum(1 for s in corner_src if s != "plane_intersection")),
-        "area_ratio_vs_topdown": round(float(area_ratio), 4),
-    }
     new_metrics["plane_layout"] = {
         "applied": True,
         "z_floor_m": z_floor,
         "z_ceil_m": z_ceil,
+        "ransac_height_mm": round(float(ransac_height_mm), 1),
         "floor_inliers": planes["floor_inliers"],
         "ceil_inliers": planes["ceil_inliers"],
-        "corners_world_m": corners.tolist(),
-        "corner_sources": corner_src,
-        "walls": [
-            {
-                "id": f"W{k}",
-                "normal": [float(v) for v in wp["normal_3d"][:2]],
-                "d": float(wp["d"]),
-            }
-            for k, wp in enumerate(wall_planes)
-        ],
+        "wall_planes_fitted": len(wall_planes),
     }
-    pc = dict(new_metrics.get("projection_cleaning") or {})
-    td = dict(pc.get("topdown") or {})
-    td["vertices_world_m_refined"] = corners.tolist()
-    pc["topdown"] = td
-    new_metrics["projection_cleaning"] = pc
 
-    return new_metrics, corners.tolist()
+    return new_metrics, verts_world

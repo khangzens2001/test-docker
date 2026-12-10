@@ -31,11 +31,6 @@ R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "")
 R2_ENDPOINT_URL = os.getenv("R2_ENDPOINT_URL") or (f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else "")
 R2_PRESIGN_EXPIRES = int(os.getenv("R2_PRESIGN_EXPIRES", str(3 * 24 * 60 * 60)))
 DEFAULT_CONF_THRESHOLD = 1.0
-# Per-view confidence percentile: drop the lowest X% confidence pixels of EACH view
-# (VGGT confidence scale varies per image, so an absolute threshold is unreliable).
-DEFAULT_CONF_PERCENTILE = 45.0
-VGGT_INPUT_SIZE = 518
-VGGT_PREPROCESS_MODE = "pad"  # "crop" center-crops portrait photos (loses ceiling/floor)
 DEFAULT_CLEAN_VOXEL = 0.012
 DEFAULT_CLEAN_STAT_NEIGHBORS = 16
 DEFAULT_CLEAN_STAT_STD = 2.8
@@ -387,77 +382,6 @@ def tensor_to_numpy(x):
     return x
 
 
-def load_images_pad(image_paths: List[str], erode_px: int = 3):
-    """
-    Equivalent of vggt load_and_preprocess_images(mode="pad"): keeps ALL pixels
-    (largest side -> 518px, other side padded with white to 518x518, divisible by 14).
-    Returns (images tensor (N,3,518,518) in [0,1], list of boolean valid-pixel masks).
-    """
-    from PIL import Image, ImageOps
-
-    target = VGGT_INPUT_SIZE
-    tensors, masks = [], []
-    for path in image_paths:
-        img = Image.open(path)
-        img = ImageOps.exif_transpose(img)
-        if img.mode == "RGBA":
-            bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-            img = Image.alpha_composite(bg, img)
-        img = img.convert("RGB")
-        w, h = img.size
-        if w >= h:
-            new_w = target
-            new_h = max(14, int(round(h * (new_w / w) / 14) * 14))
-        else:
-            new_h = target
-            new_w = max(14, int(round(w * (new_h / h) / 14) * 14))
-        img = img.resize((new_w, new_h), Image.Resampling.BICUBIC)
-        arr = np.asarray(img, dtype=np.float32) / 255.0
-
-        canvas = np.ones((target, target, 3), dtype=np.float32)
-        top = (target - new_h) // 2
-        left = (target - new_w) // 2
-        canvas[top:top + new_h, left:left + new_w] = arr
-        tensors.append(torch.from_numpy(canvas).permute(2, 0, 1).contiguous())
-
-        mask = np.zeros((target, target), dtype=bool)
-        y0, y1 = top + erode_px, top + new_h - erode_px
-        x0, x1 = left + erode_px, left + new_w - erode_px
-        if y1 > y0 and x1 > x0:
-            mask[y0:y1, x0:x1] = True
-        masks.append(mask)
-    return torch.stack(tensors), masks
-
-
-def attach_depth_branch_points(predictions: dict, image_hw) -> str:
-    """
-    Builds world points from VGGT depth head + predicted cameras (more accurate than
-    the direct point-map head, per the VGGT paper). Returns the point source used.
-    """
-    if "depth" not in predictions or "pose_enc" not in predictions:
-        return "point_map"
-    try:
-        from vggt.utils.geometry import unproject_depth_map_to_point_map
-        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
-
-        pose_enc = predictions["pose_enc"]
-        if torch.is_tensor(pose_enc):
-            pose_enc = pose_enc.float()
-        extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, tuple(image_hw))
-        depth = tensor_to_numpy(predictions["depth"])[0]
-        ext = tensor_to_numpy(extrinsic)[0]
-        intr = tensor_to_numpy(intrinsic)[0]
-        world = unproject_depth_map_to_point_map(depth, ext, intr)
-        predictions["world_points_from_depth"] = np.asarray(world, dtype=np.float32)[None]
-        predictions["extrinsic"] = ext[None]
-        predictions["intrinsic"] = intr[None]
-        return "depth_camera"
-    except Exception as exc:
-        print(f"[DepthBranch] Falling back to point map head: {exc}", flush=True)
-        traceback.print_exc()
-        return "point_map"
-
-
 def write_binary_ply(path: str, points: np.ndarray, colors: np.ndarray) -> None:
     header = (
         "ply\n"
@@ -489,19 +413,11 @@ def export_point_cloud(
     keep_masks: Optional[List[Optional[np.ndarray]]] = None,
     ply_filename: str = "project_point_cloud.ply",
     save_npz: bool = True,
-    point_source: str = "point_map",
-    conf_percentile: float = DEFAULT_CONF_PERCENTILE,
-    valid_masks: Optional[List[np.ndarray]] = None,
 ) -> dict:
     max_points = min(int(max_points), int(hard_max_points), DEFAULT_HARD_MAX_POINTS)
-    if point_source == "depth_camera" and "world_points_from_depth" in predictions:
-        world_points = np.asarray(predictions["world_points_from_depth"], dtype=np.float32)
-        world_conf = tensor_to_numpy(predictions["depth_conf"])
-    else:
-        world_points = tensor_to_numpy(predictions["world_points"])
-        world_conf = tensor_to_numpy(predictions["world_points_conf"])
+    world_points = tensor_to_numpy(predictions["world_points"])
+    world_conf = tensor_to_numpy(predictions["world_points_conf"])
     images = tensor_to_numpy(predictions["images"])
-    per_view_thresholds = []
 
     pts_all, rgb_all, conf_all, obj_pts_all = [], [], [], []
     per_view = {}
@@ -511,16 +427,7 @@ def export_point_cloud(
         img = np.transpose(images[0, view_idx], (1, 2, 0))
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
-        valid = np.isfinite(pts).all(axis=-1) & np.isfinite(conf)
-        if valid_masks is not None and view_idx < len(valid_masks) and valid_masks[view_idx] is not None:
-            vm = valid_masks[view_idx]
-            if vm.shape[:2] == valid.shape[:2]:
-                valid &= vm
-        thr = float(conf_threshold)
-        if conf_percentile and conf_percentile > 0 and np.any(valid):
-            thr = max(thr, float(np.percentile(conf[valid], conf_percentile)))
-        per_view_thresholds.append(thr)
-        base_mask = valid & (conf >= thr)
+        base_mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
         mask = base_mask
         if keep_masks is not None and view_idx < len(keep_masks) and keep_masks[view_idx] is not None:
             km = keep_masks[view_idx]
@@ -577,9 +484,6 @@ def export_point_cloud(
         "ply_path": ply_path,
         "max_points": int(max_points),
         "excluded_points": excluded_points,
-        "point_source": point_source,
-        "conf_percentile": float(conf_percentile or 0.0),
-        "per_view_conf_thresholds": [round(t, 4) for t in per_view_thresholds],
     }
 
 
@@ -664,7 +568,6 @@ def run_inference_pipeline(
     object_removal_info: Optional[dict] = None,
     cleaned_image_urls: Optional[List[str]] = None,
     filter_3d_structure: bool = False,
-    conf_percentile: float = DEFAULT_CONF_PERCENTILE,
 ) -> dict:
     image_paths = sorted(image_paths)
     if max_images is not None and max_images > 0 and len(image_paths) > max_images:
@@ -677,15 +580,7 @@ def run_inference_pipeline(
         json.dump(metadata, f, ensure_ascii=False, indent=2)
 
     m = get_model()
-    preprocess_mode = VGGT_PREPROCESS_MODE
-    if preprocess_mode == "pad":
-        # Own implementation: the HF Space vggt snapshot only supports center-crop
-        images, valid_masks = load_images_pad(image_paths)
-        images = images.to(device)
-    else:
-        images = load_and_preprocess_images(image_paths).to(device)
-        valid_masks = None
-    img_h, img_w = int(images.shape[-2]), int(images.shape[-1])
+    images = load_and_preprocess_images(image_paths).to(device)
     with torch.no_grad():
         if device == "cuda":
             with torch.cuda.amp.autocast(dtype=dtype):
@@ -696,8 +591,6 @@ def run_inference_pipeline(
     torch.save(predictions, os.path.join(out_dir, "predictions.pt"))
     if device == "cuda":
         torch.cuda.empty_cache()
-    point_source = attach_depth_branch_points(predictions, (img_h, img_w))
-    print(f"[VGGT] mode={preprocess_mode} input={img_w}x{img_h} point_source={point_source}", flush=True)
 
     image_names = [os.path.basename(p) for p in image_paths]
     clean_dir = os.path.join(out_dir, "clean")
@@ -715,9 +608,6 @@ def run_inference_pipeline(
         keep_masks=None,
         ply_filename="project_point_cloud.ply",
         save_npz=True,
-        point_source=point_source,
-        conf_percentile=conf_percentile,
-        valid_masks=valid_masks,
     )
     orig_clean_dir = os.path.join(out_dir, "clean_original")
     clean_info = clean_ply_file(
@@ -838,12 +728,8 @@ def run_inference_pipeline(
         "dtype": str(dtype),
         "model_id": MODEL_ID,
         "conf_threshold": float(conf_threshold),
-        "conf_percentile": float(conf_percentile or 0.0),
-        "preprocess_mode": preprocess_mode,
-        "point_source": point_source,
         "point_cloud": {
             "num_points": cloud_info["num_points"],
-            "per_view_conf_thresholds": cloud_info.get("per_view_conf_thresholds", []),
             "max_points": cloud_info["max_points"],
             "files": ["output/clean/project_point_cloud_clean.ply"],
         },
@@ -989,7 +875,6 @@ class ZipUrlRequest(BaseModel):
     clean_voxel: float = DEFAULT_CLEAN_VOXEL
     clean_stat_neighbors: int = DEFAULT_CLEAN_STAT_NEIGHBORS
     clean_stat_std: float = DEFAULT_CLEAN_STAT_STD
-    conf_percentile: float = DEFAULT_CONF_PERCENTILE
     remove_objects: bool = True
     removal_prompts: Optional[List[str]] = None
 
@@ -1024,7 +909,6 @@ async def predict_zip_url(req: ZipUrlRequest):
             img_dir=img_dir,
             out_dir=out_dir,
             filter_3d_structure=req.remove_objects,
-            conf_percentile=req.conf_percentile,
         )
         return meta
     except Exception as e:

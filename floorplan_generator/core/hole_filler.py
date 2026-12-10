@@ -115,8 +115,8 @@ def _fit_outer_wall_planes_3d(
             mid_z_mask
             & (s_coord >= -0.05)
             & (s_coord <= seg_len + 0.05)
-            & (inward_dist >= -0.18)
-            & (inward_dist <= 0.20)
+            & (inward_dist >= -0.08)
+            & (inward_dist <= 0.18)
         )
         cand_idx = np.flatnonzero(band_mask)
 
@@ -124,9 +124,10 @@ def _fit_outer_wall_planes_3d(
         best_d = d_poly
 
         if len(cand_idx) >= 60:
-            # Anchor toward the OUTER side (15th percentile of inward_dist) so
-            # protruding cabinets/shelves at +0.30..0.60m never shift the wall inward
-            outer_anchor = float(np.percentile(inward_dist[cand_idx], 18))
+            # Anchor toward the outer side (25th percentile of inward_dist) so
+            # protruding cabinets/shelves never shift the wall inward, while ignoring
+            # stray points seen through open doors/windows behind the wall.
+            outer_anchor = float(np.percentile(inward_dist[cand_idx], 25))
             outer_sub = cand_idx[np.abs(inward_dist[cand_idx] - outer_anchor) <= 0.08]
             if len(outer_sub) >= 40:
                 sub_pcd = o3d.geometry.PointCloud()

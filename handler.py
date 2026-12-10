@@ -55,7 +55,6 @@ def handler(job):
     clean_stat_neighbors = int(job_input.get("clean_stat_neighbors", backend_api_extended_manhattan.DEFAULT_CLEAN_STAT_NEIGHBORS))
     clean_stat_std = float(job_input.get("clean_stat_std", backend_api_extended_manhattan.DEFAULT_CLEAN_STAT_STD))
     remove_objects = bool(job_input.get("remove_objects", True))
-    conf_percentile = float(job_input.get("conf_percentile", backend_api_extended_manhattan.DEFAULT_CONF_PERCENTILE))
     removal_prompts = job_input.get("removal_prompts")
 
     # Generate job IDs and paths
@@ -98,7 +97,6 @@ def handler(job):
             img_dir=img_dir,
             out_dir=out_dir,
             filter_3d_structure=remove_objects,
-            conf_percentile=conf_percentile,
         )
 
         presigned_url = meta["clean_ply"]["presigned_url"]
