@@ -177,7 +177,18 @@ def rotation_from_vectors(source: np.ndarray, target: np.ndarray) -> np.ndarray:
     dot = float(np.clip(np.dot(source, target), -1.0, 1.0))
     cross_norm = np.linalg.norm(cross)
     if cross_norm < 1e-9:
-        return np.eye(3)
+        if dot > 0:
+            return np.eye(3)
+        # 180-degree rotation around an axis orthogonal to source
+        ortho = np.array([1.0, 0.0, 0.0]) if abs(source[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = np.cross(source, ortho)
+        axis /= np.linalg.norm(axis) + 1e-9
+        k = np.array([
+            [0.0, -axis[2], axis[1]],
+            [axis[2], 0.0, -axis[0]],
+            [-axis[1], axis[0], 0.0],
+        ])
+        return np.eye(3) + 2.0 * (k @ k)
 
     vx = np.array([
         [0.0, -cross[2], cross[1]],
@@ -204,8 +215,18 @@ def fit_plane_svd(points: np.ndarray) -> np.ndarray:
 def detect_floor_normal(
     points: np.ndarray,
     colors: Optional[np.ndarray] = None,
-    max_sample: int = 220_000,
+    camera_centers: Optional[np.ndarray] = None,
+    max_sample: int = 80_000,
 ):
+    """
+    Finds the true Floor -> Ceiling unit vector `up_vec` at ANY room tilt (0..90 deg)
+    using 3D sequential multi-plane RANSAC + Ceiling-vs-Floor signature:
+      - Ceiling end: flattest white/bright slab (high luminance & light hotspots)
+        with LOW interior clutter just below it.
+      - Floor end: opposite planar slab with furniture/clutter sitting above it.
+      - Camera trajectory (if available): human walking plane is perpendicular
+        to `up_vec` (smallest camera-height variance).
+    """
     rng = np.random.default_rng(7)
     sample = points
     sample_cols = colors
@@ -215,94 +236,87 @@ def detect_floor_normal(
         if sample_cols is not None and len(sample_cols) == len(points):
             sample_cols = sample_cols[idx]
 
-    room_center = sample.mean(axis=0)
     diagonal = float(np.linalg.norm(np.ptp(sample, axis=0)))
-    threshold = max(diagonal * 0.008, 0.012)
-    min_candidates = min(1000, max(40, int(len(sample) * 0.04)))
+    threshold = max(diagonal * 0.010, 0.018)
 
-    # Score all 3 axes to identify the true Floor <-> Ceiling axis:
-    # The Ceiling is the flattest bright slab (often with ceiling light hotspots),
-    # and the Floor is the planar slab directly opposite the Ceiling.
-    axis_candidates = []
-    for ax in range(3):
-        vals = sample[:, ax]
-        lo, hi = np.percentile(vals, [2, 98])
-        span = max(float(hi - lo), 1e-6)
-        m_lo = vals <= lo + 0.14 * span
-        m_hi = vals >= hi - 0.14 * span
-        if int(m_lo.sum()) < min_candidates or int(m_hi.sum()) < min_candidates:
-            continue
-
-        flat_lo = float((np.abs(vals[m_lo] - np.median(vals[m_lo])) < 0.035).mean())
-        flat_hi = float((np.abs(vals[m_hi] - np.median(vals[m_hi])) < 0.035).mean())
-
-        bright_lo = 0.0
-        bright_hi = 0.0
-        if sample_cols is not None and len(sample_cols) == len(sample):
-            col_arr = np.asarray(sample_cols, dtype=np.float64)
-            if col_arr.max() > 1.5:
-                col_arr = col_arr / 255.0
-            bright_lo = float((col_arr[m_lo].mean(axis=1) > 0.88).mean())
-            bright_hi = float((col_arr[m_hi].mean(axis=1) > 0.88).mean())
-
-        prior = 1.12 if ax == 1 else 1.0
-        # If high end is Ceiling, Floor is at low end (is_high_band=False)
-        score_ceil_hi = prior * (flat_hi * (1.0 + 18.0 * bright_hi) + 0.6 * flat_lo)
-        # If low end is Ceiling, Floor is at high end (is_high_band=True)
-        score_ceil_lo = prior * (flat_lo * (1.0 + 18.0 * bright_lo) + 0.6 * flat_hi)
-
-        axis_candidates.append((score_ceil_hi, ax, False))
-        axis_candidates.append((score_ceil_lo, ax, True))
-
-    axis_candidates.sort(reverse=True, key=lambda x: x[0])
-    if not axis_candidates:
-        axis_candidates = [(1.0, 1, True), (0.8, 1, False)]
-
-    best = None
-    for _, up_axis, is_high_band in axis_candidates[:2]:
-        values = sample[:, up_axis]
-        p_low, p_high = (78, 98) if is_high_band else (2, 22)
-        low = np.percentile(values, p_low)
-        high = np.percentile(values, p_high)
-        candidates = sample[(values >= low) & (values <= high)]
-        if len(candidates) < min_candidates:
-            continue
-
-        best_plane = None
-        for _ in range(1800):
-            ids = rng.choice(len(candidates), 3, replace=False)
-            a, b, c = candidates[ids]
-            normal = np.cross(b - a, c - a)
-            norm = np.linalg.norm(normal)
-            if norm < 1e-9:
+    # 1. Extract top 8 largest 3D planes via sequential RANSAC (tilt-invariant)
+    rem = np.arange(len(sample))
+    planes = []
+    for _ in range(8):
+        if len(rem) < 500:
+            break
+        rp = sample[rem]
+        best_cnt, best_inl = 0, None
+        for _ in range(400):
+            a, b, c = rp[rng.choice(len(rp), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            nn = np.linalg.norm(n)
+            if nn < 1e-9:
                 continue
+            n /= nn
+            inl = np.abs((rp - a) @ n) < threshold
+            cnt = int(inl.sum())
+            if cnt > best_cnt:
+                best_cnt, best_inl = cnt, inl
+        if best_cnt < 400 or best_inl is None:
+            break
+        inl_pts = rp[best_inl]
+        n_ref = fit_plane_svd(inl_pts)
+        planes.append((n_ref, best_cnt))
+        rem = rem[~best_inl]
 
-            normal /= norm
-            distances = np.abs((candidates - a) @ normal)
-            inlier_mask = distances < threshold
-            count = int(inlier_mask.sum())
-            if best_plane is None or count > best_plane[0]:
-                best_plane = (count, inlier_mask)
-
-        if best_plane is None:
-            continue
-
-        count, inlier_mask = best_plane
-        inlier_pts = candidates[inlier_mask]
-        refined = fit_plane_svd(inlier_pts)
-        plane_center = inlier_pts.mean(axis=0)
-        # Point normal inward from the floor plane toward the room centroid
-        if np.dot(refined, room_center - plane_center) < 0:
-            refined = -refined
-
-        _, angle = angle_to_axis(refined)
-        best = (up_axis, refined, count, len(candidates), angle, threshold)
-        break
-
-    if best is None:
+    if not planes:
         return 1, np.array([0.0, -1.0, 0.0]), 0, len(sample), 0.0, threshold
 
-    return best
+    # Camera trajectory horizontal-plane spread (optional physical tie-breaker)
+    cam_spreads = None
+    if camera_centers is not None and len(camera_centers) >= 4:
+        cam_c = np.asarray(camera_centers, dtype=np.float64)
+        cam_c = cam_c - cam_c.mean(axis=0)
+        cam_span = float(np.linalg.norm(np.ptp(cam_c, axis=0)))
+        if cam_span > 0.20:
+            cam_spreads = (cam_c, cam_span)
+
+    col_arr = None
+    if sample_cols is not None and len(sample_cols) == len(sample):
+        col_arr = np.asarray(sample_cols, dtype=np.float64)
+        if col_arr.max() > 1.5:
+            col_arr = col_arr / 255.0
+
+    best_score = -1.0
+    best_up = np.array([0.0, 0.0, 1.0])
+    best_cnt_out = 0
+
+    for n, cnt in planes:
+        proj = sample @ n
+        lo, hi = np.percentile(proj, [2, 98])
+        span = max(float(hi - lo), 0.4)
+        m_lo = proj <= lo + 0.12 * span
+        m_hi = proj >= hi - 0.12 * span
+
+        flat_lo = float((np.abs(proj[m_lo] - np.median(proj[m_lo])) < 0.035).mean()) if m_lo.any() else 0.0
+        flat_hi = float((np.abs(proj[m_hi] - np.median(proj[m_hi])) < 0.035).mean()) if m_hi.any() else 0.0
+        br_lo = float((col_arr[m_lo].mean(axis=1) > 0.88).mean()) if (col_arr is not None and m_lo.any()) else 0.0
+        br_hi = float((col_arr[m_hi].mean(axis=1) > 0.88).mean()) if (col_arr is not None and m_hi.any()) else 0.0
+        near_lo = float(((proj > lo + 0.12 * span) & (proj <= lo + 0.30 * span)).mean())
+        near_hi = float(((proj < hi - 0.12 * span) & (proj >= hi - 0.30 * span)).mean())
+
+        cam_bonus = 1.0
+        if cam_spreads is not None:
+            cam_c, cam_span = cam_spreads
+            vert_ratio = float(np.std(cam_c @ n)) / cam_span
+            cam_bonus = 1.0 + max(0.0, 0.40 - vert_ratio) * 2.5
+
+        s_hi = cam_bonus * (flat_hi * (1.0 + 18.0 * br_hi) + 0.5 * flat_lo + 2.0 * max(0.0, near_lo - near_hi))
+        s_lo = cam_bonus * (flat_lo * (1.0 + 18.0 * br_lo) + 0.5 * flat_hi + 2.0 * max(0.0, near_hi - near_lo))
+
+        if s_hi > best_score:
+            best_score, best_up, best_cnt_out = s_hi, n, cnt
+        if s_lo > best_score:
+            best_score, best_up, best_cnt_out = s_lo, -n, cnt
+
+    up_axis, angle = angle_to_axis(best_up)
+    return up_axis, best_up, best_cnt_out, len(sample), angle, threshold
 
 
 def yaw_rotation_matrix(up_axis: int, angle_deg: float) -> np.ndarray:
@@ -339,7 +353,11 @@ def detect_manhattan_yaw(points: np.ndarray, up_axis: int, max_sample: int = 220
     return best_angle
 
 
-def align_clean_ply_to_manhattan(path: str, extra_points: Optional[np.ndarray] = None) -> dict:
+def align_clean_ply_to_manhattan(
+    path: str,
+    extra_points: Optional[np.ndarray] = None,
+    camera_centers: Optional[np.ndarray] = None,
+) -> dict:
     clean_path = Path(path)
     pcd = o3d.io.read_point_cloud(str(clean_path))
     if pcd.is_empty():
@@ -348,24 +366,22 @@ def align_clean_ply_to_manhattan(path: str, extra_points: Optional[np.ndarray] =
     points = np.asarray(pcd.points)
     colors = np.asarray(pcd.colors) if pcd.has_colors() else None
     center = points.mean(axis=0)
-    up_axis, normal, inliers, candidates, floor_tilt, threshold = detect_floor_normal(points, colors=colors)
+    up_axis, normal, inliers, candidates, floor_tilt, threshold = detect_floor_normal(
+        points, colors=colors, camera_centers=camera_centers
+    )
 
-    target = np.zeros(3)
-    target[up_axis] = 1.0
-    level_rotation = rotation_from_vectors(normal, target)
+    # Rotate detected Floor->Ceiling vector directly to canonical Z-up [0, 0, 1]
+    z_target = np.array([0.0, 0.0, 1.0])
+    level_rotation = rotation_from_vectors(normal, z_target)
     leveled = (points - center) @ level_rotation.T + center
 
-    yaw_deg = detect_manhattan_yaw(leveled, up_axis)
-    yaw_rotation = yaw_rotation_matrix(up_axis, yaw_deg)
+    yaw_deg = detect_manhattan_yaw(leveled, 2)
+    yaw_rotation = yaw_rotation_matrix(2, yaw_deg)
     aligned = (leveled - center) @ yaw_rotation.T + center
-
-    # Canonical output for 3D viewers: X/Y floor plane and Z as height.
-    z_up_rotation = rotation_from_vectors(target, np.array([0.0, 0.0, 1.0]))
-    aligned = (aligned - center) @ z_up_rotation.T + center
     floor_z = float(np.percentile(aligned[:, 2], 2))
     aligned[:, 2] -= floor_z
 
-    combined_rotation = z_up_rotation @ yaw_rotation @ level_rotation
+    combined_rotation = yaw_rotation @ level_rotation
     extra_aligned = None
     if extra_points is not None and len(extra_points) > 0:
         extra_aligned = (np.asarray(extra_points, dtype=np.float64) - center) @ combined_rotation.T + center
@@ -654,7 +670,27 @@ def run_inference_pipeline(
         clean_stat_neighbors,
         clean_stat_std,
     )
-    alignment_info = align_clean_ply_to_manhattan(clean_info["output"])
+    camera_centers = None
+    if "pose_enc" in predictions:
+        try:
+            from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+            pose_enc = predictions["pose_enc"]
+            if torch.is_tensor(pose_enc):
+                pose_enc = pose_enc.float()
+            ext_t, _ = pose_encoding_to_extri_intri(pose_enc, tuple(images.shape[-2:]))
+            ext = tensor_to_numpy(ext_t)[0]  # (N, 3, 4) world-to-cam [R | t]
+            camera_centers = np.array(
+                [-ext[i, :3, :3].T @ ext[i, :3, 3] for i in range(len(ext))],
+                dtype=np.float64,
+            )
+        except Exception as exc:
+            print(f"[CameraCenters] Warning: {exc}", flush=True)
+
+    alignment_info = align_clean_ply_to_manhattan(
+        clean_info["output"],
+        camera_centers=camera_centers,
+    )
     original_r2 = upload_to_r2(
         clean_info["output"],
         f"ply_clean/{object_prefix}/project_point_cloud_original.ply",
