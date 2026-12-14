@@ -181,9 +181,9 @@ def extract_topdown_floorplan_polygon(
     if len(wall_pts) < 300:
         wall_pts = points_3d_m
 
-    # 2. Project floor + walls + ceiling (ceiling spans over floor-standing wardrobes/cabinets
-    #    so furniture against a wall doesn't create false inward dents in the floorplan)
-    body_z_mask = (z >= z_floor - 0.04) & (z <= z_ceil + 0.02)
+    # 2. Project floor + walls (exclude upper ceiling flare/overhang so wall-adjacent
+    #    pillars/columns and small corner alcoves are preserved accurately)
+    body_z_mask = (z >= z_floor - 0.04) & (z <= z_floor + 0.85 * height_m)
     footprint_pts = points_3d_m[body_z_mask] if int(body_z_mask.sum()) >= 300 else points_3d_m
 
     p2d_mm = footprint_pts[:, :2].astype(np.float64) * 1000.0

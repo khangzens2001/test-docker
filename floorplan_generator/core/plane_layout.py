@@ -144,26 +144,31 @@ def _close_1d(mask: np.ndarray, gap: int) -> np.ndarray:
     return out
 
 
-def detect_doors(
+def detect_openings(
     pts: np.ndarray,
     cols: np.ndarray,
     corners: np.ndarray,
     wall_planes: List[Dict],
     z_floor: float,
     z_ceil: float,
+    is_cw: bool = False,
 ) -> List[Dict]:
+    """
+    Detects both doors (floor-anchored) and windows (elevated with sill below)
+    along each wall edge `corners[k] -> corners[(k+1)%m]`.
+    """
     room_h = max(z_ceil - z_floor, 1e-6)
     cell = room_h / 48.0
     tol = max(0.012, 0.022 * room_h)
     n_rows = 48
-    m = len(wall_planes)
-    doors: List[Dict] = []
+    m = min(len(corners), len(wall_planes))
+    openings: List[Dict] = []
 
     z_rel = pts[:, 2] - z_floor
     in_height = (z_rel >= 0.0) & (z_rel < room_h)
 
     for k in range(m):
-        wp = wall_planes[k]
+        wp = wall_planes[m - 1 - k] if is_cw else wall_planes[k]
         c1, c2 = corners[k], corners[(k + 1) % m]
         vec = c2 - c1
         length = float(np.linalg.norm(vec))
@@ -188,7 +193,8 @@ def detect_doors(
         if np.count_nonzero(mid) < 50:
             continue
         wall_col = np.median(b_cols[mid], axis=0)
-        color_diff = np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.20
+        color_diff = np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.18
+        glare_win = (float(wall_col.mean()) < 0.88) & (b_cols.mean(axis=1) > 0.94)
 
         n_cols = max(1, int(np.ceil(length / cell)))
         ci = np.clip((s[band] / cell).astype(int), 0, n_cols - 1)
@@ -196,33 +202,34 @@ def detect_doors(
         flat = ri * n_cols + ci
         size = n_rows * n_cols
 
-        evid = behind | (on_plane & color_diff)
-        wall_ok = on_plane & ~color_diff
+        evid = behind | (on_plane & (color_diff | glare_win))
+        wall_ok = on_plane & ~(color_diff | glare_win)
         n_evid = np.bincount(flat, weights=evid.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
         n_wall = np.bincount(flat, weights=wall_ok.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
         n_behind = np.bincount(flat, weights=behind.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
 
         observed = (n_evid + n_wall) > 0
-        door_cell = observed & (n_evid >= np.maximum(2.0, n_wall))
-        wall_cell = observed & ~door_cell
+        open_cell = observed & (n_evid >= np.maximum(2.0, n_wall))
+        wall_cell = observed & ~open_cell
 
+        claimed_cols = np.zeros(n_cols, dtype=bool)
+
+        # 1. Door pass (anchored near floor)
         r0, r1 = int(0.05 * n_rows), int(0.70 * n_rows)
         body_obs = observed[r0:r1].sum(axis=0)
-        body_door = door_cell[r0:r1].sum(axis=0)
+        body_open = open_cell[r0:r1].sum(axis=0)
         obs_frac = body_obs / float(r1 - r0)
-        door_frac = np.where(body_obs > 0, body_door / np.maximum(body_obs, 1), 0.0)
-        col_mask = (obs_frac >= 0.35) & (door_frac >= 0.60)
-        col_mask = _close_1d(col_mask, gap=2)
+        open_frac = np.where(body_obs > 0, body_open / np.maximum(body_obs, 1), 0.0)
+        door_cols = _close_1d((obs_frac >= 0.35) & (open_frac >= 0.58), gap=2)
 
-        for cs, ce in _runs(col_mask):
+        for cs, ce in _runs(door_cols):
             width = (ce - cs) * cell
-            if width < 0.20 * room_h or width > 0.60 * room_h:
+            if width < 0.20 * room_h or width > 0.70 * room_h:
                 continue
 
             run_obs = observed[:, cs:ce].sum(axis=1)
-            run_door = door_cell[:, cs:ce].sum(axis=1)
-            row_frac = np.where(run_obs > 0, run_door / np.maximum(run_obs, 1), 0.0)
-            row_ok = row_frac >= 0.5
+            run_open = open_cell[:, cs:ce].sum(axis=1)
+            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.5
 
             bottom = next((r for r in range(n_rows) if row_ok[r]), None)
             if bottom is None or bottom * cell > 0.12 * room_h:
@@ -236,7 +243,7 @@ def detect_doors(
                     if misses > 2:
                         break
             height = (top + 1 - bottom) * cell
-            if height < 0.60 * room_h or height > 0.97 * room_h:
+            if height < 0.55 * room_h or height > 0.97 * room_h:
                 continue
 
             lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
@@ -245,11 +252,12 @@ def detect_doors(
             behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
             evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
             behind_ratio = behind_pts / max(evid_pts, 1.0)
-            conf = float(np.mean(door_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.6)
+            conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.6)
             if has_lintel:
                 conf = min(1.0, conf + 0.1)
 
-            doors.append({
+            claimed_cols[cs:ce] = True
+            openings.append({
                 "type": "door",
                 "wall_index": k,
                 "offset_m": float(cs * cell),
@@ -260,7 +268,81 @@ def detect_doors(
                 "has_lintel": bool(has_lintel),
                 "evidence": "recess_or_open" if behind_ratio >= 0.5 else "door_leaf_color",
             })
-    return doors
+
+        # 2. Window pass (elevated above floor with wall sill below)
+        w0, w1 = int(0.24 * n_rows), int(0.84 * n_rows)
+        win_obs = observed[w0:w1].sum(axis=0)
+        win_open = open_cell[w0:w1].sum(axis=0)
+        w_obs_frac = win_obs / float(max(w1 - w0, 1))
+        w_open_frac = np.where(win_obs > 0, win_open / np.maximum(win_obs, 1), 0.0)
+        win_cols = _close_1d((~claimed_cols) & (w_obs_frac >= 0.35) & (w_open_frac >= 0.55), gap=2)
+
+        for cs, ce in _runs(win_cols):
+            width = (ce - cs) * cell
+            if width < 0.22 * room_h or width > 0.90 * room_h:
+                continue
+
+            run_obs = observed[:, cs:ce].sum(axis=1)
+            run_open = open_cell[:, cs:ce].sum(axis=1)
+            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.5
+
+            # Find longest elevated vertical run starting above w0*0.7
+            min_bot_r = max(1, int(0.16 * n_rows))
+            best_span = None
+            cur_s = None
+            for r in range(min_bot_r, n_rows):
+                if row_ok[r] and cur_s is None:
+                    cur_s = r
+                elif (not row_ok[r]) and cur_s is not None:
+                    if best_span is None or (r - cur_s) > (best_span[1] - best_span[0]):
+                        best_span = (cur_s, r)
+                    cur_s = None
+            if cur_s is not None:
+                if best_span is None or (n_rows - cur_s) > (best_span[1] - best_span[0]):
+                    best_span = (cur_s, n_rows)
+
+            if best_span is None:
+                continue
+            bottom, top_excl = best_span
+            top = top_excl - 1
+            height = (top + 1 - bottom) * cell
+            if height < 0.22 * room_h or height > 0.72 * room_h:
+                continue
+            if (top + 1) * cell > 0.95 * room_h:
+                continue
+
+            sill_rows = wall_cell[max(0, bottom - 4):bottom, cs:ce]
+            lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
+            has_sill = sill_rows.size > 0 and float(sill_rows.mean()) >= 0.45
+            has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.45
+            if not has_sill:
+                continue
+
+            behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
+            evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
+            behind_ratio = behind_pts / max(evid_pts, 1.0)
+            conf = float(np.mean(w_open_frac[cs:ce])) * min(1.0, float(np.mean(w_obs_frac[cs:ce])) / 0.6)
+            if has_lintel:
+                conf = min(1.0, conf + 0.1)
+
+            openings.append({
+                "type": "window",
+                "wall_index": k,
+                "offset_m": float(cs * cell),
+                "width_m": float(width),
+                "height_m": float(height),
+                "bottom_m": float(bottom * cell),
+                "confidence": round(conf, 3),
+                "has_lintel": bool(has_lintel),
+                "evidence": "recess_or_glass" if behind_ratio >= 0.4 else "window_pane",
+            })
+
+    openings.sort(key=lambda o: (o["wall_index"], o["offset_m"]))
+    return openings
+
+
+# Backward-compatible alias
+detect_doors = detect_openings
 
 
 # ---------------------------------------------------------------------------
@@ -331,27 +413,35 @@ def refine_room_metrics_with_planes(ply_path: str, room_metrics: Dict) -> Tuple[
             for w in new_metrics["walls"]
         ]
 
-    # Use CCW-ordered original footprint corners for door detection
-    from floorplan_generator.core.hole_filler import _polygon_ccw_and_inward_normals
+    # Align edge index k with orig_poly (same order as room_metrics["walls"])
     orig_poly = np.asarray(verts_world, dtype=np.float64)
-    poly_ccw, _ = _polygon_ccw_and_inward_normals(orig_poly)
-    doors = detect_doors(pts, cols, poly_ccw, wall_planes, z_floor, z_ceil)
+    ox, oy = orig_poly[:, 0], orig_poly[:, 1]
+    is_cw = 0.5 * float(np.sum(ox * np.roll(oy, -1) - np.roll(ox, -1) * oy)) < 0
+    detected = detect_openings(pts, cols, orig_poly, wall_planes, z_floor, z_ceil, is_cw=is_cw)
     openings = []
-    for i, dr in enumerate(doors):
+    d_idx, w_idx = 0, 0
+    for op in detected:
+        if op["type"] == "window":
+            oid = f"WIN{w_idx}"
+            w_idx += 1
+        else:
+            oid = f"D{d_idx}"
+            d_idx += 1
         openings.append({
-            "id": f"D{i}",
-            "type": dr["type"],
-            "wall_id": f"W{dr['wall_index']}",
-            "offset_mm": round(dr["offset_m"] * 1000.0, 1),
-            "width_mm": round(dr["width_m"] * 1000.0, 1),
-            "height_mm": round(dr["height_m"] * 1000.0, 1),
-            "bottom_mm": round(dr["bottom_m"] * 1000.0, 1),
-            "confidence": dr["confidence"],
-            "has_lintel": dr["has_lintel"],
-            "evidence": dr["evidence"],
+            "id": oid,
+            "type": op["type"],
+            "wall_id": f"W{op['wall_index']}",
+            "offset_mm": round(op["offset_m"] * 1000.0, 1),
+            "width_mm": round(op["width_m"] * 1000.0, 1),
+            "height_mm": round(op["height_m"] * 1000.0, 1),
+            "bottom_mm": round(op["bottom_m"] * 1000.0, 1),
+            "confidence": op["confidence"],
+            "has_lintel": op["has_lintel"],
+            "evidence": op["evidence"],
         })
     new_metrics["openings"] = openings
-    new_metrics["door_count"] = len(openings)
+    new_metrics["door_count"] = d_idx
+    new_metrics["window_count"] = w_idx
 
     new_metrics["plane_layout"] = {
         "applied": True,
