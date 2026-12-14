@@ -144,6 +144,40 @@ def _close_1d(mask: np.ndarray, gap: int) -> np.ndarray:
     return out
 
 
+def _match_wall_plane(
+    c1: np.ndarray,
+    c2: np.ndarray,
+    is_cw: bool,
+    wall_planes: List[Dict],
+) -> Tuple[np.ndarray, float]:
+    """
+    Returns (inward_normal_3d, d) for edge c1 -> c2.
+    Matches a fitted RANSAC wall_plane only if it aligns closely in angle and
+    position; otherwise derives the exact vertical plane from (c1, c2).
+    """
+    vec = c2 - c1
+    length = float(np.linalg.norm(vec))
+    t = vec / max(length, 1e-9)
+    # In 2D: for CCW polygon, left normal (-ty, tx) points inward; for CW, right normal (ty, -tx) points inward.
+    n2 = np.array([t[1], -t[0]], dtype=np.float64) if is_cw else np.array([-t[1], t[0]], dtype=np.float64)
+    n_exact = np.array([n2[0], n2[1], 0.0], dtype=np.float64)
+    d_exact = -float(np.dot(n2, c1))
+
+    mid = 0.5 * (c1 + c2)
+    best_wp = None
+    best_dist = 0.08
+    for wp in wall_planes:
+        wn = np.asarray(wp["normal_3d"], dtype=np.float64)
+        wd = float(wp["d"])
+        if float(np.dot(wn[:2], n2)) < 0.97:  # > ~14 deg mismatch
+            continue
+        dist = abs(float(np.dot(wn[:2], mid)) + wd)
+        if dist < best_dist:
+            best_dist = dist
+            best_wp = (wn, wd)
+    return best_wp if best_wp is not None else (n_exact, d_exact)
+
+
 def detect_openings(
     pts: np.ndarray,
     cols: np.ndarray,
@@ -155,50 +189,91 @@ def detect_openings(
 ) -> List[Dict]:
     """
     Detects both doors (floor-anchored) and windows (elevated with sill below)
-    along each wall edge `corners[k] -> corners[(k+1)%m]`.
+    along each wall edge `corners[k] -> corners[(k+1)%m]`, while filtering out
+    cabinets/furniture placed in front of a real back wall.
     """
     room_h = max(z_ceil - z_floor, 1e-6)
     cell = room_h / 48.0
-    tol = max(0.012, 0.022 * room_h)
+    tol = max(0.010, 0.014 * room_h)
     n_rows = 48
-    m = min(len(corners), len(wall_planes))
+    m = len(corners)
+    if m < 3:
+        return []
     openings: List[Dict] = []
 
     z_rel = pts[:, 2] - z_floor
     in_height = (z_rel >= 0.0) & (z_rel < room_h)
 
+    # Pre-compute edge planes aligned 1-to-1 with corners[k] -> corners[(k+1)%m]
+    edge_planes = [
+        _match_wall_plane(corners[k], corners[(k + 1) % m], is_cw, wall_planes)
+        for k in range(m)
+    ]
+
+    # Estimate global room wall color from mid-height on-plane points across all walls
+    global_mid_cols = []
     for k in range(m):
-        wp = wall_planes[m - 1 - k] if is_cw else wall_planes[k]
         c1, c2 = corners[k], corners[(k + 1) % m]
         vec = c2 - c1
         length = float(np.linalg.norm(vec))
         if length < 0.25 * room_h:
             continue
         t = vec / length
-        n = np.asarray(wp["normal_3d"], dtype=np.float64)
-        d = float(wp["d"])
+        n, d = edge_planes[k]
+        signed = pts @ n + d
+        s = (pts[:, :2] - c1) @ t
+        g_mask = (
+            in_height
+            & (s >= 0.0)
+            & (s < length)
+            & (np.abs(signed) <= tol)
+            & (z_rel > 0.25 * room_h)
+            & (z_rel < 0.95 * room_h)
+        )
+        if np.count_nonzero(g_mask) >= 20:
+            global_mid_cols.append(cols[g_mask])
+    room_wall_col = (
+        np.median(np.vstack(global_mid_cols), axis=0)
+        if global_mid_cols
+        else np.array([0.82, 0.82, 0.82], dtype=np.float64)
+    )
+
+    for k in range(m):
+        c1, c2 = corners[k], corners[(k + 1) % m]
+        vec = c2 - c1
+        length = float(np.linalg.norm(vec))
+        if length < 0.25 * room_h:
+            continue
+        t = vec / length
+        n, d = edge_planes[k]
 
         signed = pts @ n + d
         s = (pts[:, :2] - c1) @ t
-        band = in_height & (s >= 0.0) & (s < length) & (signed <= tol) & (signed >= -1.5 * room_h)
-        if np.count_nonzero(band) < 200:
+        band = in_height & (s >= 0.0) & (s < length) & (signed <= tol) & (signed >= -1.2 * room_h)
+        if np.count_nonzero(band) < 120:
             continue
 
         b_signed = signed[band]
         b_cols = cols[band]
+        b_z = z_rel[band]
         on_plane = np.abs(b_signed) <= tol
         behind = b_signed < -tol
 
-        mid = on_plane & (z_rel[band] > 0.25 * room_h) & (z_rel[band] < 0.95 * room_h)
-        if np.count_nonzero(mid) < 50:
-            continue
-        wall_col = np.median(b_cols[mid], axis=0)
-        color_diff = np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.18
+        mid = on_plane & (b_z > 0.25 * room_h) & (b_z < 0.95 * room_h)
+        local_wall_col = np.median(b_cols[mid], axis=0) if np.count_nonzero(mid) >= 40 else room_wall_col
+        # If local wall color is unusually dark/saturated compared to room walls, prefer room_wall_col
+        # so a wall mostly covered by a dark door still contrasts against room walls.
+        if float(np.linalg.norm(local_wall_col - room_wall_col)) > 0.16:
+            wall_col = room_wall_col
+        else:
+            wall_col = local_wall_col
+
+        color_diff = np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.15
         glare_win = (float(wall_col.mean()) < 0.88) & (b_cols.mean(axis=1) > 0.94)
 
         n_cols = max(1, int(np.ceil(length / cell)))
         ci = np.clip((s[band] / cell).astype(int), 0, n_cols - 1)
-        ri = np.clip((z_rel[band] / cell).astype(int), 0, n_rows - 1)
+        ri = np.clip((b_z / cell).astype(int), 0, n_rows - 1)
         flat = ri * n_cols + ci
         size = n_rows * n_cols
 
@@ -208,6 +283,11 @@ def detect_openings(
         n_wall = np.bincount(flat, weights=wall_ok.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
         n_behind = np.bincount(flat, weights=behind.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
 
+        # Back-wall detector: points 0.08..0.55*room_h behind the segment near ceiling height
+        # indicate a cabinet/wardrobe placed in front of a real wall rather than a doorway.
+        back_wall_pts = (b_signed < -0.08 * room_h) & (b_signed > -0.55 * room_h)
+        n_back_wall = np.bincount(flat, weights=back_wall_pts.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
+
         observed = (n_evid + n_wall) > 0
         open_cell = observed & (n_evid >= np.maximum(2.0, n_wall))
         wall_cell = observed & ~open_cell
@@ -215,24 +295,24 @@ def detect_openings(
         claimed_cols = np.zeros(n_cols, dtype=bool)
 
         # 1. Door pass (anchored near floor)
-        r0, r1 = int(0.05 * n_rows), int(0.70 * n_rows)
+        r0, r1 = int(0.05 * n_rows), int(0.75 * n_rows)
         body_obs = observed[r0:r1].sum(axis=0)
         body_open = open_cell[r0:r1].sum(axis=0)
-        obs_frac = body_obs / float(r1 - r0)
+        obs_frac = body_obs / float(max(r1 - r0, 1))
         open_frac = np.where(body_obs > 0, body_open / np.maximum(body_obs, 1), 0.0)
-        door_cols = _close_1d((obs_frac >= 0.35) & (open_frac >= 0.58), gap=2)
+        door_cols = _close_1d((obs_frac >= 0.30) & (open_frac >= 0.48), gap=2)
 
         for cs, ce in _runs(door_cols):
             width = (ce - cs) * cell
-            if width < 0.20 * room_h or width > 0.70 * room_h:
+            if width < 0.20 * room_h or width > 0.72 * room_h:
                 continue
 
             run_obs = observed[:, cs:ce].sum(axis=1)
             run_open = open_cell[:, cs:ce].sum(axis=1)
-            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.5
+            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.48
 
             bottom = next((r for r in range(n_rows) if row_ok[r]), None)
-            if bottom is None or bottom * cell > 0.12 * room_h:
+            if bottom is None or bottom * cell > 0.18 * room_h:
                 continue
             top, misses = bottom, 0
             for r in range(bottom, n_rows):
@@ -243,18 +323,26 @@ def detect_openings(
                     if misses > 2:
                         break
             height = (top + 1 - bottom) * cell
-            if height < 0.55 * room_h or height > 0.97 * room_h:
+            if height < 0.52 * room_h or height > 0.97 * room_h:
                 continue
 
             lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
-            has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.5
+            has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.45
 
             behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
             evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
             behind_ratio = behind_pts / max(evid_pts, 1.0)
-            conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.6)
+
+            # Reject cabinets in front of a real wall or full-wall unframed color blocks
+            top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
+            if top_back_wall >= 0.35 and not has_lintel:
+                continue
+            if (not has_lintel) and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
+                continue
+
+            conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.55)
             if has_lintel:
-                conf = min(1.0, conf + 0.1)
+                conf = min(1.0, conf + 0.12)
 
             claimed_cols[cs:ce] = True
             openings.append({
