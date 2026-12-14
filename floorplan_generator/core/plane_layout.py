@@ -344,7 +344,7 @@ def detect_openings(
                 window_pts, c1, t, length, n, d, z_floor, room_h, cell, n_rows, n_cols
             )
             door_obs_grid = observed | (n_sem_door > 0)
-            door_open_grid = (n_sem_door > 0) | (observed & (n_behind >= np.maximum(2.0, n_wall)))
+            door_open_grid = (n_sem_door > 0) | open_cell
             win_obs_grid = observed | (n_sem_win > 0)
             win_open_grid = n_sem_win > 0
         else:
@@ -397,6 +397,15 @@ def detect_openings(
             evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
             behind_ratio = behind_pts / max(evid_pts, 1.0)
             sem_door_hits = int((n_sem_door[bottom:top + 1, cs:ce] > 0).sum()) if n_sem_door is not None else 0
+
+            # Without semantic door support, require the stricter geometric/color threshold
+            # and don't steal elevated regions that SegFormer explicitly tagged as windows.
+            if sem_door_hits == 0:
+                if float(np.mean(open_frac[cs:ce])) < 0.42:
+                    continue
+                if n_sem_win is not None and behind_ratio < 0.35 and bottom * cell > 0.12 * room_h:
+                    if int((n_sem_win[bottom:top + 1, cs:ce] > 0).sum()) >= 5:
+                        continue
 
             # Reject cabinets in front of a real wall or full-wall unframed color blocks
             top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
