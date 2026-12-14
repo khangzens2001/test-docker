@@ -645,6 +645,19 @@ def run_inference_pipeline(
     if device == "cuda":
         torch.cuda.empty_cache()
 
+    sem_door_pts, sem_win_pts = None, None
+    try:
+        from floorplan_generator.core.opening_segmenter import extract_opening_points_from_views
+
+        sem_door_pts, sem_win_pts = extract_opening_points_from_views(
+            images=tensor_to_numpy(predictions["images"]),
+            world_points=tensor_to_numpy(predictions["world_points"]),
+            world_conf=tensor_to_numpy(predictions["world_points_conf"]),
+            conf_threshold=conf_threshold,
+        )
+    except Exception as exc:
+        print(f"[OpeningSegmenter] Warning: {exc}", flush=True)
+
     image_names = [os.path.basename(p) for p in image_paths]
     clean_dir = os.path.join(out_dir, "clean")
     os.makedirs(clean_dir, exist_ok=True)
@@ -687,10 +700,30 @@ def run_inference_pipeline(
         except Exception as exc:
             print(f"[CameraCenters] Warning: {exc}", flush=True)
 
+    extra_sem_pts = None
+    n_sem_door = 0
+    if sem_door_pts is not None or sem_win_pts is not None:
+        d_arr = sem_door_pts if sem_door_pts is not None else np.empty((0, 3), dtype=np.float64)
+        w_arr = sem_win_pts if sem_win_pts is not None else np.empty((0, 3), dtype=np.float64)
+        n_sem_door = len(d_arr)
+        if len(d_arr) + len(w_arr) > 0:
+            extra_sem_pts = np.vstack([d_arr, w_arr])
+
     alignment_info = align_clean_ply_to_manhattan(
         clean_info["output"],
+        extra_points=extra_sem_pts,
         camera_centers=camera_centers,
     )
+    extra_aligned = alignment_info.pop("_extra_aligned", None)
+    aligned_door_pts = None
+    aligned_win_pts = None
+    if sem_door_pts is not None or sem_win_pts is not None:
+        if extra_aligned is not None and len(extra_aligned) > 0:
+            aligned_door_pts = extra_aligned[:n_sem_door]
+            aligned_win_pts = extra_aligned[n_sem_door:]
+        else:
+            aligned_door_pts = np.empty((0, 3), dtype=np.float64)
+            aligned_win_pts = np.empty((0, 3), dtype=np.float64)
     original_r2 = upload_to_r2(
         clean_info["output"],
         f"ply_clean/{object_prefix}/project_point_cloud_original.ply",
@@ -748,13 +781,19 @@ def run_inference_pipeline(
             try:
                 from floorplan_generator.core.plane_layout import refine_room_metrics_with_planes
 
-                room_metrics, verts_world = refine_room_metrics_with_planes(clean_ply_path, room_metrics)
+                room_metrics, verts_world = refine_room_metrics_with_planes(
+                    clean_ply_path,
+                    room_metrics,
+                    door_pts=aligned_door_pts,
+                    window_pts=aligned_win_pts,
+                )
                 if fp_files.get("metrics_json"):
                     with open(fp_files["metrics_json"], "w", encoding="utf-8") as f:
                         json.dump(room_metrics, f, ensure_ascii=False, indent=2)
                 print(
                     f"[PlaneLayout] {room_metrics.get('layout_confidence')} "
-                    f"doors={room_metrics.get('door_count', 0)}",
+                    f"doors={room_metrics.get('door_count', 0)} "
+                    f"windows={room_metrics.get('window_count', 0)}",
                     flush=True,
                 )
             except Exception as exc:

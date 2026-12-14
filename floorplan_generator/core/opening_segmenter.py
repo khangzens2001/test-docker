@@ -1,0 +1,130 @@
+"""
+2D -> 3D Semantic Opening Extractor using SegFormer (ADE20K).
+
+Runs `nvidia/segformer-b5-finetuned-ade-640-640` on the crisp input views
+already processed by VGGT, extracts pixels belonging to:
+  - class 14: door
+  - class 8:  windowpane
+and maps them to their corresponding VGGT `world_points` 3D coordinates.
+"""
+
+from typing import Optional, Tuple
+
+import numpy as np
+
+ADE20K_WINDOW_ID = 8
+ADE20K_DOOR_ID = 14
+SEGFORMER_MODEL_ID = "nvidia/segformer-b5-finetuned-ade-640-640"
+
+
+def extract_opening_points_from_views(
+    images: np.ndarray,
+    world_points: np.ndarray,
+    world_conf: np.ndarray,
+    conf_threshold: float = 0.45,
+    max_views: int = 24,
+    batch_size: int = 4,
+    max_points_per_class: int = 35000,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Returns `(door_pts, window_pts)` in raw VGGT world coordinates, or `(None, None)`
+    if `transformers` / SegFormer cannot be loaded.
+    """
+    try:
+        import cv2
+        import torch
+        from PIL import Image
+        from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+    except Exception as exc:
+        print(f"[OpeningSegmenter] SegFormer unavailable ({exc}); using geometric fallback.", flush=True)
+        return None, None
+
+    if images is None or world_points is None or world_conf is None:
+        return None, None
+
+    n_views = int(world_points.shape[1])
+    if n_views == 0:
+        return None, None
+
+    view_indices = (
+        np.linspace(0, n_views - 1, max_views, dtype=int)
+        if n_views > max_views
+        else np.arange(n_views, dtype=int)
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
+
+    processor = None
+    seg_model = None
+    door_chunks = []
+    win_chunks = []
+
+    try:
+        print(f"[OpeningSegmenter] Loading {SEGFORMER_MODEL_ID} on {device}...", flush=True)
+        processor = SegformerImageProcessor.from_pretrained(SEGFORMER_MODEL_ID)
+        seg_model = SegformerForSemanticSegmentation.from_pretrained(
+            SEGFORMER_MODEL_ID,
+            torch_dtype=dtype,
+        ).to(device)
+        seg_model.eval()
+
+        for start in range(0, len(view_indices), batch_size):
+            batch_idx = view_indices[start : start + batch_size]
+            pil_batch = []
+            for vi in batch_idx:
+                img = np.transpose(images[0, vi], (1, 2, 0))
+                img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
+                img = np.clip(img, 0, 255).astype(np.uint8)
+                pil_batch.append(Image.fromarray(img))
+
+            inputs = processor(images=pil_batch, return_tensors="pt")
+            inputs = {
+                k: v.to(device=device, dtype=dtype if v.is_floating_point() else v.dtype)
+                for k, v in inputs.items()
+            }
+            with torch.no_grad():
+                logits = seg_model(**inputs).logits  # (B, C, h', w')
+                preds = logits.argmax(dim=1).cpu().numpy().astype(np.uint8)
+
+            for bi, vi in enumerate(batch_idx):
+                pts = world_points[0, vi]
+                conf = world_conf[0, vi]
+                h, w = pts.shape[:2]
+                pred_hw = cv2.resize(preds[bi], (w, h), interpolation=cv2.INTER_NEAREST)
+                valid = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+
+                door_mask = valid & (pred_hw == ADE20K_DOOR_ID)
+                if np.any(door_mask):
+                    door_chunks.append(pts[door_mask].astype(np.float64))
+
+                win_mask = valid & (pred_hw == ADE20K_WINDOW_ID)
+                if np.any(win_mask):
+                    win_chunks.append(pts[win_mask].astype(np.float64))
+
+        door_pts = np.concatenate(door_chunks, axis=0) if door_chunks else np.empty((0, 3), dtype=np.float64)
+        win_pts = np.concatenate(win_chunks, axis=0) if win_chunks else np.empty((0, 3), dtype=np.float64)
+
+        if len(door_pts) > max_points_per_class:
+            sel = np.linspace(0, len(door_pts) - 1, max_points_per_class, dtype=int)
+            door_pts = door_pts[sel]
+        if len(win_pts) > max_points_per_class:
+            sel = np.linspace(0, len(win_pts) - 1, max_points_per_class, dtype=int)
+            win_pts = win_pts[sel]
+
+        print(
+            f"[OpeningSegmenter] Extracted door_pts={len(door_pts)}, window_pts={len(win_pts)} "
+            f"from {len(view_indices)} views.",
+            flush=True,
+        )
+        return door_pts, win_pts
+    except Exception as exc:
+        print(f"[OpeningSegmenter] Inference failed ({exc}); using geometric fallback.", flush=True)
+        return None, None
+    finally:
+        if seg_model is not None:
+            del seg_model
+        if processor is not None:
+            del processor
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

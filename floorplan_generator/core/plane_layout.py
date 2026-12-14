@@ -178,6 +178,43 @@ def _match_wall_plane(
     return best_wp if best_wp is not None else (n_exact, d_exact)
 
 
+def _project_semantic_grid(
+    sem_pts: Optional[np.ndarray],
+    c1: np.ndarray,
+    t: np.ndarray,
+    length: float,
+    n: np.ndarray,
+    d: float,
+    z_floor: float,
+    room_h: float,
+    cell: float,
+    n_rows: int,
+    n_cols: int,
+) -> np.ndarray:
+    """Projects 3D semantic points (door or window) onto wall k's (n_rows, n_cols) grid."""
+    grid = np.zeros((n_rows, n_cols), dtype=np.float64)
+    if sem_pts is None or len(sem_pts) == 0:
+        return grid
+    sem_tol = max(0.06, 0.06 * room_h)
+    z_rel = sem_pts[:, 2] - z_floor
+    signed = sem_pts @ n + d
+    s = (sem_pts[:, :2] - c1) @ t
+    mask = (
+        (z_rel >= 0.0)
+        & (z_rel < room_h)
+        & (s >= 0.0)
+        & (s < length)
+        & (signed <= sem_tol)
+        & (signed >= -0.25 * room_h)
+    )
+    if not np.any(mask):
+        return grid
+    ci = np.clip((s[mask] / cell).astype(int), 0, n_cols - 1)
+    ri = np.clip((z_rel[mask] / cell).astype(int), 0, n_rows - 1)
+    flat = ri * n_cols + ci
+    return np.bincount(flat, minlength=n_rows * n_cols).reshape(n_rows, n_cols).astype(np.float64)
+
+
 def detect_openings(
     pts: np.ndarray,
     cols: np.ndarray,
@@ -186,12 +223,17 @@ def detect_openings(
     z_floor: float,
     z_ceil: float,
     is_cw: bool = False,
+    door_pts: Optional[np.ndarray] = None,
+    window_pts: Optional[np.ndarray] = None,
 ) -> List[Dict]:
     """
     Detects both doors (floor-anchored) and windows (elevated with sill below)
-    along each wall edge `corners[k] -> corners[(k+1)%m]`, while filtering out
-    cabinets/furniture placed in front of a real back wall.
+    along each wall edge `corners[k] -> corners[(k+1)%m]`.
+    When `door_pts` / `window_pts` from 2D SegFormer segmentation are provided,
+    uses semantic 3D votes to eliminate cabinet/glare false positives and catch
+    same-color doors (e.g. frosted-glass bathroom doors).
     """
+    has_semantic = (door_pts is not None) or (window_pts is not None)
     room_h = max(z_ceil - z_floor, 1e-6)
     cell = room_h / 48.0
     tol = max(0.010, 0.014 * room_h)
@@ -268,8 +310,10 @@ def detect_openings(
         else:
             wall_col = local_wall_col
 
-        color_diff = np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.15
-        glare_win = (float(wall_col.mean()) < 0.88) & (b_cols.mean(axis=1) > 0.94)
+        lum = b_cols.mean(axis=1)
+        wall_lum = float(wall_col.mean())
+        door_tint = (np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.11) & (lum < wall_lum - 0.05)
+        color_diff = (np.linalg.norm(b_cols - wall_col[None, :], axis=1) > 0.15) | door_tint
 
         n_cols = max(1, int(np.ceil(length / cell)))
         ci = np.clip((s[band] / cell).astype(int), 0, n_cols - 1)
@@ -277,8 +321,8 @@ def detect_openings(
         flat = ri * n_cols + ci
         size = n_rows * n_cols
 
-        evid = behind | (on_plane & (color_diff | glare_win))
-        wall_ok = on_plane & ~(color_diff | glare_win)
+        evid = behind | (on_plane & color_diff)
+        wall_ok = on_plane & ~color_diff
         n_evid = np.bincount(flat, weights=evid.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
         n_wall = np.bincount(flat, weights=wall_ok.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
         n_behind = np.bincount(flat, weights=behind.astype(np.float64), minlength=size).reshape(n_rows, n_cols)
@@ -292,27 +336,47 @@ def detect_openings(
         open_cell = observed & (n_evid >= np.maximum(2.0, n_wall))
         wall_cell = observed & ~open_cell
 
+        if has_semantic:
+            n_sem_door = _project_semantic_grid(
+                door_pts, c1, t, length, n, d, z_floor, room_h, cell, n_rows, n_cols
+            )
+            n_sem_win = _project_semantic_grid(
+                window_pts, c1, t, length, n, d, z_floor, room_h, cell, n_rows, n_cols
+            )
+            door_obs_grid = observed | (n_sem_door > 0)
+            door_open_grid = (n_sem_door > 0) | (observed & (n_behind >= np.maximum(2.0, n_wall)))
+            win_obs_grid = observed | (n_sem_win > 0)
+            win_open_grid = n_sem_win > 0
+        else:
+            n_sem_door = None
+            n_sem_win = None
+            door_obs_grid = observed
+            door_open_grid = open_cell
+            win_obs_grid = observed
+            win_open_grid = open_cell
+
         claimed_cols = np.zeros(n_cols, dtype=bool)
 
         # 1. Door pass (anchored near floor)
         r0, r1 = int(0.05 * n_rows), int(0.75 * n_rows)
-        body_obs = observed[r0:r1].sum(axis=0)
-        body_open = open_cell[r0:r1].sum(axis=0)
+        body_obs = door_obs_grid[r0:r1].sum(axis=0)
+        body_open = door_open_grid[r0:r1].sum(axis=0)
         obs_frac = body_obs / float(max(r1 - r0, 1))
         open_frac = np.where(body_obs > 0, body_open / np.maximum(body_obs, 1), 0.0)
-        door_cols = _close_1d((obs_frac >= 0.30) & (open_frac >= 0.48), gap=2)
+        min_door_open = 0.28 if has_semantic else 0.42
+        door_cols = _close_1d((obs_frac >= 0.25) & (open_frac >= min_door_open), gap=2)
 
         for cs, ce in _runs(door_cols):
             width = (ce - cs) * cell
-            if width < 0.20 * room_h or width > 0.72 * room_h:
+            if width < 0.18 * room_h or width > 0.78 * room_h:
                 continue
 
-            run_obs = observed[:, cs:ce].sum(axis=1)
-            run_open = open_cell[:, cs:ce].sum(axis=1)
-            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.48
+            run_obs = door_obs_grid[:, cs:ce].sum(axis=1)
+            run_open = door_open_grid[:, cs:ce].sum(axis=1)
+            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= (0.30 if has_semantic else 0.42)
 
             bottom = next((r for r in range(n_rows) if row_ok[r]), None)
-            if bottom is None or bottom * cell > 0.18 * room_h:
+            if bottom is None or bottom * cell > 0.22 * room_h:
                 continue
             top, misses = bottom, 0
             for r in range(bottom, n_rows):
@@ -323,7 +387,7 @@ def detect_openings(
                     if misses > 2:
                         break
             height = (top + 1 - bottom) * cell
-            if height < 0.52 * room_h or height > 0.97 * room_h:
+            if height < 0.45 * room_h or height > 0.97 * room_h:
                 continue
 
             lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
@@ -332,18 +396,24 @@ def detect_openings(
             behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
             evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
             behind_ratio = behind_pts / max(evid_pts, 1.0)
+            sem_door_hits = int((n_sem_door[bottom:top + 1, cs:ce] > 0).sum()) if n_sem_door is not None else 0
 
             # Reject cabinets in front of a real wall or full-wall unframed color blocks
             top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
-            if top_back_wall >= 0.35 and not has_lintel:
+            if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0:
                 continue
-            if (not has_lintel) and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
+            if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
                 continue
 
             conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.55)
-            if has_lintel:
-                conf = min(1.0, conf + 0.12)
+            if has_lintel or sem_door_hits > 0:
+                conf = min(1.0, conf + 0.15)
 
+            evidence = (
+                "segformer_door"
+                if sem_door_hits > 0
+                else ("recess_or_open" if behind_ratio >= 0.5 else "door_leaf_color")
+            )
             claimed_cols[cs:ce] = True
             openings.append({
                 "type": "door",
@@ -354,28 +424,29 @@ def detect_openings(
                 "bottom_m": float(bottom * cell),
                 "confidence": round(conf, 3),
                 "has_lintel": bool(has_lintel),
-                "evidence": "recess_or_open" if behind_ratio >= 0.5 else "door_leaf_color",
+                "evidence": evidence,
             })
 
         # 2. Window pass (elevated above floor with wall sill below)
         w0, w1 = int(0.24 * n_rows), int(0.84 * n_rows)
-        win_obs = observed[w0:w1].sum(axis=0)
-        win_open = open_cell[w0:w1].sum(axis=0)
+        win_obs = win_obs_grid[w0:w1].sum(axis=0)
+        win_open = win_open_grid[w0:w1].sum(axis=0)
         w_obs_frac = win_obs / float(max(w1 - w0, 1))
         w_open_frac = np.where(win_obs > 0, win_open / np.maximum(win_obs, 1), 0.0)
-        win_cols = _close_1d((~claimed_cols) & (w_obs_frac >= 0.35) & (w_open_frac >= 0.55), gap=2)
+        min_win_open = 0.22 if has_semantic else 0.55
+        win_cols = _close_1d((~claimed_cols) & (w_obs_frac >= 0.30) & (w_open_frac >= min_win_open), gap=2)
 
         for cs, ce in _runs(win_cols):
             width = (ce - cs) * cell
-            if width < 0.22 * room_h or width > 0.90 * room_h:
+            if width < 0.18 * room_h or width > 0.90 * room_h:
                 continue
 
-            run_obs = observed[:, cs:ce].sum(axis=1)
-            run_open = open_cell[:, cs:ce].sum(axis=1)
-            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= 0.5
+            run_obs = win_obs_grid[:, cs:ce].sum(axis=1)
+            run_open = win_open_grid[:, cs:ce].sum(axis=1)
+            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= (0.28 if has_semantic else 0.5)
 
             # Find longest elevated vertical run starting above w0*0.7
-            min_bot_r = max(1, int(0.16 * n_rows))
+            min_bot_r = max(1, int(0.14 * n_rows))
             best_span = None
             cur_s = None
             for r in range(min_bot_r, n_rows):
@@ -394,14 +465,14 @@ def detect_openings(
             bottom, top_excl = best_span
             top = top_excl - 1
             height = (top + 1 - bottom) * cell
-            if height < 0.22 * room_h or height > 0.72 * room_h:
+            if height < 0.18 * room_h or height > 0.75 * room_h:
                 continue
-            if (top + 1) * cell > 0.95 * room_h:
+            if (top + 1) * cell > 0.96 * room_h:
                 continue
 
             sill_rows = wall_cell[max(0, bottom - 4):bottom, cs:ce]
             lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
-            has_sill = sill_rows.size > 0 and float(sill_rows.mean()) >= 0.45
+            has_sill = sill_rows.size > 0 and float(sill_rows.mean()) >= (0.35 if has_semantic else 0.45)
             has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.45
             if not has_sill:
                 continue
@@ -409,10 +480,19 @@ def detect_openings(
             behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
             evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
             behind_ratio = behind_pts / max(evid_pts, 1.0)
-            conf = float(np.mean(w_open_frac[cs:ce])) * min(1.0, float(np.mean(w_obs_frac[cs:ce])) / 0.6)
-            if has_lintel:
-                conf = min(1.0, conf + 0.1)
+            sem_win_hits = int((n_sem_win[bottom:top + 1, cs:ce] > 0).sum()) if n_sem_win is not None else 0
+            if not has_semantic and ((not has_lintel) or behind_ratio < 0.28):
+                continue
 
+            conf = float(np.mean(w_open_frac[cs:ce])) * min(1.0, float(np.mean(w_obs_frac[cs:ce])) / 0.6)
+            if has_lintel or sem_win_hits > 0:
+                conf = min(1.0, conf + 0.15)
+
+            evidence = (
+                "segformer_window"
+                if sem_win_hits > 0
+                else ("recess_or_glass" if behind_ratio >= 0.4 else "window_pane")
+            )
             openings.append({
                 "type": "window",
                 "wall_index": k,
@@ -422,7 +502,7 @@ def detect_openings(
                 "bottom_m": float(bottom * cell),
                 "confidence": round(conf, 3),
                 "has_lintel": bool(has_lintel),
-                "evidence": "recess_or_glass" if behind_ratio >= 0.4 else "window_pane",
+                "evidence": evidence,
             })
 
     openings.sort(key=lambda o: (o["wall_index"], o["offset_m"]))
@@ -458,7 +538,12 @@ def _metrics_dict(metrics: RoomMetrics) -> Dict:
         ],
     }
 
-def refine_room_metrics_with_planes(ply_path: str, room_metrics: Dict) -> Tuple[Dict, Optional[List[List[float]]]]:
+def refine_room_metrics_with_planes(
+    ply_path: str,
+    room_metrics: Dict,
+    door_pts: Optional[np.ndarray] = None,
+    window_pts: Optional[np.ndarray] = None,
+) -> Tuple[Dict, Optional[List[List[float]]]]:
     """
     Returns (updated_room_metrics, refined_vertices_world_m).
     Falls back to the original metrics if the plane layout is not trustworthy.
@@ -505,7 +590,17 @@ def refine_room_metrics_with_planes(ply_path: str, room_metrics: Dict) -> Tuple[
     orig_poly = np.asarray(verts_world, dtype=np.float64)
     ox, oy = orig_poly[:, 0], orig_poly[:, 1]
     is_cw = 0.5 * float(np.sum(ox * np.roll(oy, -1) - np.roll(ox, -1) * oy)) < 0
-    detected = detect_openings(pts, cols, orig_poly, wall_planes, z_floor, z_ceil, is_cw=is_cw)
+    detected = detect_openings(
+        pts,
+        cols,
+        orig_poly,
+        wall_planes,
+        z_floor,
+        z_ceil,
+        is_cw=is_cw,
+        door_pts=door_pts,
+        window_pts=window_pts,
+    )
     openings = []
     d_idx, w_idx = 0, 0
     for op in detected:

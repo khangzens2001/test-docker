@@ -39,11 +39,12 @@ RUN conda install -y -c conda-forge libstdcxx-ng && \
     pip install --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
     pip install --no-cache-dir -r requirements_demo.txt && \
-    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" safetensors opencv-python-headless scipy matplotlib shapely
+    pip install --no-cache-dir fastapi uvicorn python-multipart aiofiles boto3 open3d gdown runpod "huggingface-hub>=0.24.0,<0.28.0" "transformers==4.45.2" safetensors opencv-python-headless scipy matplotlib shapely
 
-# 5. Tải trước trọng số model VGGT-1B từ Hugging Face và lưu vào cache (không load vào RAM để tránh OOM)
+# 5. Tải trước trọng số model VGGT-1B và SegFormer (ADE20K) từ Hugging Face và lưu vào cache
 ARG HF_TOKEN
-RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='facebook/VGGT-1B-Commercial', token='${HF_TOKEN}')"
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='facebook/VGGT-1B-Commercial', token='${HF_TOKEN}')" && \
+    python -c "from transformers import SegformerImageProcessor, SegformerForSemanticSegmentation; SegformerImageProcessor.from_pretrained('nvidia/segformer-b5-finetuned-ade-640-640'); SegformerForSemanticSegmentation.from_pretrained('nvidia/segformer-b5-finetuned-ade-640-640')"
 
 # 6. Copy floorplan generator, icons, file API Server chính và handler vào thư mục space
 COPY floorplan_generator /app/vggt-space/floorplan_generator
