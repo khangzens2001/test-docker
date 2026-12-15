@@ -27,32 +27,19 @@ FURNITURE_LABEL_KEYWORDS = (
     "desk",
     "refrigerator",
 )
-WALL_PILLAR_LABEL_KEYWORDS = (
-    "wall",
-    "column",
-    "pillar",
-)
 
 
-def _resolve_class_ids(model, keywords: tuple) -> set:
+def _resolve_furniture_class_ids(model) -> set:
     id2label = getattr(getattr(model, "config", None), "id2label", None) or {}
     ids = set()
     for cid, label in id2label.items():
         low = str(label).lower()
-        if any(kw in low for kw in keywords):
+        if any(kw in low for kw in FURNITURE_LABEL_KEYWORDS):
             try:
                 ids.add(int(cid))
             except (TypeError, ValueError):
                 pass
     return ids
-
-
-def _cap_points(chunks: list, max_points: int) -> np.ndarray:
-    arr = np.concatenate(chunks, axis=0) if chunks else np.empty((0, 3), dtype=np.float64)
-    if len(arr) > max_points:
-        sel = np.linspace(0, len(arr) - 1, max_points, dtype=int)
-        arr = arr[sel]
-    return arr
 
 
 def extract_opening_points_from_views(
@@ -64,16 +51,12 @@ def extract_opening_points_from_views(
     batch_size: int = 4,
     max_points_per_class: int = 35000,
     return_furniture: bool = False,
-    return_wall_pillars: bool = False,
 ):
     """
-    Returns `(door_pts, window_pts)` in raw VGGT world coordinates (plus
-    `furniture_pts` when `return_furniture=True`, and `wall_pillar_pts` when
-    `return_wall_pillars=True`), or `None` tuple if SegFormer cannot be loaded.
+    Returns `(door_pts, window_pts)` in raw VGGT world coordinates (or
+    `(door_pts, window_pts, furniture_pts)` when `return_furniture=True`),
+    or `(None, None)` / `(None, None, None)` if SegFormer cannot be loaded.
     """
-    def _empty_ret():
-        n_extra = int(return_furniture) + int(return_wall_pillars)
-        return (None,) * (2 + n_extra)
     try:
         import cv2
         import torch
@@ -81,14 +64,14 @@ def extract_opening_points_from_views(
         from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
     except Exception as exc:
         print(f"[OpeningSegmenter] SegFormer unavailable ({exc}); using geometric fallback.", flush=True)
-        return _empty_ret()
+        return (None, None, None) if return_furniture else (None, None)
 
     if images is None or world_points is None or world_conf is None:
-        return _empty_ret()
+        return (None, None, None) if return_furniture else (None, None)
 
     n_views = int(world_points.shape[1])
     if n_views == 0:
-        return _empty_ret()
+        return (None, None, None) if return_furniture else (None, None)
 
     view_indices = (
         np.linspace(0, n_views - 1, max_views, dtype=int)
@@ -104,7 +87,6 @@ def extract_opening_points_from_views(
     door_chunks = []
     win_chunks = []
     furn_chunks = []
-    wall_chunks = []
 
     try:
         print(f"[OpeningSegmenter] Loading {SEGFORMER_MODEL_ID} on {device}...", flush=True)
@@ -114,8 +96,7 @@ def extract_opening_points_from_views(
             torch_dtype=dtype,
         ).to(device)
         seg_model.eval()
-        furn_ids = _resolve_class_ids(seg_model, FURNITURE_LABEL_KEYWORDS) if return_furniture else set()
-        wall_ids = _resolve_class_ids(seg_model, WALL_PILLAR_LABEL_KEYWORDS) if return_wall_pillars else set()
+        furn_ids = _resolve_furniture_class_ids(seg_model) if return_furniture else set()
 
         for start in range(0, len(view_indices), batch_size):
             batch_idx = view_indices[start : start + batch_size]
@@ -155,30 +136,29 @@ def extract_opening_points_from_views(
                     if np.any(furn_mask):
                         furn_chunks.append(pts[furn_mask].astype(np.float64))
 
-                if wall_ids:
-                    wall_mask = valid & np.isin(pred_hw, list(wall_ids))
-                    if np.any(wall_mask):
-                        wall_chunks.append(pts[wall_mask].astype(np.float64))
+        door_pts = np.concatenate(door_chunks, axis=0) if door_chunks else np.empty((0, 3), dtype=np.float64)
+        win_pts = np.concatenate(win_chunks, axis=0) if win_chunks else np.empty((0, 3), dtype=np.float64)
+        furn_pts = np.concatenate(furn_chunks, axis=0) if furn_chunks else np.empty((0, 3), dtype=np.float64)
 
-        door_pts = _cap_points(door_chunks, max_points_per_class)
-        win_pts = _cap_points(win_chunks, max_points_per_class)
-        furn_pts = _cap_points(furn_chunks, max_points_per_class)
-        wall_pts = _cap_points(wall_chunks, max_points_per_class)
+        if len(door_pts) > max_points_per_class:
+            sel = np.linspace(0, len(door_pts) - 1, max_points_per_class, dtype=int)
+            door_pts = door_pts[sel]
+        if len(win_pts) > max_points_per_class:
+            sel = np.linspace(0, len(win_pts) - 1, max_points_per_class, dtype=int)
+            win_pts = win_pts[sel]
+        if len(furn_pts) > max_points_per_class:
+            sel = np.linspace(0, len(furn_pts) - 1, max_points_per_class, dtype=int)
+            furn_pts = furn_pts[sel]
 
         print(
             f"[OpeningSegmenter] Extracted door_pts={len(door_pts)}, window_pts={len(win_pts)}, "
-            f"furniture_pts={len(furn_pts)}, wall_pillar_pts={len(wall_pts)} from {len(view_indices)} views.",
+            f"furniture_pts={len(furn_pts)} from {len(view_indices)} views.",
             flush=True,
         )
-        ret = [door_pts, win_pts]
-        if return_furniture:
-            ret.append(furn_pts)
-        if return_wall_pillars:
-            ret.append(wall_pts)
-        return tuple(ret)
+        return (door_pts, win_pts, furn_pts) if return_furniture else (door_pts, win_pts)
     except Exception as exc:
         print(f"[OpeningSegmenter] Inference failed ({exc}); using geometric fallback.", flush=True)
-        return _empty_ret()
+        return (None, None, None) if return_furniture else (None, None)
     finally:
         if seg_model is not None:
             del seg_model
