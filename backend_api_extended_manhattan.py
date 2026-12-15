@@ -216,6 +216,8 @@ def detect_floor_normal(
     points: np.ndarray,
     colors: Optional[np.ndarray] = None,
     camera_centers: Optional[np.ndarray] = None,
+    floor_pts: Optional[np.ndarray] = None,
+    ceiling_pts: Optional[np.ndarray] = None,
     max_sample: int = 80_000,
 ):
     """
@@ -287,6 +289,11 @@ def detect_floor_normal(
     best_up = np.array([0.0, 0.0, 1.0])
     best_cnt_out = 0
 
+    has_sem_floor = floor_pts is not None and len(floor_pts) >= 50
+    has_sem_ceil = ceiling_pts is not None and len(ceiling_pts) >= 50
+    f_arr = np.asarray(floor_pts, dtype=np.float64) if has_sem_floor else None
+    c_arr = np.asarray(ceiling_pts, dtype=np.float64) if has_sem_ceil else None
+
     for n, cnt in planes:
         proj = sample @ n
         lo, hi = np.percentile(proj, [2, 98])
@@ -307,8 +314,34 @@ def detect_floor_normal(
             vert_ratio = float(np.std(cam_c @ n)) / cam_span
             cam_bonus = 1.0 + max(0.0, 0.40 - vert_ratio) * 2.5
 
-        s_hi = cam_bonus * (flat_hi * (1.0 + 18.0 * br_hi) + 0.5 * flat_lo + 2.0 * max(0.0, near_lo - near_hi))
-        s_lo = cam_bonus * (flat_lo * (1.0 + 18.0 * br_lo) + 0.5 * flat_hi + 2.0 * max(0.0, near_hi - near_lo))
+        sem_hi, sem_lo = 0.0, 0.0
+        if has_sem_floor or has_sem_ceil:
+            c_flat, f_flat = 0.0, 0.0
+            c_med = f_med = 0.5 * (lo + hi)
+            if c_arr is not None:
+                cp = c_arr @ n
+                c_med = float(np.median(cp))
+                c_flat = max(0.0, 1.0 - float(np.std(cp)) / (0.15 * span))
+            if f_arr is not None:
+                fp = f_arr @ n
+                f_med = float(np.median(fp))
+                f_flat = max(0.0, 1.0 - float(np.std(fp)) / (0.15 * span))
+            if c_arr is not None and f_arr is not None:
+                sep = float(np.clip((c_med - f_med) / span, -1.0, 1.0))
+                flat_w = 0.5 + 0.5 * (c_flat + f_flat)
+                sem_hi = 20.0 * max(0.0, sep) * flat_w
+                sem_lo = 20.0 * max(0.0, -sep) * flat_w
+            elif c_arr is not None:
+                pos = float(np.clip((c_med - 0.5 * (lo + hi)) / (0.5 * span), -1.0, 1.0))
+                sem_hi = 15.0 * max(0.0, pos) * c_flat
+                sem_lo = 15.0 * max(0.0, -pos) * c_flat
+            else:
+                pos = float(np.clip((0.5 * (lo + hi) - f_med) / (0.5 * span), -1.0, 1.0))
+                sem_hi = 15.0 * max(0.0, pos) * f_flat
+                sem_lo = 15.0 * max(0.0, -pos) * f_flat
+
+        s_hi = sem_hi + cam_bonus * (flat_hi * (1.0 + 0.3 * br_hi) + 0.5 * flat_lo + 2.0 * max(0.0, near_lo - near_hi))
+        s_lo = sem_lo + cam_bonus * (flat_lo * (1.0 + 0.3 * br_lo) + 0.5 * flat_hi + 2.0 * max(0.0, near_hi - near_lo))
 
         if s_hi > best_score:
             best_score, best_up, best_cnt_out = s_hi, n, cnt
@@ -357,6 +390,8 @@ def align_clean_ply_to_manhattan(
     path: str,
     extra_points: Optional[np.ndarray] = None,
     camera_centers: Optional[np.ndarray] = None,
+    floor_pts: Optional[np.ndarray] = None,
+    ceiling_pts: Optional[np.ndarray] = None,
 ) -> dict:
     clean_path = Path(path)
     pcd = o3d.io.read_point_cloud(str(clean_path))
@@ -367,7 +402,11 @@ def align_clean_ply_to_manhattan(
     colors = np.asarray(pcd.colors) if pcd.has_colors() else None
     center = points.mean(axis=0)
     up_axis, normal, inliers, candidates, floor_tilt, threshold = detect_floor_normal(
-        points, colors=colors, camera_centers=camera_centers
+        points,
+        colors=colors,
+        camera_centers=camera_centers,
+        floor_pts=floor_pts,
+        ceiling_pts=ceiling_pts,
     )
 
     # Rotate detected Floor->Ceiling vector directly to canonical Z-up [0, 0, 1]
@@ -632,6 +671,13 @@ def run_inference_pipeline(
     with open(os.path.join(out_dir, "metadata.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
 
+    try:
+        from floorplan_generator.core.image_preprocessor import preprocess_images_for_vggt
+
+        image_paths = preprocess_images_for_vggt(image_paths, out_dir)
+    except Exception as exc:
+        print(f"[ImagePreproc] Warning: {exc}", flush=True)
+
     m = get_model()
     images = load_and_preprocess_images(image_paths).to(device)
     with torch.no_grad():
@@ -645,16 +691,17 @@ def run_inference_pipeline(
     if device == "cuda":
         torch.cuda.empty_cache()
 
-    sem_door_pts, sem_win_pts, sem_furn_pts = None, None, None
+    sem_door_pts, sem_win_pts, sem_furn_pts, sem_floor_pts, sem_ceil_pts = None, None, None, None, None
     try:
         from floorplan_generator.core.opening_segmenter import extract_opening_points_from_views
 
-        sem_door_pts, sem_win_pts, sem_furn_pts = extract_opening_points_from_views(
+        sem_door_pts, sem_win_pts, sem_furn_pts, sem_floor_pts, sem_ceil_pts = extract_opening_points_from_views(
             images=tensor_to_numpy(predictions["images"]),
             world_points=tensor_to_numpy(predictions["world_points"]),
             world_conf=tensor_to_numpy(predictions["world_points_conf"]),
             conf_threshold=conf_threshold,
             return_furniture=True,
+            return_floor_ceiling=True,
         )
     except Exception as exc:
         print(f"[OpeningSegmenter] Warning: {exc}", flush=True)
@@ -717,6 +764,8 @@ def run_inference_pipeline(
         clean_info["output"],
         extra_points=extra_sem_pts,
         camera_centers=camera_centers,
+        floor_pts=sem_floor_pts,
+        ceiling_pts=sem_ceil_pts,
     )
     extra_aligned = alignment_info.pop("_extra_aligned", None)
     aligned_door_pts = None
