@@ -363,9 +363,6 @@ def detect_openings(
             ]
 
         claimed_cols = np.zeros(n_cols, dtype=bool)
-        is_partial_height = room_h < 1.85
-        max_door_w = max(0.78 * room_h, 1.05) if is_partial_height else 0.78 * room_h
-        max_door_h = 1.01 * room_h if is_partial_height else 0.97 * room_h
 
         # 1. Door passes (anchored near floor)
         r0, r1 = int(0.05 * n_rows), int(0.75 * n_rows)
@@ -380,7 +377,7 @@ def detect_openings(
                 if np.any(claimed_cols[cs:ce]):
                     continue
                 width = (ce - cs) * cell
-                if width < 0.18 * room_h or width > max_door_w:
+                if width < 0.18 * room_h or width > 0.78 * room_h:
                     continue
 
                 run_obs = d_obs_grid[:, cs:ce].sum(axis=1)
@@ -399,7 +396,7 @@ def detect_openings(
                         if misses > 2:
                             break
                 height = (top + 1 - bottom) * cell
-                if height < 0.45 * room_h or height > max_door_h:
+                if height < 0.45 * room_h or height > 0.97 * room_h:
                     continue
 
                 lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
@@ -419,8 +416,7 @@ def detect_openings(
                 top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
                 if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0:
                     continue
-                full_h_block = (not is_partial_height) and (height > 0.88 * room_h)
-                if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or full_h_block) and behind_ratio < 0.35:
+                if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
                     continue
 
                 conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.55)
