@@ -552,11 +552,133 @@ def _metrics_dict(metrics: RoomMetrics) -> Dict:
         ],
     }
 
+def _edge_sem_fraction(
+    sem_pts: Optional[np.ndarray],
+    p1: np.ndarray,
+    p2: np.ndarray,
+    z_floor: float,
+    z_ceil: float,
+    tol: float = 0.12,
+) -> Tuple[int, float]:
+    """Returns (point_count, covered_length_fraction) of semantic points along segment p1->p2."""
+    if sem_pts is None or len(sem_pts) == 0:
+        return 0, 0.0
+    vec = p2 - p1
+    length = float(np.linalg.norm(vec))
+    if length < 1e-4:
+        return 0, 0.0
+    t = vec / length
+    n = np.array([-t[1], t[0]], dtype=np.float64)
+    rel = sem_pts[:, :2] - p1
+    s = rel @ t
+    perp = np.abs(rel @ n)
+    z = sem_pts[:, 2]
+    mask = (z >= z_floor) & (z <= z_ceil) & (s >= -0.04) & (s <= length + 0.04) & (perp <= tol)
+    cnt = int(np.count_nonzero(mask))
+    if cnt == 0:
+        return 0, 0.0
+    n_bins = max(4, int(np.ceil(length / 0.08)))
+    bi = np.clip((s[mask] / length * n_bins).astype(int), 0, n_bins - 1)
+    cov = float(len(np.unique(bi))) / float(n_bins)
+    return cnt, cov
+
+
+def _heal_furniture_corner_notches(
+    poly: np.ndarray,
+    is_cw: bool,
+    z_floor: float,
+    z_ceil: float,
+    furniture_pts: Optional[np.ndarray] = None,
+    door_pts: Optional[np.ndarray] = None,
+    window_pts: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Detects concave corner indentations caused by wall-hugging cabinets/wardrobes
+    (e.g. shoe cabinet in an entryway corner) and bridges them back to the outer
+    corner intersection, while preserving real structural alcoves and doorways.
+    """
+    pts_list = [p.copy() for p in poly]
+    changed = True
+    while changed and len(pts_list) >= 6:
+        changed = False
+        m = len(pts_list)
+        for i in range(m):
+            p_prev = pts_list[(i - 1) % m]
+            p_a = pts_list[i]
+            p_b = pts_list[(i + 1) % m]
+            p_c = pts_list[(i + 2) % m]
+            p_next = pts_list[(i + 3) % m]
+
+            e0 = p_a - p_prev
+            e1 = p_b - p_a
+            e2 = p_c - p_b
+            e3 = p_next - p_c
+            L0, L1, L2, L3 = (
+                float(np.linalg.norm(e0)),
+                float(np.linalg.norm(e1)),
+                float(np.linalg.norm(e2)),
+                float(np.linalg.norm(e3)),
+            )
+            if min(L0, L1, L2, L3) < 1e-4:
+                continue
+            u0, u1, u2, u3 = e0 / L0, e1 / L1, e2 / L2, e3 / L3
+
+            # Orthogonal corner notch: e0 // e2, e1 // e3, e1 _|_ e2
+            if np.dot(u0, u2) < 0.95 or np.dot(u1, u3) < 0.95 or abs(np.dot(u1, u2)) > 0.10:
+                continue
+
+            cross_a = float(u0[0] * u1[1] - u0[1] * u1[0])
+            cross_b = float(u1[0] * u2[1] - u1[1] * u2[0])
+            cross_c = float(u2[0] * u3[1] - u2[1] * u3[0])
+            is_concave_b = (cross_b > 0.5) if is_cw else (cross_b < -0.5)
+            is_convex_a = (cross_a < -0.5) if is_cw else (cross_a > 0.5)
+            is_convex_c = (cross_c < -0.5) if is_cw else (cross_c > 0.5)
+            if not (is_concave_b and is_convex_a and is_convex_c):
+                continue
+
+            min_len, max_len = min(L1, L2), max(L1, L2)
+            if min_len > 0.75 or max_len > 1.80:
+                continue
+
+            # Never bridge an edge that contains a door or window
+            d1_c, d1_cov = _edge_sem_fraction(door_pts, p_a, p_b, z_floor, z_ceil)
+            d2_c, d2_cov = _edge_sem_fraction(door_pts, p_b, p_c, z_floor, z_ceil)
+            w1_c, w1_cov = _edge_sem_fraction(window_pts, p_a, p_b, z_floor, z_ceil)
+            w2_c, w2_cov = _edge_sem_fraction(window_pts, p_b, p_c, z_floor, z_ceil)
+            if (d1_c >= 10 and d1_cov >= 0.20) or (d2_c >= 10 and d2_cov >= 0.20):
+                continue
+            if (w1_c >= 10 and w1_cov >= 0.20) or (w2_c >= 10 and w2_cov >= 0.20):
+                continue
+
+            f1_c, f1_cov = _edge_sem_fraction(furniture_pts, p_a, p_b, z_floor, z_ceil)
+            f2_c, f2_cov = _edge_sem_fraction(furniture_pts, p_b, p_c, z_floor, z_ceil)
+            has_sem_furn = (f1_c >= 10 and f1_cov >= 0.25) or (f2_c >= 10 and f2_cov >= 0.25)
+            is_shallow_strip = (min_len <= 0.22) and (max_len >= 2.5 * min_len)
+            if not (has_sem_furn or is_shallow_strip):
+                continue
+
+            p_corner = p_a + (p_c - p_b)
+            # Replace p_a, p_b, p_c with p_corner
+            remove_idx = {i, (i + 1) % m, (i + 2) % m}
+            new_pts = []
+            for idx in range(m):
+                if idx == i:
+                    new_pts.append(p_corner)
+                elif idx not in remove_idx:
+                    new_pts.append(pts_list[idx])
+            pts_list = new_pts
+            changed = True
+            break
+
+    return np.asarray(pts_list, dtype=np.float64)
+
+
 def refine_room_metrics_with_planes(
     ply_path: str,
     room_metrics: Dict,
     door_pts: Optional[np.ndarray] = None,
     window_pts: Optional[np.ndarray] = None,
+    furniture_pts: Optional[np.ndarray] = None,
 ) -> Tuple[Dict, Optional[List[List[float]]]]:
     """
     Returns (updated_room_metrics, refined_vertices_world_m).
@@ -604,6 +726,31 @@ def refine_room_metrics_with_planes(
     orig_poly = np.asarray(verts_world, dtype=np.float64)
     ox, oy = orig_poly[:, 0], orig_poly[:, 1]
     is_cw = 0.5 * float(np.sum(ox * np.roll(oy, -1) - np.roll(ox, -1) * oy)) < 0
+
+    healed_poly = _heal_furniture_corner_notches(
+        orig_poly,
+        is_cw=is_cw,
+        z_floor=z_floor,
+        z_ceil=z_ceil,
+        furniture_pts=furniture_pts,
+        door_pts=door_pts,
+        window_pts=window_pts,
+    )
+    if len(healed_poly) != len(orig_poly):
+        orig_poly = healed_poly
+        verts_world = orig_poly.tolist()
+        if isinstance(new_metrics.get("projection_cleaning"), dict):
+            pc = dict(new_metrics["projection_cleaning"])
+            if isinstance(pc.get("topdown"), dict):
+                td = dict(pc["topdown"])
+                td["vertices_world_m"] = verts_world
+                td["vertices_count"] = len(verts_world)
+                pc["topdown"] = td
+            new_metrics["projection_cleaning"] = pc
+        recomputed = RoomMetrics((orig_poly * 1000.0).tolist(), final_height_mm)
+        new_metrics.update(_metrics_dict(recomputed))
+        ox, oy = orig_poly[:, 0], orig_poly[:, 1]
+        is_cw = 0.5 * float(np.sum(ox * np.roll(oy, -1) - np.roll(ox, -1) * oy)) < 0
     detected = detect_openings(
         pts,
         cols,
