@@ -344,97 +344,106 @@ def detect_openings(
                 window_pts, c1, t, length, n, d, z_floor, room_h, cell, n_rows, n_cols
             )
             door_obs_grid = observed | (n_sem_door > 0)
-            door_open_grid = (n_sem_door > 0) | open_cell
+            door_sem_open = (n_sem_door > 0) | (observed & (n_behind >= np.maximum(2.0, n_wall)))
             win_obs_grid = observed | (n_sem_win > 0)
             win_open_grid = n_sem_win > 0
+            # Pass 1: semantic + recessed doors (keeps SegFormer door bounds tight).
+            # Pass 2: geometric/color fallback only on unclaimed columns.
+            door_passes = [
+                (door_obs_grid, door_sem_open, 0.28, 0.30, True),
+                (observed, open_cell, 0.42, 0.42, False),
+            ]
         else:
             n_sem_door = None
             n_sem_win = None
-            door_obs_grid = observed
-            door_open_grid = open_cell
             win_obs_grid = observed
             win_open_grid = open_cell
+            door_passes = [
+                (observed, open_cell, 0.42, 0.42, False),
+            ]
 
         claimed_cols = np.zeros(n_cols, dtype=bool)
+        is_partial_height = room_h < 1.85
+        max_door_w = max(0.78 * room_h, 1.05) if is_partial_height else 0.78 * room_h
+        max_door_h = 1.01 * room_h if is_partial_height else 0.97 * room_h
 
-        # 1. Door pass (anchored near floor)
+        # 1. Door passes (anchored near floor)
         r0, r1 = int(0.05 * n_rows), int(0.75 * n_rows)
-        body_obs = door_obs_grid[r0:r1].sum(axis=0)
-        body_open = door_open_grid[r0:r1].sum(axis=0)
-        obs_frac = body_obs / float(max(r1 - r0, 1))
-        open_frac = np.where(body_obs > 0, body_open / np.maximum(body_obs, 1), 0.0)
-        min_door_open = 0.28 if has_semantic else 0.42
-        door_cols = _close_1d((obs_frac >= 0.25) & (open_frac >= min_door_open), gap=2)
+        for d_obs_grid, d_open_grid, min_door_open, min_row_open, is_sem_pass in door_passes:
+            body_obs = d_obs_grid[r0:r1].sum(axis=0)
+            body_open = d_open_grid[r0:r1].sum(axis=0)
+            obs_frac = body_obs / float(max(r1 - r0, 1))
+            open_frac = np.where(body_obs > 0, body_open / np.maximum(body_obs, 1), 0.0)
+            door_cols = _close_1d((~claimed_cols) & (obs_frac >= 0.25) & (open_frac >= min_door_open), gap=2)
 
-        for cs, ce in _runs(door_cols):
-            width = (ce - cs) * cell
-            if width < 0.18 * room_h or width > 0.78 * room_h:
-                continue
-
-            run_obs = door_obs_grid[:, cs:ce].sum(axis=1)
-            run_open = door_open_grid[:, cs:ce].sum(axis=1)
-            row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= (0.30 if has_semantic else 0.42)
-
-            bottom = next((r for r in range(n_rows) if row_ok[r]), None)
-            if bottom is None or bottom * cell > 0.22 * room_h:
-                continue
-            top, misses = bottom, 0
-            for r in range(bottom, n_rows):
-                if row_ok[r]:
-                    top, misses = r, 0
-                else:
-                    misses += 1
-                    if misses > 2:
-                        break
-            height = (top + 1 - bottom) * cell
-            if height < 0.45 * room_h or height > 0.97 * room_h:
-                continue
-
-            lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
-            has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.45
-
-            behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
-            evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
-            behind_ratio = behind_pts / max(evid_pts, 1.0)
-            sem_door_hits = int((n_sem_door[bottom:top + 1, cs:ce] > 0).sum()) if n_sem_door is not None else 0
-
-            # Without semantic door support, require the stricter geometric/color threshold
-            # and don't steal elevated regions that SegFormer explicitly tagged as windows.
-            if sem_door_hits == 0:
-                if float(np.mean(open_frac[cs:ce])) < 0.42:
+            for cs, ce in _runs(door_cols):
+                if np.any(claimed_cols[cs:ce]):
                     continue
-                if n_sem_win is not None and behind_ratio < 0.35 and bottom * cell > 0.12 * room_h:
+                width = (ce - cs) * cell
+                if width < 0.18 * room_h or width > max_door_w:
+                    continue
+
+                run_obs = d_obs_grid[:, cs:ce].sum(axis=1)
+                run_open = d_open_grid[:, cs:ce].sum(axis=1)
+                row_ok = np.where(run_obs > 0, run_open / np.maximum(run_obs, 1), 0.0) >= min_row_open
+
+                bottom = next((r for r in range(n_rows) if row_ok[r]), None)
+                if bottom is None or bottom * cell > 0.22 * room_h:
+                    continue
+                top, misses = bottom, 0
+                for r in range(bottom, n_rows):
+                    if row_ok[r]:
+                        top, misses = r, 0
+                    else:
+                        misses += 1
+                        if misses > 2:
+                            break
+                height = (top + 1 - bottom) * cell
+                if height < 0.45 * room_h or height > max_door_h:
+                    continue
+
+                lintel_rows = wall_cell[top + 1:min(n_rows, top + 5), cs:ce]
+                has_lintel = lintel_rows.size > 0 and float(lintel_rows.mean()) >= 0.45
+
+                behind_pts = float(n_behind[bottom:top + 1, cs:ce].sum())
+                evid_pts = float(n_evid[bottom:top + 1, cs:ce].sum())
+                behind_ratio = behind_pts / max(evid_pts, 1.0)
+                sem_door_hits = int((n_sem_door[bottom:top + 1, cs:ce] > 0).sum()) if n_sem_door is not None else 0
+
+                # In the color fallback pass, don't steal elevated regions SegFormer tagged as windows.
+                if (not is_sem_pass) and n_sem_win is not None and behind_ratio < 0.35 and bottom * cell > 0.12 * room_h:
                     if int((n_sem_win[bottom:top + 1, cs:ce] > 0).sum()) >= 5:
                         continue
 
-            # Reject cabinets in front of a real wall or full-wall unframed color blocks
-            top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
-            if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0:
-                continue
-            if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
-                continue
+                # Reject cabinets in front of a real wall or full-wall unframed color blocks
+                top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
+                if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0:
+                    continue
+                full_h_block = (not is_partial_height) and (height > 0.88 * room_h)
+                if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or full_h_block) and behind_ratio < 0.35:
+                    continue
 
-            conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.55)
-            if has_lintel or sem_door_hits > 0:
-                conf = min(1.0, conf + 0.15)
+                conf = float(np.mean(open_frac[cs:ce])) * min(1.0, float(np.mean(obs_frac[cs:ce])) / 0.55)
+                if has_lintel or sem_door_hits > 0:
+                    conf = min(1.0, conf + 0.15)
 
-            evidence = (
-                "segformer_door"
-                if sem_door_hits > 0
-                else ("recess_or_open" if behind_ratio >= 0.5 else "door_leaf_color")
-            )
-            claimed_cols[cs:ce] = True
-            openings.append({
-                "type": "door",
-                "wall_index": k,
-                "offset_m": float(cs * cell),
-                "width_m": float(width),
-                "height_m": float(height),
-                "bottom_m": float(bottom * cell),
-                "confidence": round(conf, 3),
-                "has_lintel": bool(has_lintel),
-                "evidence": evidence,
-            })
+                evidence = (
+                    "segformer_door"
+                    if sem_door_hits > 0
+                    else ("recess_or_open" if behind_ratio >= 0.5 else "door_leaf_color")
+                )
+                claimed_cols[cs:ce] = True
+                openings.append({
+                    "type": "door",
+                    "wall_index": k,
+                    "offset_m": float(cs * cell),
+                    "width_m": float(width),
+                    "height_m": float(height),
+                    "bottom_m": float(bottom * cell),
+                    "confidence": round(conf, 3),
+                    "has_lintel": bool(has_lintel),
+                    "evidence": evidence,
+                })
 
         # 2. Window pass (elevated above floor with wall sill below)
         w0, w1 = int(0.24 * n_rows), int(0.84 * n_rows)
