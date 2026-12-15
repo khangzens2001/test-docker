@@ -591,6 +591,7 @@ def _heal_furniture_corner_notches(
     furniture_pts: Optional[np.ndarray] = None,
     door_pts: Optional[np.ndarray] = None,
     window_pts: Optional[np.ndarray] = None,
+    wall_pillar_pts: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Detects concave corner indentations caused by wall-hugging cabinets/wardrobes
@@ -640,20 +641,33 @@ def _heal_furniture_corner_notches(
             if min_len > 0.75 or max_len > 1.80:
                 continue
 
-            # Never bridge an edge that contains a door or window
+            f1_c, f1_cov = _edge_sem_fraction(furniture_pts, p_a, p_b, z_floor, z_ceil)
+            f2_c, f2_cov = _edge_sem_fraction(furniture_pts, p_b, p_c, z_floor, z_ceil)
+            wp1_c, wp1_cov = _edge_sem_fraction(wall_pillar_pts, p_a, p_b, z_floor, z_ceil)
+            wp2_c, wp2_cov = _edge_sem_fraction(wall_pillar_pts, p_b, p_c, z_floor, z_ceil)
+
+            # Never bridge an edge that is genuinely a door or window (not a misclassified cabinet door)
             d1_c, d1_cov = _edge_sem_fraction(door_pts, p_a, p_b, z_floor, z_ceil)
             d2_c, d2_cov = _edge_sem_fraction(door_pts, p_b, p_c, z_floor, z_ceil)
             w1_c, w1_cov = _edge_sem_fraction(window_pts, p_a, p_b, z_floor, z_ceil)
             w2_c, w2_cov = _edge_sem_fraction(window_pts, p_b, p_c, z_floor, z_ceil)
-            if (d1_c >= 10 and d1_cov >= 0.20) or (d2_c >= 10 and d2_cov >= 0.20):
+            if (d1_c >= 30 and d1_cov >= 0.45 and d1_c > f1_c) or (d2_c >= 30 and d2_cov >= 0.45 and d2_c > f2_c):
                 continue
-            if (w1_c >= 10 and w1_cov >= 0.20) or (w2_c >= 10 and w2_cov >= 0.20):
+            if (w1_c >= 30 and w1_cov >= 0.45 and w1_c > f1_c) or (w2_c >= 30 and w2_cov >= 0.45 and w2_c > f2_c):
                 continue
 
-            f1_c, f1_cov = _edge_sem_fraction(furniture_pts, p_a, p_b, z_floor, z_ceil)
-            f2_c, f2_cov = _edge_sem_fraction(furniture_pts, p_b, p_c, z_floor, z_ceil)
-            has_sem_furn = (f1_c >= 10 and f1_cov >= 0.25) or (f2_c >= 10 and f2_cov >= 0.25)
-            is_shallow_strip = (min_len <= 0.22) and (max_len >= 2.5 * min_len)
+            f_total = f1_c + f2_c
+            wp_total = wp1_c + wp2_c
+            wp_dominant = (
+                (wp_total >= 20)
+                and (wp1_cov >= 0.25 or wp2_cov >= 0.25)
+                and (wp_total >= 1.2 * max(f_total, 1))
+            )
+            if wp_dominant:
+                continue
+
+            has_sem_furn = ((f1_c >= 15 and f1_cov >= 0.25) or (f2_c >= 15 and f2_cov >= 0.25)) and (f_total > wp_total)
+            is_shallow_strip = (min_len <= 0.22) and (max_len >= 2.5 * min_len) and (wp_total == 0 or f_total >= 0.5 * wp_total)
             if not (has_sem_furn or is_shallow_strip):
                 continue
 
@@ -679,6 +693,7 @@ def refine_room_metrics_with_planes(
     door_pts: Optional[np.ndarray] = None,
     window_pts: Optional[np.ndarray] = None,
     furniture_pts: Optional[np.ndarray] = None,
+    wall_pillar_pts: Optional[np.ndarray] = None,
 ) -> Tuple[Dict, Optional[List[List[float]]]]:
     """
     Returns (updated_room_metrics, refined_vertices_world_m).
@@ -735,6 +750,7 @@ def refine_room_metrics_with_planes(
         furniture_pts=furniture_pts,
         door_pts=door_pts,
         window_pts=window_pts,
+        wall_pillar_pts=wall_pillar_pts,
     )
     if len(healed_poly) != len(orig_poly):
         orig_poly = healed_poly
