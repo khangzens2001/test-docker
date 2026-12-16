@@ -512,6 +512,8 @@ def export_point_cloud(
     images = tensor_to_numpy(predictions["images"])
 
     pts_all, rgb_all, conf_all, obj_pts_all = [], [], [], []
+    rescue_pts_all, rescue_rgb_all, rescue_conf_all, rescue_grad_all = [], [], [], []
+    low_conf_threshold = max(0.05, float(conf_threshold) * 0.35) if conf_threshold > 0 else float(conf_threshold)
     per_view = {}
     for view_idx in range(world_points.shape[1]):
         pts = world_points[0, view_idx]
@@ -519,13 +521,16 @@ def export_point_cloud(
         img = np.transpose(images[0, view_idx], (1, 2, 0))
         img = ((img + 1.0) * 127.5) if img.min() < 0 else (img * 255.0)
         img = np.clip(img, 0, 255).astype(np.uint8)
-        base_mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf) & (conf > conf_threshold)
+        finite_mask = np.isfinite(pts).all(axis=-1) & np.isfinite(conf)
+        base_mask = finite_mask & (conf > conf_threshold)
         mask = base_mask
+        km_valid = None
         if keep_masks is not None and view_idx < len(keep_masks) and keep_masks[view_idx] is not None:
             km = keep_masks[view_idx]
             if km.shape[:2] != mask.shape[:2]:
                 import cv2
                 km = cv2.resize(km.astype(np.uint8), (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+            km_valid = km
             mask = base_mask & km
             obj_mask = base_mask & (~km)
             if np.any(obj_mask):
@@ -540,6 +545,23 @@ def export_point_cloud(
             rgb_all.append(img[mask])
             conf_all.append(conf[mask])
 
+        # Pass-2 candidates: low-confidence glare/low-texture pixels
+        if conf_threshold > 0:
+            cand_mask = finite_mask & (~base_mask) & (conf > low_conf_threshold)
+            if km_valid is not None:
+                cand_mask = cand_mask & km_valid
+            if np.any(cand_mask):
+                pts_pad = np.pad(pts, ((1, 1), (1, 1), (0, 0)), mode="edge")
+                diff_x = np.linalg.norm(pts_pad[1:-1, 2:, :] - pts_pad[1:-1, :-2, :], axis=-1)
+                diff_y = np.linalg.norm(pts_pad[2:, 1:-1, :] - pts_pad[:-2, 1:-1, :], axis=-1)
+                local_grad = np.maximum(diff_x, diff_y)
+                cand_mask = cand_mask & np.isfinite(local_grad)
+                if np.any(cand_mask):
+                    rescue_pts_all.append(pts[cand_mask])
+                    rescue_rgb_all.append(img[cand_mask])
+                    rescue_conf_all.append(conf[cand_mask])
+                    rescue_grad_all.append(local_grad[cand_mask])
+
     if not pts_all:
         points = np.empty((0, 3), dtype=np.float32)
         colors = np.empty((0, 3), dtype=np.uint8)
@@ -548,6 +570,40 @@ def export_point_cloud(
         points = np.concatenate(pts_all, axis=0).astype(np.float32)
         colors = np.concatenate(rgb_all, axis=0).astype(np.uint8)
         conf = np.concatenate(conf_all, axis=0).astype(np.float32)
+
+        if rescue_pts_all and len(points) >= 100:
+            try:
+                from scipy.spatial import cKDTree
+
+                r_pts = np.concatenate(rescue_pts_all, axis=0).astype(np.float32)
+                r_rgb = np.concatenate(rescue_rgb_all, axis=0).astype(np.uint8)
+                r_conf = np.concatenate(rescue_conf_all, axis=0).astype(np.float32)
+                r_grad = np.concatenate(rescue_grad_all, axis=0).astype(np.float32)
+
+                room_diag = float(np.linalg.norm(np.percentile(points, 95, axis=0) - np.percentile(points, 5, axis=0)))
+                if room_diag > 1e-6:
+                    smooth_ok = r_grad <= (0.025 * room_diag)
+                    if np.any(smooth_ok):
+                        r_pts = r_pts[smooth_ok]
+                        r_rgb = r_rgb[smooth_ok]
+                        r_conf = r_conf[smooth_ok]
+
+                        # Subsample anchor tree if Pass-1 is huge for fast lookup
+                        anchor_pts = points if len(points) <= 300_000 else points[np.linspace(0, len(points) - 1, 300_000, dtype=int)]
+                        tree = cKDTree(anchor_pts)
+                        dists, _ = tree.query(r_pts, k=1, workers=-1)
+                        anchored = dists <= (0.04 * room_diag)
+                        if np.any(anchored):
+                            points = np.concatenate([points, r_pts[anchored]], axis=0)
+                            colors = np.concatenate([colors, r_rgb[anchored]], axis=0)
+                            conf = np.concatenate([conf, r_conf[anchored]], axis=0)
+                            print(
+                                f"[TwoPassExport] Rescued {int(np.sum(anchored))} smooth low-conf points "
+                                f"(conf>{low_conf_threshold:.2f}).",
+                                flush=True,
+                            )
+            except Exception as exc:
+                print(f"[TwoPassExport] Warning (non-fatal): {exc}", flush=True)
 
     if len(points) > max_points:
         idx = np.argsort(conf)[-max_points:]
@@ -767,6 +823,13 @@ def run_inference_pipeline(
         floor_pts=sem_floor_pts,
         ceiling_pts=sem_ceil_pts,
     )
+    try:
+        from floorplan_generator.core.hole_filler import fill_enclosed_planar_holes_ply
+
+        hole_fill_info = fill_enclosed_planar_holes_ply(clean_info["output"])
+        print(f"[PlanarHoleFill] {hole_fill_info}", flush=True)
+    except Exception as exc:
+        print(f"[PlanarHoleFill] Warning (non-fatal): {exc}", flush=True)
     extra_aligned = alignment_info.pop("_extra_aligned", None)
     aligned_door_pts = None
     aligned_win_pts = None

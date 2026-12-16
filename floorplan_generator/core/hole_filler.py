@@ -561,3 +561,178 @@ def segment_and_flatten_3d_room(
         "total_points": int(len(out_pts)),
         "glb": glb_info,
     }
+
+
+def _plane_basis(normal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns two orthonormal basis vectors (u, v) spanning the plane orthogonal to `normal`."""
+    n = normal / (np.linalg.norm(normal) + 1e-12)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u /= np.linalg.norm(u) + 1e-12
+    v = np.cross(n, u)
+    return u, v
+
+
+def fill_enclosed_planar_holes_ply(
+    ply_path: str,
+    output_path: Optional[str] = None,
+    max_planes: int = 5,
+    plane_dist_thresh: float = 0.025,
+    grid_size: float = 0.015,
+    min_hole_area_m2: float = 0.005,
+    max_hole_area_m2: float = 0.60,
+    pillar_clearance_m: float = 0.06,
+) -> Dict:
+    """
+    Fills ONLY strictly enclosed holes on dominant planar surfaces (e.g. glare holes
+    on floors or walls) in a metric-aligned PLY file.
+
+    - Uses `binary_fill_holes` so open doors and outer room boundaries are never filled.
+    - Checks 3D clearance above/below the plane so pillars/fixtures near walls are never overwritten.
+    """
+    import cv2
+    from scipy.ndimage import binary_fill_holes, label
+
+    target_path = output_path or ply_path
+    pcd = o3d.io.read_point_cloud(ply_path)
+    all_pts = np.asarray(pcd.points)
+    all_cols = np.asarray(pcd.colors)
+    if len(all_pts) < 500:
+        return {"applied": False, "reason": "too_few_points", "added_points": 0}
+
+    has_colors = len(all_cols) == len(all_pts)
+    if not has_colors:
+        all_cols = np.full((len(all_pts), 3), 0.75, dtype=np.float64)
+
+    remaining_pcd = o3d.geometry.PointCloud(pcd)
+    added_pts_list: List[np.ndarray] = []
+    added_cols_list: List[np.ndarray] = []
+
+    min_cells = max(4, int(min_hole_area_m2 / (grid_size ** 2)))
+    max_cells = int(max_hole_area_m2 / (grid_size ** 2))
+    planes_checked = 0
+    holes_filled = 0
+
+    for _ in range(max_planes):
+        if len(remaining_pcd.points) < 300:
+            break
+
+        try:
+            plane_model, inliers = remaining_pcd.segment_plane(
+                distance_threshold=plane_dist_thresh,
+                ransac_n=3,
+                num_iterations=800,
+            )
+        except Exception:
+            break
+
+        if len(inliers) < 300:
+            break
+
+        planes_checked += 1
+        a, b, c, d = [float(v) for v in plane_model]
+        norm_len = float(np.linalg.norm([a, b, c]))
+        if norm_len < 1e-8:
+            break
+        normal = np.array([a, b, c], dtype=np.float64) / norm_len
+        d_norm = d / norm_len
+
+        plane_cloud = remaining_pcd.select_by_index(inliers)
+        plane_pts = np.asarray(plane_cloud.points)
+        plane_cols = np.asarray(plane_cloud.colors) if has_colors else np.full((len(plane_pts), 3), 0.75)
+        remaining_pcd = remaining_pcd.select_by_index(inliers, invert=True)
+
+        u_axis, v_axis = _plane_basis(normal)
+        origin = plane_pts.mean(axis=0)
+        rel = plane_pts - origin
+        u_coords = rel @ u_axis
+        v_coords = rel @ v_axis
+
+        u_min, v_min = float(u_coords.min()), float(v_coords.min())
+        iu = np.floor((u_coords - u_min) / grid_size).astype(np.int32)
+        iv = np.floor((v_coords - v_min) / grid_size).astype(np.int32)
+
+        grid_h, grid_w = int(iu.max()) + 1, int(iv.max()) + 1
+        if grid_h < 5 or grid_w < 5 or grid_h * grid_w > 4_000_000:
+            continue
+
+        occ = np.zeros((grid_h, grid_w), dtype=bool)
+        occ[iu, iv] = True
+
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        occ_closed = cv2.morphologyEx(occ.astype(np.uint8), cv2.MORPH_CLOSE, kernel).astype(bool)
+
+        filled = binary_fill_holes(occ_closed)
+        holes_mask = filled & (~occ_closed)
+        if not np.any(holes_mask):
+            continue
+
+        rel_all = all_pts - origin
+        signed_dist = rel_all @ normal
+        obstacle_mask = np.abs(signed_dist) > pillar_clearance_m
+        obs_pts = rel_all[obstacle_mask]
+        obs_iu = np.floor(((obs_pts @ u_axis) - u_min) / grid_size).astype(np.int32)
+        obs_iv = np.floor(((obs_pts @ v_axis) - v_min) / grid_size).astype(np.int32)
+        valid_obs = (obs_iu >= 0) & (obs_iu < grid_h) & (obs_iv >= 0) & (obs_iv < grid_w)
+
+        obs_grid = np.zeros((grid_h, grid_w), dtype=bool)
+        obs_grid[obs_iu[valid_obs], obs_iv[valid_obs]] = True
+
+        labeled, num_features = label(holes_mask)
+        plane_tree = cKDTree(plane_pts)
+
+        for comp_id in range(1, num_features + 1):
+            comp_mask = labeled == comp_id
+            area_cells = int(np.sum(comp_mask))
+            if area_cells < min_cells or area_cells > max_cells:
+                continue
+
+            if float(np.mean(obs_grid[comp_mask])) > 0.20:
+                continue
+
+            fill_cells_mask = comp_mask & (~obs_grid)
+            hu, hv = np.where(fill_cells_mask)
+            if len(hu) == 0:
+                continue
+
+            u_vals = u_min + (hu + 0.5) * grid_size
+            v_vals = v_min + (hv + 0.5) * grid_size
+            pts_3d_new = origin + np.outer(u_vals, u_axis) + np.outer(v_vals, v_axis)
+            dist_to_plane = pts_3d_new @ normal + d_norm
+            pts_3d_new -= np.outer(dist_to_plane, normal)
+
+            k_nn = min(5, len(plane_pts))
+            _, nn_idx = plane_tree.query(pts_3d_new, k=k_nn)
+            if k_nn == 1:
+                cols_new = plane_cols[nn_idx]
+            else:
+                cols_new = np.median(plane_cols[nn_idx], axis=1)
+
+            added_pts_list.append(pts_3d_new)
+            added_cols_list.append(cols_new)
+            holes_filled += 1
+
+    if not added_pts_list:
+        return {
+            "applied": False,
+            "planes_checked": planes_checked,
+            "holes_filled": 0,
+            "added_points": 0,
+        }
+
+    merged_pts = np.vstack([all_pts] + added_pts_list)
+    merged_cols = np.vstack([all_cols] + added_cols_list)
+
+    out_pcd = o3d.geometry.PointCloud()
+    out_pcd.points = o3d.utility.Vector3dVector(merged_pts)
+    out_pcd.colors = o3d.utility.Vector3dVector(np.clip(merged_cols, 0.0, 1.0))
+    o3d.io.write_point_cloud(target_path, out_pcd, write_ascii=False, compressed=False)
+
+    added_total = int(sum(len(p) for p in added_pts_list))
+    return {
+        "applied": True,
+        "planes_checked": planes_checked,
+        "holes_filled": holes_filled,
+        "added_points": added_total,
+        "total_points": int(len(merged_pts)),
+    }
