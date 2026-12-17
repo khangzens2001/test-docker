@@ -74,6 +74,94 @@ def enhance_image_for_vggt(bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, bool]
     return out_bgr, flags
 
 
+def _blur_mirrors_in_batch(images_bgr: List[np.ndarray]) -> Tuple[List[np.ndarray], int]:
+    """
+    Detects mirrors (ADE20K class 27) using the pre-cached SegFormer model and
+    heavily blurs their interiors BEFORE VGGT runs, so VGGT cannot triangulate
+    reflected virtual features as distant 3D points behind walls.
+    Frees GPU memory immediately after processing.
+    """
+    if not images_bgr:
+        return images_bgr, 0
+
+    try:
+        import torch
+        from PIL import Image
+        from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+    except Exception as exc:
+        print(f"[MirrorBlur] SegFormer unavailable ({exc}), skipping mirror blur.", flush=True)
+        return images_bgr, 0
+
+    model_id = "nvidia/segformer-b5-finetuned-ade-640-640"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = None
+    model = None
+    out_images = list(images_bgr)
+    mirrors_blurred = 0
+
+    try:
+        processor = SegformerImageProcessor.from_pretrained(model_id)
+        model = SegformerForSemanticSegmentation.from_pretrained(model_id).to(device)
+        model.eval()
+
+        dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+
+        for idx, bgr in enumerate(images_bgr):
+            if bgr is None or bgr.size == 0:
+                continue
+            h, w = bgr.shape[:2]
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(rgb)
+
+            inputs = processor(images=pil_img, return_tensors="pt").to(device)
+            with torch.no_grad():
+                outputs = model(**inputs)
+                logits = torch.nn.functional.interpolate(
+                    outputs.logits,
+                    size=(h, w),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                pred_seg = logits.argmax(dim=1)[0].cpu().numpy()
+
+            # ADE20K class 27 = mirror
+            mirror_mask = (pred_seg == 27).astype(np.uint8)
+            mirror_frac = float(mirror_mask.mean())
+            if mirror_frac < 0.0015:
+                continue
+
+            # Dilate slightly to cover mirror bevel/edge reflections, then feather
+            mask_dilated = cv2.dilate(mirror_mask, dilate_kernel, iterations=2)
+            alpha = cv2.GaussianBlur(mask_dilated.astype(np.float32), (21, 21), 7.0)
+            alpha = np.clip(alpha, 0.0, 1.0)[..., None]
+
+            # Destroy high-frequency reflection features via strong downsample + blur
+            small_w = max(16, w // 12)
+            small_h = max(16, h // 12)
+            down = cv2.resize(bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            down = cv2.GaussianBlur(down, (0, 0), sigmaX=5.0, sigmaY=5.0)
+            blurred = cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR)
+            blurred = cv2.GaussianBlur(blurred, (0, 0), sigmaX=25.0, sigmaY=25.0)
+
+            blended = bgr.astype(np.float32) * (1.0 - alpha) + blurred.astype(np.float32) * alpha
+            out_images[idx] = np.clip(blended, 0, 255).astype(np.uint8)
+            mirrors_blurred += 1
+    except Exception as exc:
+        print(f"[MirrorBlur] Warning (non-fatal): {exc}", flush=True)
+    finally:
+        try:
+            del model
+            del processor
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    if mirrors_blurred > 0:
+        print(f"[MirrorBlur] Blurred mirrors in {mirrors_blurred}/{len(images_bgr)} images.", flush=True)
+    return out_images, mirrors_blurred
+
+
 def preprocess_images_for_vggt(image_paths: List[str], out_dir: str) -> List[str]:
     """
     Preprocesses all input images into `out_dir/preprocessed/` without dropping
@@ -85,12 +173,21 @@ def preprocess_images_for_vggt(image_paths: List[str], out_dir: str) -> List[str
     prep_dir = os.path.join(out_dir, "preprocessed")
     os.makedirs(prep_dir, exist_ok=True)
 
+    # Load all images first so we can run mirror segmentation in one SegFormer pass
+    raw_images: List[np.ndarray] = []
+    for src in image_paths:
+        try:
+            raw_images.append(cv2.imread(src, cv2.IMREAD_COLOR))
+        except Exception:
+            raw_images.append(None)
+
+    raw_images, n_mirrors = _blur_mirrors_in_batch(raw_images)
+
     out_paths: List[str] = []
     n_dark = n_hi = n_blur = 0
 
-    for idx, src in enumerate(image_paths):
+    for idx, (src, bgr) in enumerate(zip(image_paths, raw_images)):
         try:
-            bgr = cv2.imread(src, cv2.IMREAD_COLOR)
             if bgr is None:
                 out_paths.append(src)
                 continue
@@ -113,7 +210,7 @@ def preprocess_images_for_vggt(image_paths: List[str], out_dir: str) -> List[str
 
     print(
         f"[ImagePreproc] Rescued {len(out_paths)}/{len(image_paths)} images "
-        f"(dark={n_dark}, highlight={n_hi}, deblur={n_blur}).",
+        f"(mirrors={n_mirrors}, dark={n_dark}, highlight={n_hi}, deblur={n_blur}).",
         flush=True,
     )
     return out_paths

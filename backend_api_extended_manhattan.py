@@ -453,6 +453,7 @@ def align_clean_ply_to_manhattan(
     info["report_path"] = str(report_path)
     if extra_aligned is not None:
         info["_extra_aligned"] = extra_aligned
+    info["_transform"] = (center, combined_rotation, floor_z)
     return info
 
 
@@ -559,10 +560,14 @@ def export_point_cloud(
         points = np.empty((0, 3), dtype=np.float32)
         colors = np.empty((0, 3), dtype=np.uint8)
         conf = np.empty((0,), dtype=np.float32)
+        high_points = points
+        high_colors = colors
     else:
         points = np.concatenate(pts_all, axis=0).astype(np.float32)
         colors = np.concatenate(rgb_all, axis=0).astype(np.uint8)
         conf = np.concatenate(conf_all, axis=0).astype(np.float32)
+        high_points = points
+        high_colors = colors
 
         if rescue_pts_all and len(points) >= 100:
             try:
@@ -597,6 +602,7 @@ def export_point_cloud(
 
     npz_path = os.path.join(out_dir, "project_point_cloud.npz")
     ply_path = os.path.join(out_dir, ply_filename)
+    high_conf_ply_path = os.path.join(out_dir, f"{Path(ply_filename).stem}_highconf.ply")
     if save_npz:
         np.savez_compressed(
             npz_path,
@@ -607,6 +613,11 @@ def export_point_cloud(
             **per_view,
         )
     write_binary_ply(ply_path, points, colors)
+    if len(high_points) > max_points:
+        h_idx = np.random.default_rng(42).choice(len(high_points), size=max_points, replace=False)
+        write_binary_ply(high_conf_ply_path, high_points[h_idx], high_colors[h_idx])
+    else:
+        write_binary_ply(high_conf_ply_path, high_points, high_colors)
     excluded_points = (
         np.concatenate(obj_pts_all, axis=0).astype(np.float32)
         if obj_pts_all
@@ -616,6 +627,7 @@ def export_point_cloud(
         "num_points": int(len(points)),
         "npz_path": npz_path,
         "ply_path": ply_path,
+        "high_conf_ply_path": high_conf_ply_path,
         "max_points": int(max_points),
         "excluded_points": excluded_points,
     }
@@ -802,13 +814,36 @@ def run_inference_pipeline(
         if len(d_arr) + len(w_arr) + len(f_arr) > 0:
             extra_sem_pts = np.vstack([d_arr, w_arr, f_arr])
 
+    high_conf_clean_dir = os.path.join(out_dir, "clean_highconf")
+    high_conf_clean_info = clean_ply_file(
+        cloud_info["high_conf_ply_path"],
+        high_conf_clean_dir,
+        clean_voxel,
+        clean_stat_neighbors,
+        clean_stat_std,
+    )
+
     alignment_info = align_clean_ply_to_manhattan(
-        clean_info["output"],
+        high_conf_clean_info["output"],
         extra_points=extra_sem_pts,
         camera_centers=camera_centers,
         floor_pts=sem_floor_pts,
         ceiling_pts=sem_ceil_pts,
     )
+    manhattan_transform = alignment_info.pop("_transform", None)
+    if manhattan_transform is not None:
+        m_center, m_rot, m_floor_z = manhattan_transform
+        orig_pcd = o3d.io.read_point_cloud(clean_info["output"])
+        if not orig_pcd.is_empty():
+            o_pts = np.asarray(orig_pcd.points)
+            o_aligned = (o_pts - m_center) @ m_rot.T + m_center
+            o_aligned[:, 2] -= m_floor_z
+            orig_pcd.points = o3d.utility.Vector3dVector(o_aligned)
+            if orig_pcd.has_normals():
+                o_norms = np.asarray(orig_pcd.normals)
+                orig_pcd.normals = o3d.utility.Vector3dVector(o_norms @ m_rot.T)
+            o3d.io.write_point_cloud(clean_info["output"], orig_pcd, write_ascii=False, compressed=False)
+
     try:
         from floorplan_generator.core.hole_filler import fill_enclosed_planar_holes_ply
 
@@ -849,12 +884,13 @@ def run_inference_pipeline(
         print(f"Warning: Failed to export original GLB: {exc}", flush=True)
     try:
         os.remove(cloud_info["ply_path"])
+        os.remove(cloud_info["high_conf_ply_path"])
     except OSError:
         pass
 
     clean_ply_path = os.path.join(clean_dir, "project_point_cloud_clean.ply")
     clean_glb_path = os.path.join(clean_dir, "project_point_cloud_clean.glb")
-    shutil.copy2(clean_info["output"], clean_ply_path)
+    shutil.copy2(high_conf_clean_info["output"], clean_ply_path)
 
     # 2. Extract 2D Floorplan & outer wall polygon (vertices_world_m)
     room_metrics = None
