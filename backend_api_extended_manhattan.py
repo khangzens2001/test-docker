@@ -945,7 +945,7 @@ def run_inference_pipeline(
 
     clean_ply_path = os.path.join(clean_dir, "project_point_cloud_clean.ply")
     clean_glb_path = os.path.join(clean_dir, "project_point_cloud_clean.glb")
-    shutil.copy2(high_conf_clean_info["output"], clean_ply_path)
+    shutil.copy2(clean_info["output"], clean_ply_path)
 
     # 2. Extract 2D Floorplan & outer wall polygon (vertices_world_m)
     room_metrics = None
