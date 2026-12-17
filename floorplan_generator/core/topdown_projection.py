@@ -181,9 +181,9 @@ def extract_topdown_floorplan_polygon(
     if len(wall_pts) < 300:
         wall_pts = points_3d_m
 
-    # 2. Project floor + walls (exclude upper ceiling flare/overhang so wall-adjacent
-    #    pillars/columns and small corner alcoves are preserved accurately)
-    body_z_mask = (z >= z_floor - 0.04) & (z <= z_floor + 0.85 * height_m)
+    # 2. Project floor + walls (exclude top 6% ceiling edge overhang while keeping
+    #    upper-wall points above lower-wall glare/fixture holes)
+    body_z_mask = (z >= z_floor - 0.04) & (z <= z_floor + 0.94 * height_m)
     footprint_pts = points_3d_m[body_z_mask] if int(body_z_mask.sum()) >= 300 else points_3d_m
 
     p2d_mm = footprint_pts[:, :2].astype(np.float64) * 1000.0
@@ -227,14 +227,11 @@ def extract_topdown_floorplan_polygon(
     density = np.zeros((h, w), dtype=np.int32)
     np.add.at(density, (iy, ix), 1)
 
-    nonzero = density[density > 0]
-    min_hits = max(1, int(np.percentile(nonzero, 8))) if len(nonzero) > 30 else 1
-    occ = ((density >= min_hits).astype(np.uint8)) * 255
-    if int(np.count_nonzero(occ)) < 40:
-        occ = ((density > 0).astype(np.uint8)) * 255
+    occ = ((density >= 1).astype(np.uint8)) * 255
 
-    # Proportional kernels (~2.5% of room width) so L-notches (>= 15% width) are NEVER bridged
-    close_mm = max(25.0, min(70.0, room_span * 0.025))
+    # Proportional kernels (~6% of room width, capped 45..110mm) bridge small glare/wall gaps
+    # while keeping real L-notches (>= 250mm) open.
+    close_mm = max(45.0, min(110.0, room_span * 0.06))
     close_px = max(3, int(round(close_mm / eff_res)) | 1)
     k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (close_px, close_px))
     room_mask = cv2.morphologyEx(occ, cv2.MORPH_CLOSE, k_close)
