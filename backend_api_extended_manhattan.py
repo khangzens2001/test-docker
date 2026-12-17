@@ -457,6 +457,47 @@ def align_clean_ply_to_manhattan(
     return info
 
 
+def remove_stray_clusters_ply(
+    ply_path: str,
+    eps: float = 0.12,
+    min_points: int = 25,
+    min_cluster_ratio: float = 0.005,
+) -> dict:
+    """
+    Removes isolated floating point clusters outside the main room using DBSCAN
+    (in metric Manhattan coordinates). Always keeps at least the largest cluster.
+    """
+    pcd = o3d.io.read_point_cloud(ply_path)
+    n_total = len(pcd.points)
+    if n_total < 200:
+        return {"applied": False, "reason": "too_few_points", "removed": 0}
+
+    labels = np.array(pcd.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False))
+    valid_labels = labels[labels >= 0]
+    if valid_labels.size == 0:
+        return {"applied": False, "reason": "no_clusters", "removed": 0}
+
+    unique_ids, counts = np.unique(valid_labels, return_counts=True)
+    largest_id = int(unique_ids[np.argmax(counts)])
+    min_keep_count = max(min_points, int(n_total * min_cluster_ratio))
+    keep_ids = set(int(cid) for cid, cnt in zip(unique_ids, counts) if cnt >= min_keep_count)
+    keep_ids.add(largest_id)
+
+    keep_mask = np.isin(labels, list(keep_ids))
+    removed = int(n_total - np.sum(keep_mask))
+    if removed <= 0:
+        return {"applied": False, "kept": n_total, "removed": 0}
+
+    filtered = pcd.select_by_index(np.flatnonzero(keep_mask))
+    o3d.io.write_point_cloud(ply_path, filtered, write_ascii=False, compressed=False)
+    return {
+        "applied": True,
+        "clusters_kept": len(keep_ids),
+        "kept_points": int(len(filtered.points)),
+        "removed_points": removed,
+    }
+
+
 def zip_job(job_dir: str, job_id: str) -> str:
     zip_path = os.path.join(job_dir, f"{job_id}_result.zip")
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -845,10 +886,24 @@ def run_inference_pipeline(
             o3d.io.write_point_cloud(clean_info["output"], orig_pcd, write_ascii=False, compressed=False)
 
     try:
+        cluster_info_high = remove_stray_clusters_ply(high_conf_clean_info["output"])
+        print(f"[StrayClusterFilter:HighConf] {cluster_info_high}", flush=True)
+    except Exception as exc:
+        print(f"[StrayClusterFilter:HighConf] Warning (non-fatal): {exc}", flush=True)
+
+    try:
+        cluster_info_orig = remove_stray_clusters_ply(clean_info["output"])
+        print(f"[StrayClusterFilter:Original] {cluster_info_orig}", flush=True)
+    except Exception as exc:
+        print(f"[StrayClusterFilter:Original] Warning (non-fatal): {exc}", flush=True)
+
+    try:
         from floorplan_generator.core.hole_filler import fill_enclosed_planar_holes_ply
 
+        hole_fill_high = fill_enclosed_planar_holes_ply(high_conf_clean_info["output"])
+        print(f"[PlanarHoleFill:HighConf] {hole_fill_high}", flush=True)
         hole_fill_info = fill_enclosed_planar_holes_ply(clean_info["output"])
-        print(f"[PlanarHoleFill] {hole_fill_info}", flush=True)
+        print(f"[PlanarHoleFill:Original] {hole_fill_info}", flush=True)
     except Exception as exc:
         print(f"[PlanarHoleFill] Warning (non-fatal): {exc}", flush=True)
     extra_aligned = alignment_info.pop("_extra_aligned", None)
