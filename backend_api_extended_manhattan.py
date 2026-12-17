@@ -512,8 +512,7 @@ def export_point_cloud(
     images = tensor_to_numpy(predictions["images"])
 
     pts_all, rgb_all, conf_all, obj_pts_all = [], [], [], []
-    rescue_pts_all, rescue_rgb_all, rescue_conf_all, rescue_grad_all = [], [], [], []
-    low_conf_threshold = max(0.05, float(conf_threshold) * 0.35) if conf_threshold > 0 else float(conf_threshold)
+    rescue_pts_all, rescue_rgb_all, rescue_conf_all = [], [], []
     per_view = {}
     for view_idx in range(world_points.shape[1]):
         pts = world_points[0, view_idx]
@@ -545,22 +544,16 @@ def export_point_cloud(
             rgb_all.append(img[mask])
             conf_all.append(conf[mask])
 
-        # Pass-2 candidates: low-confidence glare/low-texture pixels
+        # Pass-2: keep ALL remaining finite low-confidence points (even conf near 0);
+        # far-away flying outliers will be cropped by the trusted room bounding box below.
         if conf_threshold > 0:
-            cand_mask = finite_mask & (~base_mask) & (conf > low_conf_threshold)
+            cand_mask = finite_mask & (~base_mask) & (conf > 0.0)
             if km_valid is not None:
                 cand_mask = cand_mask & km_valid
             if np.any(cand_mask):
-                pts_pad = np.pad(pts, ((1, 1), (1, 1), (0, 0)), mode="edge")
-                diff_x = np.linalg.norm(pts_pad[1:-1, 2:, :] - pts_pad[1:-1, :-2, :], axis=-1)
-                diff_y = np.linalg.norm(pts_pad[2:, 1:-1, :] - pts_pad[:-2, 1:-1, :], axis=-1)
-                local_grad = np.maximum(diff_x, diff_y)
-                cand_mask = cand_mask & np.isfinite(local_grad)
-                if np.any(cand_mask):
-                    rescue_pts_all.append(pts[cand_mask])
-                    rescue_rgb_all.append(img[cand_mask])
-                    rescue_conf_all.append(conf[cand_mask])
-                    rescue_grad_all.append(local_grad[cand_mask])
+                rescue_pts_all.append(pts[cand_mask])
+                rescue_rgb_all.append(img[cand_mask])
+                rescue_conf_all.append(conf[cand_mask])
 
     if not pts_all:
         points = np.empty((0, 3), dtype=np.float32)
@@ -573,40 +566,33 @@ def export_point_cloud(
 
         if rescue_pts_all and len(points) >= 100:
             try:
-                from scipy.spatial import cKDTree
-
                 r_pts = np.concatenate(rescue_pts_all, axis=0).astype(np.float32)
                 r_rgb = np.concatenate(rescue_rgb_all, axis=0).astype(np.uint8)
                 r_conf = np.concatenate(rescue_conf_all, axis=0).astype(np.float32)
-                r_grad = np.concatenate(rescue_grad_all, axis=0).astype(np.float32)
 
-                room_diag = float(np.linalg.norm(np.percentile(points, 95, axis=0) - np.percentile(points, 5, axis=0)))
-                if room_diag > 1e-6:
-                    smooth_ok = r_grad <= (0.025 * room_diag)
-                    if np.any(smooth_ok):
-                        r_pts = r_pts[smooth_ok]
-                        r_rgb = r_rgb[smooth_ok]
-                        r_conf = r_conf[smooth_ok]
+                # Crop out low-confidence points that fly outside the trusted room bounding box
+                bb_min = np.percentile(points, 1, axis=0)
+                bb_max = np.percentile(points, 99, axis=0)
+                room_diag = float(np.linalg.norm(bb_max - bb_min))
+                margin = max(0.05 * room_diag, 1e-4)
+                in_room = np.all((r_pts >= (bb_min - margin)) & (r_pts <= (bb_max + margin)), axis=1)
 
-                        # Subsample anchor tree if Pass-1 is huge for fast lookup
-                        anchor_pts = points if len(points) <= 300_000 else points[np.linspace(0, len(points) - 1, 300_000, dtype=int)]
-                        tree = cKDTree(anchor_pts)
-                        dists, _ = tree.query(r_pts, k=1, workers=-1)
-                        anchored = dists <= (0.04 * room_diag)
-                        if np.any(anchored):
-                            points = np.concatenate([points, r_pts[anchored]], axis=0)
-                            colors = np.concatenate([colors, r_rgb[anchored]], axis=0)
-                            conf = np.concatenate([conf, r_conf[anchored]], axis=0)
-                            print(
-                                f"[TwoPassExport] Rescued {int(np.sum(anchored))} smooth low-conf points "
-                                f"(conf>{low_conf_threshold:.2f}).",
-                                flush=True,
-                            )
+                if np.any(in_room):
+                    points = np.concatenate([points, r_pts[in_room]], axis=0)
+                    colors = np.concatenate([colors, r_rgb[in_room]], axis=0)
+                    conf = np.concatenate([conf, r_conf[in_room]], axis=0)
+                    print(
+                        f"[LowConfRescue] Kept {int(np.sum(in_room))}/{len(r_pts)} low-conf points inside room bounds "
+                        f"(dropped {int(len(r_pts) - np.sum(in_room))} far outliers).",
+                        flush=True,
+                    )
             except Exception as exc:
-                print(f"[TwoPassExport] Warning (non-fatal): {exc}", flush=True)
+                print(f"[LowConfRescue] Warning (non-fatal): {exc}", flush=True)
 
     if len(points) > max_points:
-        idx = np.argsort(conf)[-max_points:]
+        # Uniformly subsample instead of sorting by conf, so rescued low-conf regions are preserved
+        rng = np.random.default_rng(42)
+        idx = rng.choice(len(points), size=max_points, replace=False)
         points, colors, conf = points[idx], colors[idx], conf[idx]
 
     npz_path = os.path.join(out_dir, "project_point_cloud.npz")
