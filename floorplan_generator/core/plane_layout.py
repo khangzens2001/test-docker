@@ -599,31 +599,32 @@ def detect_wall_reliefs(
         depth_grid = np.zeros((nz, ns), dtype=np.float32)
 
         for cell_id, start, cnt in zip(uniq_cells, split_starts, counts):
-            if cnt < 2:
+            if cnt < 3:
                 continue
             med_d = float(np.median(sorted_d[start : start + cnt]))
             rz = int(cell_id // ns)
             rs = int(cell_id % ns)
             depth_grid[rz, rs] = med_d
-            if med_d >= depth_thresh_m:
+            if med_d >= 0.07:
                 protrusion_grid[rz, rs] = True
-            elif med_d <= -depth_thresh_m:
+            elif med_d <= -0.07:
                 recess_grid[rz, rs] = True
 
-        # Mask out already-detected openings so doors/windows aren't duplicated as recesses
+        # Mask out already-detected openings for BOTH protrusions and recesses
+        # so open door leaves/frames are never drawn as boxes on top of doors.
         opening_mask = np.zeros((nz, ns), dtype=bool)
         for op in openings:
             if int(op.get("wall_index", -1)) != wall_idx:
                 continue
-            os0 = max(0, int(np.floor(float(op["offset_m"]) / grid_step_m)))
-            os1 = min(ns, int(np.ceil((float(op["offset_m"]) + float(op["width_m"])) / grid_step_m)))
-            oz0 = max(0, int(np.floor((float(op["bottom_m"]) - 0.03) / grid_step_m)))
-            oz1 = min(nz, int(np.ceil((float(op["bottom_m"]) + float(op["height_m"]) - 0.03) / grid_step_m)))
+            os0 = max(0, int(np.floor(float(op["offset_m"]) / grid_step_m)) - 1)
+            os1 = min(ns, int(np.ceil((float(op["offset_m"]) + float(op["width_m"])) / grid_step_m)) + 1)
+            oz0 = max(0, int(np.floor((float(op["bottom_m"]) - 0.03) / grid_step_m)) - 1)
+            oz1 = min(nz, int(np.ceil((float(op["bottom_m"]) + float(op["height_m"]) - 0.03) / grid_step_m)) + 1)
             if os1 > os0 and oz1 > oz0:
                 opening_mask[oz0:oz1, os0:os1] = True
 
         for r_type, grid in (("protrusion", protrusion_grid), ("recess", recess_grid)):
-            clean_grid = grid & (~opening_mask) if r_type == "recess" else grid
+            clean_grid = grid & (~opening_mask)
             labeled, num_comp = label(clean_grid)
             for cid in range(1, num_comp + 1):
                 comp = labeled == cid
@@ -636,8 +637,8 @@ def detect_wall_reliefs(
                 height_rel_m = float(zs.max() - zs.min() + 1) * grid_step_m
                 if width_m < 0.15 or height_rel_m < 0.15:
                     continue
-                # Skip tiny corner noise within 3cm of floor/ceiling if full-wall depth is uniform
-                if height_rel_m > 0.92 * height_m and width_m > 0.85 * seg_len:
+                # Reject huge furniture/opposite-wall blobs covering most of the wall
+                if width_m > 0.55 * seg_len and height_rel_m > 0.55 * height_m:
                     continue
                 med_depth_m = float(np.median(np.abs(depth_grid[comp])))
                 reliefs.append({
