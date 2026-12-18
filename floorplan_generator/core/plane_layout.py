@@ -395,36 +395,6 @@ def detect_openings(
                         misses += 1
                         if misses > 2:
                             break
-
-                # Refine door bottom_m against actual 3D wall/step geometry:
-                # 1) If bottom > 0 but there is NO solid wall/threshold below it (just
-                #    unobserved/missing floor-edge points), snap door to floor (bottom = 0).
-                if bottom > 0:
-                    below_obs = observed[:bottom, cs:ce]
-                    below_wall = wall_cell[:bottom, cs:ce] & (n_behind[:bottom, cs:ce] == 0)
-                    solid_rows = 0
-                    for r_sub in range(bottom):
-                        if float(below_obs[r_sub].mean()) >= 0.35 and float(below_wall[r_sub].mean()) >= 0.50:
-                            solid_rows += 1
-                    if solid_rows < max(1, int(0.5 * bottom)) or (bottom * cell) <= 0.06 * room_h:
-                        bottom = 0
-
-                # 2) Conversely, if bottom == 0 (e.g. semantic mask bled onto a raised WC step),
-                #    check bottom rows for a solid wall/curb with zero behind-wall points.
-                if bottom == 0:
-                    max_step_rows = min(top - 2, int(0.14 * n_rows))
-                    step_top = 0
-                    for r_sub in range(max_step_rows):
-                        obs_r = float(observed[r_sub, cs:ce].mean())
-                        wall_r = float(wall_cell[r_sub, cs:ce].mean())
-                        behind_r = float((n_behind[r_sub, cs:ce] > 0).mean())
-                        if obs_r >= 0.45 and wall_r >= 0.65 and behind_r <= 0.10:
-                            step_top = r_sub + 1
-                        else:
-                            break
-                    if step_top >= 2:
-                        bottom = step_top
-
                 height = (top + 1 - bottom) * cell
                 if height < 0.45 * room_h or height > 0.97 * room_h:
                     continue
@@ -564,26 +534,24 @@ def detect_wall_reliefs(
     z_ceil: float,
     existing_openings: Optional[List[Dict]] = None,
     grid_step_m: float = 0.03,
-    depth_thresh_m: float = 0.08,
-    max_relief_depth_m: float = 0.60,
-    min_area_m2: float = 0.08,
+    depth_thresh_m: float = 0.06,
+    max_relief_depth_m: float = 0.65,
+    min_area_m2: float = 0.06,
 ) -> List[Dict]:
     """
     Detects architectural protrusions (pillars, beams, wall-mounted boxes)
     and recesses (wall niches, recessed door/window alcoves) on each wall plane.
-    Excludes wall corner transition zones so adjacent walls/corners never
-    produce false full-height recesses or protrusions.
     """
     from scipy.ndimage import label
 
     height_m = max(z_ceil - z_floor, 0.5)
-    z_min = z_floor + 0.04
-    z_max = z_ceil - 0.04
-    if z_max <= z_min + 0.20:
+    z_min = z_floor + 0.03
+    z_max = z_ceil - 0.03
+    if z_max <= z_min + 0.15:
         return []
 
     nz = max(4, int(np.ceil((z_max - z_min) / grid_step_m)))
-    min_cells = max(8, int(min_area_m2 / (grid_step_m ** 2)))
+    min_cells = max(6, int(min_area_m2 / (grid_step_m ** 2)))
     openings = existing_openings or []
 
     reliefs: List[Dict] = []
@@ -592,11 +560,9 @@ def detect_wall_reliefs(
         tangent = np.asarray(wp["tangent_2d"], dtype=np.float64)
         seg_len = float(wp["seg_len"])
         n_in = np.asarray(wp["normal_3d"], dtype=np.float64)[:2]
-        if seg_len < 0.45:
+        if seg_len < 0.25:
             continue
 
-        # Exclude corner transition bands (adjacent perpendicular walls)
-        corner_margin = min(0.15, 0.12 * seg_len)
         ns = max(4, int(np.ceil(seg_len / grid_step_m)))
         rel_xy = pts[:, :2] - p1
         s_coord = rel_xy @ tangent
@@ -604,14 +570,14 @@ def detect_wall_reliefs(
         z_coord = pts[:, 2]
 
         mask = (
-            (s_coord >= corner_margin)
-            & (s_coord <= seg_len - corner_margin)
+            (s_coord >= 0.0)
+            & (s_coord < seg_len)
             & (z_coord >= z_min)
             & (z_coord < z_max)
             & (inward >= -max_relief_depth_m)
             & (inward <= max_relief_depth_m)
         )
-        if int(np.sum(mask)) < 60:
+        if int(np.sum(mask)) < 40:
             continue
 
         s_sub = s_coord[mask]
@@ -633,7 +599,7 @@ def detect_wall_reliefs(
         depth_grid = np.zeros((nz, ns), dtype=np.float32)
 
         for cell_id, start, cnt in zip(uniq_cells, split_starts, counts):
-            if cnt < 4:
+            if cnt < 2:
                 continue
             med_d = float(np.median(sorted_d[start : start + cnt]))
             rz = int(cell_id // ns)
@@ -651,8 +617,8 @@ def detect_wall_reliefs(
                 continue
             os0 = max(0, int(np.floor(float(op["offset_m"]) / grid_step_m)))
             os1 = min(ns, int(np.ceil((float(op["offset_m"]) + float(op["width_m"])) / grid_step_m)))
-            oz0 = max(0, int(np.floor((float(op["bottom_m"]) - 0.04) / grid_step_m)))
-            oz1 = min(nz, int(np.ceil((float(op["bottom_m"]) + float(op["height_m"]) - 0.04) / grid_step_m)))
+            oz0 = max(0, int(np.floor((float(op["bottom_m"]) - 0.03) / grid_step_m)))
+            oz1 = min(nz, int(np.ceil((float(op["bottom_m"]) + float(op["height_m"]) - 0.03) / grid_step_m)))
             if os1 > os0 and oz1 > oz0:
                 opening_mask[oz0:oz1, os0:os1] = True
 
@@ -666,17 +632,12 @@ def detect_wall_reliefs(
                 zs, ss = np.where(comp)
                 offset_m = float(ss.min()) * grid_step_m
                 width_m = float(ss.max() - ss.min() + 1) * grid_step_m
-                bottom_m = float(zs.min()) * grid_step_m + 0.04
+                bottom_m = float(zs.min()) * grid_step_m + 0.03
                 height_rel_m = float(zs.max() - zs.min() + 1) * grid_step_m
-                if width_m < 0.18 or height_rel_m < 0.18:
+                if width_m < 0.15 or height_rel_m < 0.15:
                     continue
-                if height_rel_m > 0.90 * height_m and width_m > 0.80 * seg_len:
-                    continue
-                # Full-height narrow strips near wall ends are corner alignment artifacts
-                if height_rel_m > 0.85 * height_m and (
-                    offset_m <= corner_margin + 0.06
-                    or (offset_m + width_m) >= seg_len - corner_margin - 0.06
-                ):
+                # Skip tiny corner noise within 3cm of floor/ceiling if full-wall depth is uniform
+                if height_rel_m > 0.92 * height_m and width_m > 0.85 * seg_len:
                     continue
                 med_depth_m = float(np.median(np.abs(depth_grid[comp])))
                 reliefs.append({
