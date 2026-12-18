@@ -527,6 +527,133 @@ def detect_openings(
 detect_doors = detect_openings
 
 
+def detect_wall_reliefs(
+    pts: np.ndarray,
+    wall_planes: List[Dict],
+    z_floor: float,
+    z_ceil: float,
+    existing_openings: Optional[List[Dict]] = None,
+    grid_step_m: float = 0.03,
+    depth_thresh_m: float = 0.06,
+    max_relief_depth_m: float = 0.65,
+    min_area_m2: float = 0.06,
+) -> List[Dict]:
+    """
+    Detects architectural protrusions (pillars, beams, wall-mounted boxes)
+    and recesses (wall niches, recessed door/window alcoves) on each wall plane.
+    """
+    from scipy.ndimage import label
+
+    height_m = max(z_ceil - z_floor, 0.5)
+    z_min = z_floor + 0.03
+    z_max = z_ceil - 0.03
+    if z_max <= z_min + 0.15:
+        return []
+
+    nz = max(4, int(np.ceil((z_max - z_min) / grid_step_m)))
+    min_cells = max(6, int(min_area_m2 / (grid_step_m ** 2)))
+    openings = existing_openings or []
+
+    reliefs: List[Dict] = []
+    for wall_idx, wp in enumerate(wall_planes):
+        p1 = np.asarray(wp["p1"], dtype=np.float64)
+        tangent = np.asarray(wp["tangent_2d"], dtype=np.float64)
+        seg_len = float(wp["seg_len"])
+        n_in = np.asarray(wp["normal_3d"], dtype=np.float64)[:2]
+        if seg_len < 0.25:
+            continue
+
+        ns = max(4, int(np.ceil(seg_len / grid_step_m)))
+        rel_xy = pts[:, :2] - p1
+        s_coord = rel_xy @ tangent
+        inward = rel_xy @ n_in
+        z_coord = pts[:, 2]
+
+        mask = (
+            (s_coord >= 0.0)
+            & (s_coord < seg_len)
+            & (z_coord >= z_min)
+            & (z_coord < z_max)
+            & (inward >= -max_relief_depth_m)
+            & (inward <= max_relief_depth_m)
+        )
+        if int(np.sum(mask)) < 40:
+            continue
+
+        s_sub = s_coord[mask]
+        z_sub = z_coord[mask]
+        d_sub = inward[mask]
+
+        is_idx = np.clip(np.floor(s_sub / grid_step_m).astype(np.int32), 0, ns - 1)
+        iz_idx = np.clip(np.floor((z_sub - z_min) / grid_step_m).astype(np.int32), 0, nz - 1)
+
+        # Compute per-cell median signed inward distance
+        flat_idx = iz_idx * ns + is_idx
+        order = np.argsort(flat_idx)
+        sorted_flat = flat_idx[order]
+        sorted_d = d_sub[order]
+        uniq_cells, split_starts, counts = np.unique(sorted_flat, return_index=True, return_counts=True)
+
+        protrusion_grid = np.zeros((nz, ns), dtype=bool)
+        recess_grid = np.zeros((nz, ns), dtype=bool)
+        depth_grid = np.zeros((nz, ns), dtype=np.float32)
+
+        for cell_id, start, cnt in zip(uniq_cells, split_starts, counts):
+            if cnt < 2:
+                continue
+            med_d = float(np.median(sorted_d[start : start + cnt]))
+            rz = int(cell_id // ns)
+            rs = int(cell_id % ns)
+            depth_grid[rz, rs] = med_d
+            if med_d >= depth_thresh_m:
+                protrusion_grid[rz, rs] = True
+            elif med_d <= -depth_thresh_m:
+                recess_grid[rz, rs] = True
+
+        # Mask out already-detected openings so doors/windows aren't duplicated as recesses
+        opening_mask = np.zeros((nz, ns), dtype=bool)
+        for op in openings:
+            if int(op.get("wall_index", -1)) != wall_idx:
+                continue
+            os0 = max(0, int(np.floor(float(op["offset_m"]) / grid_step_m)))
+            os1 = min(ns, int(np.ceil((float(op["offset_m"]) + float(op["width_m"])) / grid_step_m)))
+            oz0 = max(0, int(np.floor((float(op["bottom_m"]) - 0.03) / grid_step_m)))
+            oz1 = min(nz, int(np.ceil((float(op["bottom_m"]) + float(op["height_m"]) - 0.03) / grid_step_m)))
+            if os1 > os0 and oz1 > oz0:
+                opening_mask[oz0:oz1, os0:os1] = True
+
+        for r_type, grid in (("protrusion", protrusion_grid), ("recess", recess_grid)):
+            clean_grid = grid & (~opening_mask) if r_type == "recess" else grid
+            labeled, num_comp = label(clean_grid)
+            for cid in range(1, num_comp + 1):
+                comp = labeled == cid
+                if int(np.sum(comp)) < min_cells:
+                    continue
+                zs, ss = np.where(comp)
+                offset_m = float(ss.min()) * grid_step_m
+                width_m = float(ss.max() - ss.min() + 1) * grid_step_m
+                bottom_m = float(zs.min()) * grid_step_m + 0.03
+                height_rel_m = float(zs.max() - zs.min() + 1) * grid_step_m
+                if width_m < 0.15 or height_rel_m < 0.15:
+                    continue
+                # Skip tiny corner noise within 3cm of floor/ceiling if full-wall depth is uniform
+                if height_rel_m > 0.92 * height_m and width_m > 0.85 * seg_len:
+                    continue
+                med_depth_m = float(np.median(np.abs(depth_grid[comp])))
+                reliefs.append({
+                    "wall_index": wall_idx,
+                    "type": r_type,
+                    "offset_m": round(offset_m, 4),
+                    "width_m": round(width_m, 4),
+                    "height_m": round(height_rel_m, 4),
+                    "bottom_m": round(bottom_m, 4),
+                    "depth_m": round(med_depth_m, 4),
+                })
+
+    reliefs.sort(key=lambda r: (r["wall_index"], r["offset_m"]))
+    return reliefs
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -786,6 +913,27 @@ def refine_room_metrics_with_planes(
     new_metrics["openings"] = openings
     new_metrics["door_count"] = d_idx
     new_metrics["window_count"] = w_idx
+
+    detected_reliefs = detect_wall_reliefs(
+        pts,
+        wall_planes,
+        z_floor,
+        z_ceil,
+        existing_openings=detected,
+    )
+    wall_reliefs = []
+    for r_idx, rel in enumerate(detected_reliefs):
+        wall_reliefs.append({
+            "id": f"REL{r_idx}",
+            "type": rel["type"],
+            "wall_id": f"W{rel['wall_index']}",
+            "offset_mm": round(rel["offset_m"] * 1000.0, 1),
+            "width_mm": round(rel["width_m"] * 1000.0, 1),
+            "height_mm": round(rel["height_m"] * 1000.0, 1),
+            "bottom_mm": round(rel["bottom_m"] * 1000.0, 1),
+            "depth_mm": round(rel["depth_m"] * 1000.0, 1),
+        })
+    new_metrics["wall_reliefs"] = wall_reliefs
 
     new_metrics["plane_layout"] = {
         "applied": True,
