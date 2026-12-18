@@ -1,4 +1,4 @@
-tôi"""
+"""
 Plane-based room layout refinement.
 
 1. Fits 3D RANSAC planes for floor, ceiling and every outer wall of the
