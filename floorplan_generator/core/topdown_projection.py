@@ -248,6 +248,22 @@ def extract_topdown_floorplan_polygon(
     interior = np.where(flood == 0, 255, 0).astype(np.uint8)
     room_mask = cv2.bitwise_or(room_mask, interior)
 
+    # Prune narrow open-doorway spill-out tails (e.g. 200-350mm hallway leaks)
+    # without touching the PLY or rounding real room corners:
+    # 1) Open with a ~360mm kernel to erase narrow tails.
+    # 2) Dilate the core back and intersect with original room_mask to restore sharp corners.
+    neck_mm = max(220.0, min(360.0, room_span * 0.16))
+    neck_px = max(5, int(round(neck_mm / eff_res)) | 1)
+    k_neck = cv2.getStructuringElement(cv2.MORPH_RECT, (neck_px, neck_px))
+    core_mask = cv2.morphologyEx(room_mask, cv2.MORPH_OPEN, k_neck)
+    if int(np.count_nonzero(core_mask)) >= 100:
+        restore_px = neck_px + max(2, int(round(40.0 / eff_res)))
+        k_restore = cv2.getStructuringElement(cv2.MORPH_RECT, (restore_px, restore_px))
+        dilated_core = cv2.dilate(core_mask, k_restore)
+        pruned = cv2.bitwise_and(room_mask, dilated_core)
+        if int(np.count_nonzero(pruned)) >= 100:
+            room_mask = pruned
+
     contours, _ = cv2.findContours(room_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         raise RuntimeError("No room contour found in top-down projection")
