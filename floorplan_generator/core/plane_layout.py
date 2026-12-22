@@ -291,7 +291,7 @@ def detect_openings(
 
         signed = pts @ n + d
         s = (pts[:, :2] - c1) @ t
-        band = in_height & (s >= 0.0) & (s < length) & (signed <= tol) & (signed >= -1.2 * room_h)
+        band = in_height & (s >= 0.0) & (s < length) & (signed <= tol) & (signed >= -2.0 * room_h)
         if np.count_nonzero(band) < 120:
             continue
 
@@ -346,7 +346,7 @@ def detect_openings(
             door_obs_grid = observed | (n_sem_door > 0)
             door_sem_open = (n_sem_door > 0) | (observed & (n_behind >= np.maximum(2.0, n_wall)))
             win_obs_grid = observed | (n_sem_win > 0)
-            win_open_grid = n_sem_win > 0
+            win_open_grid = (n_sem_win > 0) | (observed & (n_behind >= np.maximum(2.0, n_wall)))
             # Pass 1: semantic + recessed doors (keeps SegFormer door bounds tight).
             # Pass 2: geometric/color fallback only on unclaimed columns.
             door_passes = [
@@ -412,9 +412,10 @@ def detect_openings(
                     if int((n_sem_win[bottom:top + 1, cs:ce] > 0).sum()) >= 5:
                         continue
 
-                # Reject cabinets in front of a real wall or full-wall unframed color blocks
+                # Reject cabinets in front of a real wall or full-wall unframed color blocks,
+                # but keep genuine open-doorway spill-outs (behind_ratio >= 0.65).
                 top_back_wall = float((n_back_wall[int(0.85 * n_rows):, cs:ce] > 0).mean())
-                if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0:
+                if top_back_wall >= 0.35 and not has_lintel and sem_door_hits == 0 and behind_ratio < 0.65:
                     continue
                 if (not has_lintel) and sem_door_hits == 0 and (width >= 0.85 * length or height > 0.88 * room_h) and behind_ratio < 0.35:
                     continue
