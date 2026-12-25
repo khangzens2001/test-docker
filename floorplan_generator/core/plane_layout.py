@@ -1095,52 +1095,7 @@ def refine_room_metrics_with_planes(
     new_metrics["openings"] = openings
     new_metrics["door_count"] = d_idx
     new_metrics["window_count"] = w_idx
-
-    try:
-        detected_reliefs = detect_wall_reliefs(
-            pts,
-            wall_planes,
-            z_floor,
-            z_ceil,
-            existing_openings=detected,
-        )
-        wall_reliefs = []
-        for r_idx, rel in enumerate(detected_reliefs):
-            wall_reliefs.append({
-                "id": f"REL{r_idx}",
-                "type": rel["type"],
-                "wall_id": f"W{rel['wall_index']}",
-                "offset_mm": round(rel["offset_m"] * 1000.0, 1),
-                "width_mm": round(rel["width_m"] * 1000.0, 1),
-                "height_mm": round(rel["height_m"] * 1000.0, 1),
-                "bottom_mm": round(rel["bottom_m"] * 1000.0, 1),
-                "depth_mm": round(rel["depth_m"] * 1000.0, 1),
-            })
-        new_metrics["wall_reliefs"] = wall_reliefs
-    except Exception as exc:
-        print(f"Warning: detect_wall_reliefs failed: {exc}", flush=True)
-        new_metrics["wall_reliefs"] = []
-
-    try:
-        wall_sections = detect_wall_cross_sections(
-            pts,
-            wall_planes,
-            z_floor,
-            z_ceil,
-            height_mm=final_height_mm,
-            existing_openings=detected,
-        )
-        if new_metrics.get("walls") and wall_sections:
-            updated_walls = []
-            for idx, w in enumerate(new_metrics["walls"]):
-                sec = wall_sections.get(idx)
-                if sec:
-                    updated_walls.append({**w, "cross_section_pts": sec})
-                else:
-                    updated_walls.append(w)
-            new_metrics["walls"] = updated_walls
-    except Exception as exc:
-        print(f"Warning: detect_wall_cross_sections failed: {exc}", flush=True)
+    new_metrics["wall_reliefs"] = []
 
     new_metrics["plane_layout"] = {
         "applied": True,
