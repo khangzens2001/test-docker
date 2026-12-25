@@ -38,7 +38,22 @@ def _dominant_wall_angle_deg(p2d_mm: np.ndarray) -> float:
             best_score = score
             best_angle = float(angle)
 
-    return best_angle
+    # Fine refinement pass (0.05 deg resolution) around coarse best_angle
+    fine_best = best_angle
+    fine_score = -1.0
+    for angle in np.linspace(best_angle - 1.5, best_angle + 1.5, 61):
+        theta = math.radians(angle)
+        c, s = math.cos(theta), math.sin(theta)
+        rx = centered[:, 0] * c - centered[:, 1] * s
+        ry = centered[:, 0] * s + centered[:, 1] * c
+        hx, _ = np.histogram(rx, bins=120)
+        hy, _ = np.histogram(ry, bins=120)
+        score = float(np.sum(hx.astype(np.float64) ** 2) + np.sum(hy.astype(np.float64) ** 2))
+        if score > fine_score:
+            fine_score = score
+            fine_best = float(angle)
+
+    return fine_best
 
 
 def _rotate_points_2d(pts: np.ndarray, angle_deg: float) -> np.ndarray:

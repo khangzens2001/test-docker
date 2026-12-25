@@ -641,6 +641,9 @@ def detect_wall_reliefs(
                 # Reject huge furniture/opposite-wall blobs covering most of the wall
                 if width_m > 0.55 * seg_len and height_rel_m > 0.55 * height_m:
                     continue
+                # Wall-wide horizontal beams/ledges are captured in cross_section_pts
+                if width_m >= 0.72 * seg_len:
+                    continue
                 med_depth_m = float(np.median(np.abs(depth_grid[comp])))
                 reliefs.append({
                     "wall_index": wall_idx,
@@ -654,6 +657,157 @@ def detect_wall_reliefs(
 
     reliefs.sort(key=lambda r: (r["wall_index"], r["offset_m"]))
     return reliefs
+
+
+def _rdp_2d(pts: List[List[float]], eps: float) -> List[List[float]]:
+    if len(pts) <= 2:
+        return pts
+    x1, y1 = pts[0]
+    x2, y2 = pts[-1]
+    dx, dy = x2 - x1, y2 - y1
+    denom = math.hypot(dx, dy)
+    max_d = -1.0
+    idx = 0
+    for i in range(1, len(pts) - 1):
+        px, py = pts[i]
+        if denom < 1e-6:
+            d = math.hypot(px - x1, py - y1)
+        else:
+            d = abs(dy * px - dx * py + x2 * y1 - y2 * x1) / denom
+        if d > max_d:
+            max_d = d
+            idx = i
+    if max_d > eps:
+        left = _rdp_2d(pts[: idx + 1], eps)
+        right = _rdp_2d(pts[idx:], eps)
+        return left[:-1] + right
+    return [pts[0], pts[-1]]
+
+
+def detect_wall_cross_sections(
+    pts: np.ndarray,
+    wall_planes: List[Dict],
+    z_floor: float,
+    z_ceil: float,
+    height_mm: float,
+    existing_openings: Optional[List[Dict]] = None,
+    band_step_m: float = 0.06,
+    max_depth_m: float = 0.65,
+) -> Dict[int, List[List[float]]]:
+    """
+    Extracts per-wall vertical cross-section profiles `[[z_mm, y_mm], ...]`
+    from y=0 (floor) to y=height_mm (ceiling) to represent full-width wall
+    protrusions (beams, ledges, slopes, z_mm > 0) and recesses (z_mm < 0).
+    """
+    room_h = max(z_ceil - z_floor, 0.5)
+    openings = existing_openings or []
+    sections: Dict[int, List[List[float]]] = {}
+
+    n_bands = max(8, int(round(room_h / band_step_m)))
+    band_edges = np.linspace(0.0, room_h, n_bands + 1)
+
+    for wall_idx, wp in enumerate(wall_planes):
+        p1 = np.asarray(wp["p1"], dtype=np.float64)
+        tangent = np.asarray(wp["tangent_2d"], dtype=np.float64)
+        seg_len = float(wp["seg_len"])
+        n_in = np.asarray(wp["normal_3d"], dtype=np.float64)[:2]
+        if seg_len < 0.35:
+            continue
+
+        margin_s = min(0.10, 0.15 * seg_len)
+        usable_len = max(0.1, seg_len - 2.0 * margin_s)
+        rel_xy = pts[:, :2] - p1
+        s_coord = rel_xy @ tangent
+        inward = rel_xy @ n_in
+        y_rel = pts[:, 2] - z_floor
+
+        mask = (
+            (s_coord >= margin_s)
+            & (s_coord <= seg_len - margin_s)
+            & (y_rel >= 0.0)
+            & (y_rel <= room_h)
+            & (inward >= -max_depth_m)
+            & (inward <= max_depth_m)
+        )
+        if int(np.sum(mask)) < 60:
+            continue
+
+        s_sub = s_coord[mask]
+        y_sub = y_rel[mask]
+        d_sub = inward[mask]
+
+        # Exclude points inside openings on this wall
+        wall_ops = [op for op in openings if int(op.get("wall_index", -1)) == wall_idx]
+        if wall_ops:
+            keep = np.ones(len(s_sub), dtype=bool)
+            for op in wall_ops:
+                s0 = float(op["offset_m"]) - 0.05
+                s1 = float(op["offset_m"]) + float(op["width_m"]) + 0.05
+                y0 = float(op["bottom_m"]) - 0.05
+                y1 = float(op["bottom_m"]) + float(op["height_m"]) + 0.05
+                in_op = (s_sub >= s0) & (s_sub <= s1) & (y_sub >= y0) & (y_sub <= y1)
+                keep &= ~in_op
+            s_sub = s_sub[keep]
+            y_sub = y_sub[keep]
+            d_sub = d_sub[keep]
+
+        if len(s_sub) < 40:
+            continue
+
+        raw_profile: List[List[float]] = []
+        has_feature = False
+        n_s_bins = max(4, int(round(usable_len / 0.12)))
+
+        for b in range(n_bands):
+            yb0, yb1 = float(band_edges[b]), float(band_edges[b + 1])
+            ym = 0.5 * (yb0 + yb1)
+            ym_mm = round((ym / room_h) * height_mm, 1)
+            b_mask = (y_sub >= yb0) & (y_sub < yb1)
+            if int(np.sum(b_mask)) < 6:
+                raw_profile.append([0.0, ym_mm])
+                continue
+            d_band = d_sub[b_mask]
+            s_band = s_sub[b_mask]
+            med_d = float(np.median(d_band))
+            if abs(med_d) < 0.045:
+                raw_profile.append([0.0, ym_mm])
+                continue
+            # Verify the protrusion/recess spans a substantial portion of the wall width
+            same_side = np.abs(d_band - med_d) <= 0.07
+            if int(np.sum(same_side)) < 5:
+                raw_profile.append([0.0, ym_mm])
+                continue
+            s_bins = np.unique(np.clip(
+                np.floor((s_band[same_side] - margin_s) / usable_len * n_s_bins).astype(int),
+                0,
+                n_s_bins - 1,
+            ))
+            coverage = len(s_bins) / float(n_s_bins)
+            if coverage >= 0.45:
+                z_mm = round(med_d * 1000.0, 1)
+                raw_profile.append([z_mm, ym_mm])
+                has_feature = True
+            else:
+                raw_profile.append([0.0, ym_mm])
+
+        if not has_feature:
+            continue
+
+        # Anchor exact floor (y=0) and ceiling (y=height_mm)
+        pts_prof = [[raw_profile[0][0], 0.0]] + raw_profile + [[raw_profile[-1][0], round(float(height_mm), 1)]]
+        simplified = _rdp_2d(pts_prof, eps=28.0)
+        # Snap near-zero vertices to 0.0 and clamp to [-650, 650]
+        cleaned = [
+            [
+                0.0 if abs(p[0]) < 35.0 else round(max(-650.0, min(650.0, p[0])), 1),
+                round(max(0.0, min(float(height_mm), p[1])), 1),
+            ]
+            for p in simplified
+        ]
+        if any(abs(p[0]) >= 35.0 for p in cleaned):
+            sections[wall_idx] = cleaned
+
+    return sections
 
 
 # ---------------------------------------------------------------------------
@@ -866,20 +1020,45 @@ def refine_room_metrics_with_planes(
         window_pts=window_pts,
     )
     if len(healed_poly) != len(orig_poly):
+        from floorplan_generator.core.topdown_projection import (
+            _rotate_points_2d,
+            _snap_and_simplify_polygon,
+        )
+
         orig_poly = healed_poly
+        aligned_mm = _rotate_points_2d(orig_poly * 1000.0, yaw_deg)
+        snapped_verts_mm, _ = _snap_and_simplify_polygon(aligned_mm, min_edge_mm=90.0)
         verts_world = orig_poly.tolist()
         if isinstance(new_metrics.get("projection_cleaning"), dict):
             pc = dict(new_metrics["projection_cleaning"])
             if isinstance(pc.get("topdown"), dict):
                 td = dict(pc["topdown"])
                 td["vertices_world_m"] = verts_world
-                td["vertices_count"] = len(verts_world)
+                td["vertices_count"] = len(snapped_verts_mm)
                 pc["topdown"] = td
             new_metrics["projection_cleaning"] = pc
-        recomputed = RoomMetrics((orig_poly * 1000.0).tolist(), final_height_mm)
+        recomputed = RoomMetrics(snapped_verts_mm, final_height_mm)
         new_metrics.update(_metrics_dict(recomputed))
         ox, oy = orig_poly[:, 0], orig_poly[:, 1]
         is_cw = 0.5 * float(np.sum(ox * np.roll(oy, -1) - np.roll(ox, -1) * oy)) < 0
+    else:
+        # Ensure exported vertices_mm remain strictly rectilinear (horizontal/vertical)
+        cur_verts = new_metrics.get("vertices_mm") or []
+        if len(cur_verts) >= 4:
+            non_ortho = any(
+                abs(cur_verts[(i + 1) % len(cur_verts)][0] - cur_verts[i][0]) > 1.0
+                and abs(cur_verts[(i + 1) % len(cur_verts)][1] - cur_verts[i][1]) > 1.0
+                for i in range(len(cur_verts))
+            )
+            if non_ortho:
+                from floorplan_generator.core.topdown_projection import _snap_and_simplify_polygon
+
+                snapped_verts_mm, _ = _snap_and_simplify_polygon(
+                    np.asarray(cur_verts, dtype=np.float64),
+                    min_edge_mm=90.0,
+                )
+                recomputed = RoomMetrics(snapped_verts_mm, final_height_mm)
+                new_metrics.update(_metrics_dict(recomputed))
     detected = detect_openings(
         pts,
         cols,
@@ -936,6 +1115,24 @@ def refine_room_metrics_with_planes(
             "depth_mm": round(rel["depth_m"] * 1000.0, 1),
         })
     new_metrics["wall_reliefs"] = wall_reliefs
+
+    wall_sections = detect_wall_cross_sections(
+        pts,
+        wall_planes,
+        z_floor,
+        z_ceil,
+        height_mm=final_height_mm,
+        existing_openings=detected,
+    )
+    if new_metrics.get("walls") and wall_sections:
+        updated_walls = []
+        for idx, w in enumerate(new_metrics["walls"]):
+            sec = wall_sections.get(idx)
+            if sec:
+                updated_walls.append({**w, "cross_section_pts": sec})
+            else:
+                updated_walls.append(w)
+        new_metrics["walls"] = updated_walls
 
     new_metrics["plane_layout"] = {
         "applied": True,
